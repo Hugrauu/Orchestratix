@@ -636,13 +636,17 @@ pub fn next_ticket(
 /// trop de temps GPU).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// Ranger la forge d'un dépôt (agent de ménage).
+    /// Ranger la forge d'un dépôt et y chercher des failles évidentes
+    /// (responsable qualité, sans modèle).
     Tidy(String),
     /// Reprendre un ticket bloqué (chef de projet, avec le modèle).
     Unblock(TicketId),
     /// Cadrer un objectif : questions à Hugo, exigences, versions (chef de
     /// projet ; le contrôle de forme se fait sans modèle).
     Frame(TicketId),
+    /// Relire les exigences d'un objectif : forme puis SMART (responsable
+    /// qualité, avec le modèle).
+    Qualify(TicketId),
     /// Découper un objectif en tickets (chef de projet, avec le modèle).
     Plan(TicketId),
     /// Découper un ticket global en tâches liées aux exigences (responsable
@@ -651,6 +655,8 @@ pub enum Step {
     /// Écrire le plan de vérification des exigences validées d'un objectif
     /// (chef testeur, avec le modèle).
     PlanVerification(TicketId),
+    /// Relire le plan de vérification (responsable qualité, avec le modèle).
+    ReviewVerifications(TicketId),
     /// Vérifier les exigences d'un ticket global terminé (testeur ; le
     /// modèle seulement pour les inspections et analyses).
     Campaign(TicketId),
@@ -673,6 +679,8 @@ impl Step {
             Step::Tidy(_) => None,
             Step::Unblock(id)
             | Step::Frame(id)
+            | Step::Qualify(id)
+            | Step::ReviewVerifications(id)
             | Step::Plan(id)
             | Step::Split(id)
             | Step::PlanVerification(id)
@@ -689,9 +697,19 @@ impl Step {
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Step::Tidy(repo) => write!(f, "ménage du dépôt {repo}"),
+            Step::Tidy(repo) => {
+                write!(f, "dépôt {repo} → responsable qualité (ménage et sécurité)")
+            }
             Step::Unblock(id) => write!(f, "ticket {id} bloqué, je le reprends"),
             Step::Frame(id) => write!(f, "objectif {id} à cadrer"),
+            Step::Qualify(id) => write!(
+                f,
+                "objectif {id} → responsable qualité (relecture SMART des exigences)"
+            ),
+            Step::ReviewVerifications(id) => write!(
+                f,
+                "objectif {id} → responsable qualité (relecture du plan de vérification)"
+            ),
             Step::Plan(id) => write!(f, "objectif {id} à découper"),
             Step::PlanVerification(id) => {
                 write!(f, "objectif {id} → chef testeur (plan de vérification)")
@@ -764,17 +782,27 @@ pub fn next_step(
     }
     // Cadrage : seulement ce que le chef de projet peut faire sans Hugo ;
     // l'équipe continue les autres tickets pendant qu'Hugo répond.
-    if let Some((id, _)) = crate::framing::framed_goals(store)?
+    if let Some((id, phase)) = crate::framing::framed_goals(store)?
         .into_iter()
         .find(|(id, phase)| !skip.contains(id) && !phase.waits_for_hugo())
     {
-        return Ok(Some(Step::Frame(id)));
+        return Ok(Some(if matches!(phase, crate::framing::Phase::Check(_)) {
+            Step::Qualify(id)
+        } else {
+            Step::Frame(id)
+        }));
     }
     if let Some(id) = crate::test_team::objectives_to_verify(store)?
         .into_iter()
         .find(|id| !skip.contains(id))
     {
         return Ok(Some(Step::PlanVerification(id)));
+    }
+    if let Some(id) = crate::quality::verifications_to_review(store)?
+        .into_iter()
+        .find(|id| !skip.contains(id))
+    {
+        return Ok(Some(Step::ReviewVerifications(id)));
     }
     if let Some(id) = goals_to_plan(store)?
         .into_iter()

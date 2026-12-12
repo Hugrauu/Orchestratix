@@ -64,7 +64,30 @@ pub fn uncovered(store: &Store, objective: TicketId) -> Result<Vec<Requirement>,
     let verifs = store.verifications(Some(&repo))?;
     Ok(baselined(store, objective)?
         .into_iter()
-        .filter(|r| !verifs.iter().any(|v| v.requirements.contains(&r.id)))
+        .filter(|r| {
+            let of_r = || verifs.iter().filter(|v| v.requirements.contains(&r.id));
+            // Après MAX_REJECTIONS vérifications écartées par la qualité, le
+            // chef testeur ne réessaie plus : Hugo tranche.
+            !of_r().any(Verification::is_active)
+                && of_r().filter(|v| !v.is_active()).count() < MAX_REJECTIONS
+        })
+        .collect())
+}
+
+/// Vérifications écartées par la qualité au-delà desquelles une exigence
+/// n'est plus replanifiée automatiquement.
+pub const MAX_REJECTIONS: usize = 2;
+
+/// Vérifications écartées par la qualité pour ces exigences, avec la raison.
+fn rejected_for(
+    store: &Store,
+    repo: &str,
+    reqs: &[Requirement],
+) -> Result<Vec<Verification>, StoreError> {
+    Ok(store
+        .verifications(Some(repo))?
+        .into_iter()
+        .filter(|v| !v.is_active() && reqs.iter().any(|r| v.requirements.contains(&r.id)))
         .collect())
 }
 
@@ -91,7 +114,7 @@ fn verifications_of(store: &Store, ticket: &Ticket) -> Result<Vec<Verification>,
     Ok(store
         .verifications(Some(&repo))?
         .into_iter()
-        .filter(|v| v.requirements.iter().any(|r| reqs.contains(r)))
+        .filter(|v| v.is_active() && v.requirements.iter().any(|r| reqs.contains(r)))
         .collect())
 }
 
@@ -170,6 +193,21 @@ pub async fn plan_verification<E: Engine>(
             r.statement,
             r.criterion
         ));
+    }
+    let rejected = rejected_for(store, &repo, &todo)?;
+    if !rejected.is_empty() {
+        prompt.push_str(
+            "\n# Vérifications écartées par le responsable qualité (à ne pas refaire)\n\n",
+        );
+        for v in &rejected {
+            prompt.push_str(&format!(
+                "- {} ({}) {} : {}\n",
+                v.id,
+                v.method.letter(),
+                v.title,
+                v.review_note.as_deref().unwrap_or("sans raison")
+            ));
+        }
     }
     let max = config.max_requirements;
     let answer = llm::ask(
@@ -651,6 +689,7 @@ mod tests {
     use crate::testing::with_queue;
     use orchestratix_store::NewRequirement;
     use serde_json::json;
+    use std::collections::HashSet;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -747,6 +786,52 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert_eq!(store.verification(ids[0]).unwrap().requirements, [reqs[0]]);
         assert!(objectives_to_verify(&store).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_verifications_are_replanned_then_left_to_hugo() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, _, reqs) = setup(&mut store);
+        let good = json!({"verifications": [
+            verif("Vies", "D", &["EXG-001"], "jouer une partie"),
+            verif("Taille", "A", &["EXG-002"], "compter les lignes des scripts")
+        ]})
+        .to_string();
+        let ids = with_queue(&[&good], async |q| {
+            plan_verification(q, &mut store, goal, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(objectives_to_verify(&store).unwrap().is_empty());
+        // La qualité écarte la démonstration : l'exigence est à recouvrir.
+        store
+            .review_verification(ids[0], false, "un test suffit")
+            .unwrap();
+        store.review_verification(ids[1], true, "ok").unwrap();
+        assert_eq!(uncovered(&store, goal).unwrap()[0].id, reqs[0]);
+        assert_eq!(
+            crate::manager::next_step(&store, &HashSet::new(), &BTreeSet::new()).unwrap(),
+            Some(crate::manager::Step::PlanVerification(goal))
+        );
+        let again = json!({"verifications": [verif("Vies", "D", &["EXG-001"], "jouer encore")]})
+            .to_string();
+        let ids = with_queue(&[&again], async |q| {
+            plan_verification(q, &mut store, goal, &cfg()).await
+        })
+        .await
+        .unwrap();
+        // Nouvelle vérification à relire avant toute campagne.
+        assert_eq!(
+            crate::manager::next_step(&store, &HashSet::new(), &BTreeSet::new()).unwrap(),
+            Some(crate::manager::Step::ReviewVerifications(goal))
+        );
+        store
+            .review_verification(ids[0], false, "toujours pas")
+            .unwrap();
+        // Deux refus : le chef testeur ne réessaie plus, l'audit le signale.
+        assert!(objectives_to_verify(&store).unwrap().is_empty());
+        let a = crate::quality::audit(&store, "hugo/cb", None).unwrap();
+        assert_eq!(a.not_covered, [reqs[0]]);
     }
 
     async fn forge(ci: &str, test_file: &str) -> MockServer {

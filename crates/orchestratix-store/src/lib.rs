@@ -84,7 +84,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -250,6 +250,15 @@ impl Store {
                 "BEGIN;
                 ALTER TABLE tickets ADD COLUMN anomaly INTEGER NOT NULL DEFAULT 0;
                 PRAGMA user_version = 8;
+                COMMIT;",
+            )?;
+        }
+        if version < 9 {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE verifications ADD COLUMN approved INTEGER;
+                ALTER TABLE verifications ADD COLUMN review_note TEXT;
+                PRAGMA user_version = 9;
                 COMMIT;",
             )?;
         }
