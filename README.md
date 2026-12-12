@@ -252,6 +252,15 @@ Une exigence passe par brouillon → relue (SMART) → validée par Hugo ; une r
 
 Les tickets d'Orchestratix sont recopiés dans les tickets (issues) du dépôt Forgejo : `equipe` synchronise au début de chaque tour et à la fin, `orchestratix synchroniser` le fait à la demande. Chaque ticket y montre sa description, ses critères d'acceptation (cochés une fois terminé), son objectif ou ses tâches, sa pull request (fermée automatiquement à la fusion grâce à « Closes #n ») et son état sous forme d'étiquette `état/…`. Le journal est publié en commentaires.
 
+Chaque étiquette `état/…` porte la définition de son état (visible dans la liste des étiquettes et en infobulle) : Nouveau (objectif à cadrer ou à découper), Planifié (dans la file, par priorité), En cours (tests puis code), En revue (PR ouverte : CI, relecture, fusion), Bloqué (le chef de projet le reprend ou attend votre décision), Terminé, Abandonné. Les définitions sont remises à jour à chaque synchronisation.
+
+Les liens entre tickets sont des dépendances natives de Forgejo (« Bloqué par » / « Bloque ») :
+
+- un objectif est bloqué par chacun de ses tickets ;
+- chaque tâche a un ticket « [Tests] … » (étiquette `tests`) pour la rédaction des tests par le testeur, qui la bloque : il se ferme dès que les tests sont écrits sur la branche de la tâche, et se rouvre si la tâche repart de zéro.
+
+Les dépendances sont actives par défaut dans Forgejo ; si elles sont désactivées dans les paramètres du dépôt, Orchestratix le signale dans le journal et continue sans. Avant de fermer un ticket encore bloqué (objectif abandonné, par exemple), il retire ses dépendances ouvertes, sinon Forgejo refuserait. Le ménage ferme les tickets « [Tests] » qu'aucune tâche ne suit plus.
+
 Vous pouvez aussi écrire vos propres tickets dans Forgejo : un ticket ouvert à la main est importé comme objectif, que le chef de projet découpera, ou comme tâche directe s'il porte l'étiquette `tâche` (étiquette `urgent` pour la priorité urgente, lignes `- [ ] …` reprises comme critères d'acceptation). Fermer un ticket à la main l'abandonne, sauf si sa pull request est déjà fusionnée.
 
 Les dépôts déjà connus d'Orchestratix sont synchronisés d'office ; pour qu'un dépôt sans aucun ticket soit surveillé, passez-le à `equipe --depot hugo/pong` ou dans `ORCHESTRATIX_DEPOT` (l'installateur le règle).
