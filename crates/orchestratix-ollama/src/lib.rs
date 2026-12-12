@@ -27,6 +27,9 @@ pub enum OllamaError {
         /// Message d'erreur d'Ollama.
         message: String,
     },
+    /// Le schéma JSON demandé n'est pas du JSON valide.
+    #[error("schéma JSON invalide : {0}")]
+    Schema(serde_json::Error),
 }
 
 /// Modèle installé.
@@ -155,9 +158,18 @@ impl Engine for OllamaClient {
             messages: request.messages.iter().map(wire::Message::from).collect(),
             stream: false,
             keep_alive: wire::KeepAlive::Text(&self.keep_alive),
-            options: request
-                .temperature
-                .map(|temperature| wire::Options { temperature }),
+            options: (request.temperature.is_some() || request.context_tokens.is_some()).then_some(
+                wire::Options {
+                    temperature: request.temperature,
+                    num_ctx: request.context_tokens,
+                },
+            ),
+            format: request
+                .json_schema
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(OllamaError::Schema)?,
         };
         let reply = self.post_chat(&body).await?;
         Ok(ChatResponse {
@@ -180,6 +192,7 @@ impl Engine for OllamaClient {
             stream: false,
             keep_alive: wire::KeepAlive::Seconds(0),
             options: None,
+            format: None,
         };
         self.post_chat(&body).await.map(|_| ())
     }
@@ -197,6 +210,8 @@ mod wire {
         pub keep_alive: KeepAlive<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub options: Option<Options>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub format: Option<serde_json::Value>,
     }
 
     #[derive(Serialize)]
@@ -208,7 +223,10 @@ mod wire {
 
     #[derive(Serialize)]
     pub struct Options {
-        pub temperature: f32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub temperature: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub num_ctx: Option<u32>,
     }
 
     #[derive(Serialize)]
@@ -312,7 +330,8 @@ mod tests {
                 ],
                 "stream": false,
                 "keep_alive": "10m",
-                "options": {"temperature": 0.5}
+                "options": {"temperature": 0.5, "num_ctx": 8192},
+                "format": {"type": "object"}
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "model": "qwen2.5-coder:7b",
@@ -335,6 +354,8 @@ mod tests {
             ],
         );
         req.temperature = Some(0.5);
+        req.context_tokens = Some(8192);
+        req.json_schema = Some(r#"{"type": "object"}"#.into());
         let resp = client.chat(&req).await.unwrap();
 
         assert_eq!(resp.message, ChatMessage::assistant("Salut !"));

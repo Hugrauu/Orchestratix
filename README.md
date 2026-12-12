@@ -13,8 +13,11 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - le modèle métier : postes, fiches d'agents, tickets et leur cycle de vie (Nouveau, Planifié, En cours, Bloqué, En revue, Terminé, Abandonné) ;
 - l'interface commune des moteurs d'inférence et un adaptateur Ollama (réponse, liste des modèles installés et chargés, déchargement) ;
 - la file d'attente GPU : un seul appel de modèle à la fois, ordonné par priorité, qui regroupe les appels sur le modèle déjà chargé et décharge l'ancien avant d'en charger un autre ;
+- le stockage SQLite des tickets et de leur journal ;
+- un client Forgejo (lecture du dépôt, commit sur une nouvelle branche, pull request) ;
+- l'agent développeur : il prend un ticket, lit le dépôt, demande le code au modèle sous forme de JSON contrôlé, vérifie la réponse et ouvre une pull request ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`.
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `travailler`.
 
 ## Organisation du code
 
@@ -24,11 +27,14 @@ crates/
   orchestratix-core/          modèle métier et interface des moteurs, sans dépendance externe
   orchestratix-ollama/        adaptateur Ollama (API native)
   orchestratix-scheduler/     file d'attente GPU
+  orchestratix-store/         stockage SQLite (tickets et journal)
+  orchestratix-forgejo/       client de l'API Forgejo
+  orchestratix-agents/        comportement des agents (développeur pour l'instant)
   orchestratix-daemon/        binaire orchestratixd (service de fond)
   orchestratix-cli/           binaire orchestratix (ligne de commande)
 ```
 
-Crates prévus aux étapes suivantes : adaptateur llama.cpp, client Forgejo, stockage SQLite, API locale, et interface egui avec la vue open space.
+Prévu ensuite : agents relecteur et testeur, chef de projet, API locale du service, adaptateur llama.cpp, et interface egui avec la vue open space.
 
 Choix de conception :
 
@@ -39,8 +45,9 @@ Choix de conception :
 ## Prérequis
 
 - Ubuntu 26.04 (seule cible visée).
-- Rust stable via [rustup](https://rustup.rs) ; la version est fixée par `rust-toolchain.toml` (version minimale : 1.88, édition 2024).
-- [Ollama](https://ollama.com) en local, avec au moins un modèle (par exemple `ollama pull qwen2.5-coder:7b`). Forgejo viendra plus tard.
+- Rust stable via [rustup](https://rustup.rs) ; la version est fixée par `rust-toolchain.toml` (version minimale : 1.89, édition 2024).
+- [Ollama](https://ollama.com) en local, avec au moins un modèle (par exemple `ollama pull qwen2.5-coder:7b`). 
+- [Forgejo](https://forgejo.org) en local pour faire travailler les agents (voir plus bas).
 
 ```sh
 sudo apt install build-essential
@@ -58,6 +65,32 @@ cargo build --release
 ```
 
 L'adresse d'Ollama se règle avec `--ollama` ou `ORCHESTRATIX_OLLAMA_URL` (par défaut `http://127.0.0.1:11434`). Le niveau de journal se règle avec `ORCHESTRATIX_LOG` (par exemple `ORCHESTRATIX_LOG=debug`).
+
+### Faire travailler l'agent développeur
+
+1. Dans Forgejo, créez un dépôt avec au moins un premier commit (par exemple `hugo/jeu`), puis un jeton d'accès dans Paramètres › Applications, avec les droits en écriture sur les dépôts.
+2. Donnez le jeton à Orchestratix :
+
+   ```sh
+   export ORCHESTRATIX_FORGEJO_TOKEN=le_jeton
+   export ORCHESTRATIX_FORGEJO_URL=http://127.0.0.1:3000   # valeur par défaut
+   ```
+
+3. Créez un ticket et lancez le développeur :
+
+   ```sh
+   orchestratix ticket creer "Afficher le score" --depot hugo/jeu \
+       -d "Le joueur doit voir son score en haut à gauche." \
+       -c "Un Label montre le score" -c "Le score augmente de 1 à chaque point"
+   orchestratix travailler 1 --modele qwen2.5-coder:7b
+   orchestratix ticket voir 1
+   ```
+
+Le développeur écrit ses fichiers en un commit sur la branche `orchestratix/ticket-<n>-<essai>` et ouvre une pull request vers la branche principale. Le ticket passe « En revue ». Si le modèle répond mal deux fois de suite, le ticket passe « Bloqué » avec la raison dans son journal, et `orchestratix travailler` peut le relancer.
+
+Garde-fous : réponse JSON imposée par un schéma, au plus 12 fichiers par ticket, chemins limités au dépôt, `.git`, `.forgejo`, `.github` et fichiers `.env` interdits, branche principale jamais modifiée directement.
+
+La base de données est dans `~/.local/share/orchestratix/orchestratix.db` (modifiable avec `--base` ou `ORCHESTRATIX_DB`).
 
 ### Ollama et la VRAM
 

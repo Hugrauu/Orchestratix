@@ -1,0 +1,730 @@
+//! Agent développeur : prend un ticket, écrit le code, ouvre une pull request.
+//!
+//! Déroulé :
+//!
+//! 1. le ticket passe « En cours » ;
+//! 2. l'agent lit l'arborescence de la branche principale et le contenu des
+//!    fichiers texte, dans la limite d'un budget de caractères ;
+//! 3. il demande au modèle, via la file d'attente GPU, une réponse JSON
+//!    contrainte par un schéma : un résumé et la liste des fichiers à écrire
+//!    ou supprimer ;
+//! 4. la réponse est vérifiée (format, chemins, taille) ; si elle est
+//!    invalide, le modèle reçoit l'erreur et réessaie ;
+//! 5. les fichiers sont écrits en un commit sur une nouvelle branche, puis
+//!    une pull request est ouverte et le ticket passe « En revue ».
+//!
+//! En cas d'échec, le ticket passe « Bloqué » avec la raison dans son journal.
+
+use orchestratix_core::{ChatMessage, ChatRequest, Engine, Ticket, TicketId, TicketStatus};
+use orchestratix_forgejo::{
+    CommitOnNewBranch, FileChange, ForgejoClient, ForgejoError, PullRequest, RepoRef, TreeFile,
+};
+use orchestratix_scheduler::GpuQueue;
+use orchestratix_store::{Store, StoreError};
+use serde::Deserialize;
+use tracing::{info, warn};
+
+use crate::guard::{check_path, is_probably_text};
+
+/// Réglages de l'agent développeur.
+#[derive(Debug, Clone)]
+pub struct DeveloperConfig {
+    /// Modèle utilisé.
+    pub model: String,
+    /// Fenêtre de contexte demandée au moteur, en tokens.
+    pub context_tokens: u32,
+    /// Température (basse pour du code).
+    pub temperature: f32,
+    /// Budget de caractères pour le contenu du dépôt montré au modèle.
+    pub max_context_chars: usize,
+    /// Nombre maximal de fichiers modifiés par ticket.
+    pub max_files: usize,
+    /// Taille maximale d'un fichier écrit, en caractères.
+    pub max_file_chars: usize,
+    /// Nombre d'essais si la réponse du modèle est invalide.
+    pub attempts: u32,
+}
+
+impl Default for DeveloperConfig {
+    fn default() -> Self {
+        Self {
+            model: "qwen2.5-coder:7b".into(),
+            context_tokens: 16_384,
+            temperature: 0.2,
+            max_context_chars: 32_000,
+            max_files: 12,
+            max_file_chars: 60_000,
+            attempts: 2,
+        }
+    }
+}
+
+/// Résultat d'un travail réussi.
+#[derive(Debug, Clone)]
+pub struct DeveloperOutcome {
+    /// Pull request ouverte.
+    pub pull_request: PullRequest,
+    /// Branche créée.
+    pub branch: String,
+    /// Fichiers modifiés.
+    pub changed_files: Vec<String>,
+    /// Résumé écrit par le modèle.
+    pub summary: String,
+    /// Tokens lus, tous essais compris.
+    pub prompt_tokens: u32,
+    /// Tokens générés, tous essais compris.
+    pub completion_tokens: u32,
+}
+
+/// Échec du travail sur un ticket.
+#[derive(Debug, thiserror::Error)]
+pub enum DeveloperError {
+    /// Le ticket ne peut pas être pris maintenant.
+    #[error("ticket non prêt : {0}")]
+    NotReady(String),
+    /// Erreur de stockage.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Erreur de la forge.
+    #[error(transparent)]
+    Forge(#[from] ForgejoError),
+    /// Le modèle n'a pas pu répondre.
+    #[error("modèle : {0}")]
+    Model(String),
+    /// La réponse du modèle reste invalide après tous les essais.
+    #[error("réponse du modèle refusée : {0}")]
+    Rejected(String),
+}
+
+/// Fait travailler l'agent développeur sur un ticket, jusqu'à la pull request.
+pub async fn work_on_ticket<E: Engine>(
+    queue: &GpuQueue<E>,
+    forge: &ForgejoClient,
+    store: &mut Store,
+    id: TicketId,
+    config: &DeveloperConfig,
+) -> Result<DeveloperOutcome, DeveloperError> {
+    let mut ticket = store.ticket(id)?;
+    let repo = ticket
+        .repository
+        .as_deref()
+        .and_then(RepoRef::parse)
+        .ok_or_else(|| {
+            DeveloperError::NotReady("aucun dépôt « proprietaire/nom » associé".into())
+        })?;
+    if let Some(pr) = ticket.pull_request {
+        return Err(DeveloperError::NotReady(format!(
+            "une pull request existe déjà (n° {pr})"
+        )));
+    }
+    match ticket.status() {
+        TicketStatus::New => {
+            store.transition(
+                &mut ticket,
+                TicketStatus::Planned,
+                "Pris en charge par le développeur",
+            )?;
+        }
+        TicketStatus::Planned | TicketStatus::Blocked => {}
+        other => {
+            return Err(DeveloperError::NotReady(format!("état « {other} »")));
+        }
+    }
+    store.transition(
+        &mut ticket,
+        TicketStatus::InProgress,
+        &format!("Développeur ({}) : début du travail", config.model),
+    )?;
+    info!(ticket = %id, repo = %repo, "développeur au travail");
+
+    match develop(queue, forge, store, &ticket, &repo, config).await {
+        Ok(outcome) => {
+            ticket.branch = Some(outcome.branch.clone());
+            ticket.pull_request = Some(outcome.pull_request.number);
+            store.update(&ticket)?;
+            store.transition(
+                &mut ticket,
+                TicketStatus::InReview,
+                &format!(
+                    "Pull request n° {} ouverte : {} ({} fichier(s), {} tokens lus, {} générés)",
+                    outcome.pull_request.number,
+                    outcome.pull_request.html_url,
+                    outcome.changed_files.len(),
+                    outcome.prompt_tokens,
+                    outcome.completion_tokens
+                ),
+            )?;
+            Ok(outcome)
+        }
+        Err(e) => {
+            warn!(ticket = %id, error = %e, "ticket bloqué");
+            if let Err(e2) =
+                store.transition(&mut ticket, TicketStatus::Blocked, &format!("Bloqué : {e}"))
+            {
+                warn!(ticket = %id, error = %e2, "impossible de noter le blocage");
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn develop<E: Engine>(
+    queue: &GpuQueue<E>,
+    forge: &ForgejoClient,
+    store: &mut Store,
+    ticket: &Ticket,
+    repo: &RepoRef,
+    config: &DeveloperConfig,
+) -> Result<DeveloperOutcome, DeveloperError> {
+    let info = forge.repository(repo).await?;
+    if info.empty {
+        return Err(DeveloperError::NotReady(
+            "le dépôt est vide : il faut au moins un premier commit".into(),
+        ));
+    }
+    let base = info.default_branch;
+    let tree = forge.tree(repo, &base).await?;
+    let context = repository_context(forge, repo, &base, &tree, config.max_context_chars).await?;
+    let is_godot = tree.iter().any(|f| f.path.ends_with("project.godot"));
+
+    let mut messages = vec![
+        ChatMessage::system(system_prompt(config.max_files, is_godot)),
+        ChatMessage::user(ticket_prompt(ticket, repo, &base, &context)),
+    ];
+    let (mut prompt_tokens, mut completion_tokens) = (0, 0);
+    let mut last_error = String::new();
+    let mut accepted = None;
+
+    for attempt in 1..=config.attempts.max(1) {
+        let mut request = ChatRequest::new(&config.model, messages.clone());
+        request.temperature = Some(config.temperature);
+        request.context_tokens = Some(config.context_tokens);
+        request.json_schema = Some(PROPOSAL_SCHEMA.into());
+        let response = queue
+            .submit(request, ticket.priority)
+            .await
+            .map_err(|e| DeveloperError::Model(e.to_string()))?;
+        prompt_tokens += response.prompt_tokens;
+        completion_tokens += response.completion_tokens;
+
+        match parse_proposal(&response.message.content, &tree, config) {
+            Ok(p) => {
+                accepted = Some(p);
+                break;
+            }
+            Err(reason) => {
+                warn!(ticket = %ticket.id, attempt, %reason, "réponse refusée");
+                store.add_note(
+                    ticket.id,
+                    &format!("Essai {attempt} : réponse du modèle refusée ({reason})"),
+                )?;
+                messages.push(response.message);
+                messages.push(ChatMessage::user(format!(
+                    "Ta réponse est refusée : {reason}. Recommence en respectant exactement le format JSON demandé et les règles."
+                )));
+                last_error = reason;
+            }
+        }
+    }
+    let (summary, changes) = accepted.ok_or(DeveloperError::Rejected(last_error))?;
+
+    let attempt_no = ticket
+        .history()
+        .iter()
+        .filter(|s| **s == TicketStatus::InProgress)
+        .count();
+    let branch = format!("orchestratix/ticket-{}-{attempt_no}", ticket.id.0);
+    let changed_files: Vec<String> = changes.iter().map(|c| c.path().to_owned()).collect();
+    forge
+        .commit_on_new_branch(
+            repo,
+            &CommitOnNewBranch {
+                base: base.clone(),
+                new_branch: branch.clone(),
+                message: format!(
+                    "{} {}\n\n{summary}\n\nAgent : développeur ({})",
+                    ticket.id, ticket.title, config.model
+                ),
+                changes,
+            },
+        )
+        .await?;
+
+    let mut body = format!("{summary}\n\n## Ticket {}\n\n", ticket.id);
+    if !ticket.description.is_empty() {
+        body.push_str(&ticket.description);
+        body.push_str("\n\n");
+    }
+    if !ticket.acceptance_criteria.is_empty() {
+        body.push_str("Critères d'acceptation :\n");
+        for c in &ticket.acceptance_criteria {
+            body.push_str(&format!("- [ ] {c}\n"));
+        }
+        body.push('\n');
+    }
+    body.push_str(&format!(
+        "---\nÉcrit par l'agent développeur d'Orchestratix ({}, {prompt_tokens} tokens lus, {completion_tokens} générés).",
+        config.model
+    ));
+    let pull_request = forge
+        .create_pull_request(
+            repo,
+            &format!("{} {}", ticket.id, ticket.title),
+            &body,
+            &branch,
+            &base,
+        )
+        .await?;
+
+    Ok(DeveloperOutcome {
+        pull_request,
+        branch,
+        changed_files,
+        summary,
+        prompt_tokens,
+        completion_tokens,
+    })
+}
+
+/// Liste des fichiers puis contenu des fichiers texte, dans la limite du budget.
+async fn repository_context(
+    forge: &ForgejoClient,
+    repo: &RepoRef,
+    branch: &str,
+    tree: &[TreeFile],
+    budget: usize,
+) -> Result<String, ForgejoError> {
+    const MAX_LISTED: usize = 400;
+    let mut out = String::from("## Fichiers\n");
+    for f in tree.iter().take(MAX_LISTED) {
+        out.push_str(&format!("- {} ({} octets)\n", f.path, f.size));
+    }
+    if tree.len() > MAX_LISTED {
+        out.push_str(&format!("- … et {} autres\n", tree.len() - MAX_LISTED));
+    }
+    out.push_str("\n## Contenu des fichiers\n");
+    let mut omitted = 0;
+    for f in tree {
+        let fits = (f.size as usize) < budget.saturating_sub(out.len());
+        if !is_probably_text(&f.path) || !fits {
+            omitted += 1;
+            continue;
+        }
+        match forge.read_file(repo, &f.path, branch).await {
+            Ok(text) => out.push_str(&format!("\n### {}\n```\n{text}\n```\n", f.path)),
+            Err(ForgejoError::Decode(_)) => omitted += 1,
+            Err(e) => return Err(e),
+        }
+    }
+    if omitted > 0 {
+        out.push_str(&format!(
+            "\n({omitted} fichier(s) non montrés : binaires ou budget de contexte dépassé.)\n"
+        ));
+    }
+    Ok(out)
+}
+
+fn system_prompt(max_files: usize, is_godot: bool) -> String {
+    let mut s = format!(
+        "Tu es développeur dans une équipe logicielle autonome. Tu reçois un ticket et le contenu \
+du dépôt. Tu proposes les modifications de fichiers qui réalisent le ticket, et rien d'autre.
+
+Règles :
+- Réponds uniquement avec un objet JSON de la forme \
+{{\"summary\": \"…\", \"files\": [{{\"path\": \"…\", \"action\": \"write\", \"content\": \"…\"}}]}}.
+- action vaut \"write\" (créer ou remplacer un fichier) ou \"delete\" (supprimer un fichier existant).
+- Pour \"write\", content contient le fichier COMPLET, jamais un extrait ni un diff.
+- Les chemins sont relatifs à la racine du dépôt. Ne touche pas à .git, .forgejo, .github ni aux fichiers .env.
+- Modifie le moins de fichiers possible, au plus {max_files}.
+- summary : une à trois phrases en français qui expliquent le changement.
+- Respecte le style et l'organisation du code existant."
+    );
+    if is_godot {
+        s.push_str(
+            "
+- C'est un projet Godot 4 : écris du GDScript pour Godot 4 uniquement. Pas de syntaxe Godot 3 : \
+utilise @export, @onready, signal.emit(), await, super(), les types statiques \
+(var vitesse: float = 200.0, func _ready() -> void), CharacterBody2D avec velocity et move_and_slide() sans argument.",
+        );
+    }
+    s
+}
+
+fn ticket_prompt(ticket: &Ticket, repo: &RepoRef, branch: &str, context: &str) -> String {
+    let mut s = format!("# Ticket {} : {}\n\n", ticket.id, ticket.title);
+    if !ticket.description.is_empty() {
+        s.push_str(&ticket.description);
+        s.push_str("\n\n");
+    }
+    if !ticket.acceptance_criteria.is_empty() {
+        s.push_str("Critères d'acceptation :\n");
+        for c in &ticket.acceptance_criteria {
+            s.push_str(&format!("- {c}\n"));
+        }
+        s.push('\n');
+    }
+    s.push_str(&format!("# Dépôt {repo} (branche {branch})\n\n{context}"));
+    s
+}
+
+/// Schéma JSON imposé à la réponse du modèle.
+const PROPOSAL_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "summary": {"type": "string"},
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string"},
+          "action": {"type": "string", "enum": ["write", "delete"]},
+          "content": {"type": "string"}
+        },
+        "required": ["path", "action"]
+      }
+    }
+  },
+  "required": ["summary", "files"]
+}"#;
+
+#[derive(Deserialize)]
+struct Proposal {
+    summary: String,
+    files: Vec<ProposedFile>,
+}
+
+#[derive(Deserialize)]
+struct ProposedFile {
+    path: String,
+    action: String,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Lit et vérifie la réponse du modèle. Renvoie la raison du refus.
+fn parse_proposal(
+    raw: &str,
+    tree: &[TreeFile],
+    config: &DeveloperConfig,
+) -> Result<(String, Vec<FileChange>), String> {
+    let p: Proposal =
+        serde_json::from_str(raw.trim()).map_err(|e| format!("JSON illisible ({e})"))?;
+    let summary = p.summary.trim().to_owned();
+    if summary.is_empty() {
+        return Err("summary est vide".into());
+    }
+    if p.files.is_empty() {
+        return Err("aucun fichier modifié".into());
+    }
+    if p.files.len() > config.max_files {
+        return Err(format!(
+            "{} fichiers modifiés, le maximum est {}",
+            p.files.len(),
+            config.max_files
+        ));
+    }
+    let mut changes = Vec::with_capacity(p.files.len());
+    for f in p.files {
+        check_path(&f.path)?;
+        if changes.iter().any(|c: &FileChange| c.path() == f.path) {
+            return Err(format!("{} apparaît deux fois", f.path));
+        }
+        let existing = tree.iter().find(|t| t.path == f.path);
+        let change = match (f.action.as_str(), existing) {
+            ("write", _) => {
+                let content = f
+                    .content
+                    .ok_or_else(|| format!("content manquant pour {}", f.path))?;
+                if content.trim().is_empty() {
+                    return Err(format!("content vide pour {}", f.path));
+                }
+                if content.chars().count() > config.max_file_chars {
+                    return Err(format!(
+                        "{} dépasse {} caractères",
+                        f.path, config.max_file_chars
+                    ));
+                }
+                match existing {
+                    Some(t) => FileChange::Update {
+                        path: f.path,
+                        content,
+                        sha: t.sha.clone(),
+                    },
+                    None => FileChange::Create {
+                        path: f.path,
+                        content,
+                    },
+                }
+            }
+            ("delete", Some(t)) => FileChange::Delete {
+                path: f.path,
+                sha: t.sha.clone(),
+            },
+            ("delete", None) => {
+                return Err(format!(
+                    "{} n'existe pas, impossible de le supprimer",
+                    f.path
+                ));
+            }
+            (other, _) => return Err(format!("action inconnue « {other} » pour {}", f.path)),
+        };
+        changes.push(change);
+    }
+    Ok((summary, changes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orchestratix_core::{ChatResponse, Priority};
+    use orchestratix_scheduler::QueueConfig;
+    use orchestratix_store::NewTicket;
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn tree() -> Vec<TreeFile> {
+        vec![TreeFile {
+            path: "main.gd".into(),
+            size: 12,
+            sha: "sha-main".into(),
+        }]
+    }
+
+    fn cfg() -> DeveloperConfig {
+        DeveloperConfig {
+            model: "test".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn proposal_maps_to_create_update_delete() {
+        let raw = r#"{"summary": "ok", "files": [
+            {"path": "main.gd", "action": "write", "content": "extends Node"},
+            {"path": "score.gd", "action": "write", "content": "extends Label"}
+        ]}"#;
+        let (summary, changes) = parse_proposal(raw, &tree(), &cfg()).unwrap();
+        assert_eq!(summary, "ok");
+        assert!(matches!(&changes[0], FileChange::Update { sha, .. } if sha == "sha-main"));
+        assert!(matches!(&changes[1], FileChange::Create { .. }));
+
+        let raw = r#"{"summary": "ménage", "files": [{"path": "main.gd", "action": "delete"}]}"#;
+        let (_, changes) = parse_proposal(raw, &tree(), &cfg()).unwrap();
+        assert!(matches!(&changes[0], FileChange::Delete { .. }));
+    }
+
+    #[test]
+    fn proposal_guards() {
+        let cases = [
+            ("pas du json", "JSON illisible"),
+            (r#"{"summary": "", "files": []}"#, "summary est vide"),
+            (r#"{"summary": "x", "files": []}"#, "aucun fichier"),
+            (
+                r#"{"summary": "x", "files": [{"path": "../x", "action": "write", "content": "a"}]}"#,
+                "chemin invalide",
+            ),
+            (
+                r#"{"summary": "x", "files": [{"path": "a.gd", "action": "write"}]}"#,
+                "content manquant",
+            ),
+            (
+                r#"{"summary": "x", "files": [{"path": "nope.gd", "action": "delete"}]}"#,
+                "n'existe pas",
+            ),
+            (
+                r#"{"summary": "x", "files": [{"path": "a", "action": "write", "content": "1"}, {"path": "a", "action": "write", "content": "2"}]}"#,
+                "deux fois",
+            ),
+        ];
+        for (raw, expected) in cases {
+            let err = parse_proposal(raw, &tree(), &cfg()).unwrap_err();
+            assert!(err.contains(expected), "{raw} → {err}");
+        }
+    }
+
+    /// Moteur factice qui renvoie des réponses préparées, dans l'ordre.
+    #[derive(Clone)]
+    struct Scripted(Arc<Mutex<VecDeque<String>>>);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("plus de réponse préparée")]
+    struct Exhausted;
+
+    impl Engine for Scripted {
+        type Error = Exhausted;
+        async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, Exhausted> {
+            assert!(req.json_schema.is_some());
+            let content = self.0.lock().unwrap().pop_front().ok_or(Exhausted)?;
+            Ok(ChatResponse {
+                message: ChatMessage::assistant(content),
+                prompt_tokens: 100,
+                completion_tokens: 10,
+                duration: Duration::ZERO,
+            })
+        }
+        async fn unload(&self, _: &str) -> Result<(), Exhausted> {
+            Ok(())
+        }
+    }
+
+    async fn forge_mock() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"full_name": "hugo/jeu", "default_branch": "main", "empty": false}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/git/trees/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tree": [{"path": "main.gd", "type": "blob", "size": 12, "sha": "sha-main"}],
+                "truncated": false
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/contents/main.gd"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"content": "ZXh0ZW5kcyBOb2RlCg=="})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn run(
+        answers: &[&str],
+        forge: &MockServer,
+        store: &mut Store,
+        id: TicketId,
+    ) -> Result<DeveloperOutcome, DeveloperError> {
+        let engine = Scripted(Arc::new(Mutex::new(
+            answers.iter().map(|s| s.to_string()).collect(),
+        )));
+        let (queue, worker) = GpuQueue::new(engine, QueueConfig::default());
+        let client = ForgejoClient::new(&forge.uri(), "jeton");
+        let work = async move {
+            let r = work_on_ticket(&queue, &client, store, id, &cfg()).await;
+            drop(queue);
+            r
+        };
+        let (result, ()) = tokio::join!(work, worker.run());
+        result
+    }
+
+    fn new_ticket(store: &mut Store) -> TicketId {
+        store
+            .create_ticket(NewTicket {
+                title: "Afficher le score".into(),
+                acceptance_criteria: vec!["Un Label montre le score".into()],
+                priority: Priority::Normal,
+                repository: Some("hugo/jeu".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn ticket_goes_to_review_with_a_pull_request_after_one_retry() {
+        let forge = forge_mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/jeu/contents"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"commit": {"sha": "c1"}})),
+            )
+            .expect(1)
+            .mount(&forge)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(
+                    json!({"number": 3, "html_url": "http://forge/hugo/jeu/pulls/3"}),
+                ),
+            )
+            .expect(1)
+            .mount(&forge)
+            .await;
+
+        let mut store = Store::open_in_memory().unwrap();
+        let id = new_ticket(&mut store);
+        let outcome = run(
+            &[
+                "je ne sais pas faire du JSON",
+                r#"{"summary": "Ajoute un Label de score.", "files": [{"path": "score.gd", "action": "write", "content": "extends Label\n"}]}"#,
+            ],
+            &forge,
+            &mut store,
+            id,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.pull_request.number, 3);
+        assert_eq!(outcome.branch, "orchestratix/ticket-1-1");
+        assert_eq!(outcome.changed_files, ["score.gd"]);
+        assert_eq!(outcome.prompt_tokens, 200);
+
+        let t = store.ticket(id).unwrap();
+        assert_eq!(t.status(), TicketStatus::InReview);
+        assert_eq!(t.pull_request, Some(3));
+        let notes: Vec<_> = store
+            .events(id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.note)
+            .collect();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("Essai 1 : réponse du modèle refusée"))
+        );
+        assert!(notes.last().unwrap().contains("Pull request n° 3"));
+
+        // Une deuxième tentative est refusée : la PR existe déjà.
+        let again = run(&[], &forge, &mut store, id).await;
+        assert!(matches!(again, Err(DeveloperError::NotReady(_))));
+    }
+
+    #[tokio::test]
+    async fn invalid_answers_block_the_ticket_and_it_can_be_retried() {
+        let forge = forge_mock().await;
+        let mut store = Store::open_in_memory().unwrap();
+        let id = new_ticket(&mut store);
+        let bad = r#"{"summary": "x", "files": [{"path": ".git/config", "action": "write", "content": "x"}]}"#;
+
+        let err = run(&[bad, bad], &forge, &mut store, id).await.unwrap_err();
+        assert!(matches!(err, DeveloperError::Rejected(ref r) if r.contains("protégé")));
+        assert_eq!(store.ticket(id).unwrap().status(), TicketStatus::Blocked);
+
+        // Relancé depuis « Bloqué », le ticket repart « En cours » sur une nouvelle branche.
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/jeu/contents"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"commit": {"sha": "c2"}})),
+            )
+            .mount(&forge)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(
+                    json!({"number": 4, "html_url": "http://forge/hugo/jeu/pulls/4"}),
+                ),
+            )
+            .mount(&forge)
+            .await;
+        let good = r#"{"summary": "ok", "files": [{"path": "main.gd", "action": "write", "content": "extends Node2D\n"}]}"#;
+        let outcome = run(&[good], &forge, &mut store, id).await.unwrap();
+        assert_eq!(outcome.branch, "orchestratix/ticket-1-2");
+    }
+}
