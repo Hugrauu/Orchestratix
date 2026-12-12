@@ -12,51 +12,121 @@ impl fmt::Display for AgentId {
     }
 }
 
-/// Poste occupé par un agent dans l'équipe de développement agile.
+/// Équipe de l'organigramme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Team {
+    /// Direction : le chef de projet, qui rend compte à Hugo (le directeur).
+    Direction,
+    /// Équipe de développement.
+    Development,
+    /// Équipe de test (vérification des exigences).
+    Test,
+    /// Qualité et livraison.
+    Quality,
+}
+
+impl Team {
+    /// Toutes les équipes, dans l'ordre de l'organigramme.
+    pub const ALL: [Team; 4] = [
+        Team::Direction,
+        Team::Development,
+        Team::Test,
+        Team::Quality,
+    ];
+
+    /// Nom de l'équipe, en français.
+    pub fn title(self) -> &'static str {
+        match self {
+            Team::Direction => "Direction",
+            Team::Development => "Équipe de développement",
+            Team::Test => "Équipe de test",
+            Team::Quality => "Qualité",
+        }
+    }
+}
+
+impl fmt::Display for Team {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.title())
+    }
+}
+
+/// Poste occupé par un agent. Hugo, le directeur, n'est pas un agent : il
+/// répond aux questions du chef de projet et valide le cahier des charges et
+/// la recette de chaque version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
-    /// Écrit et priorise le backlog, planifie les sprints, remonte les métriques.
+    /// Interroge Hugo, tient le cahier des charges, découpe le besoin en
+    /// versions et tickets globaux, décide de l'action suivante.
     ProjectManager,
-    /// Prend un ticket, crée une branche, code et ouvre une pull request.
+    /// Découpe un ticket global en tâches liées aux exigences, tient la note
+    /// d'architecture, priorise les anomalies.
+    DevLead,
+    /// Prend une tâche, code et ouvre une pull request.
     Developer,
     /// Relit chaque PR, demande des changements ou approuve.
     Reviewer,
-    /// Écrit et lance les tests, vérifie les critères d'acceptation.
+    /// Écrit les tests unitaires d'une tâche avant le code (TDD) et lit le
+    /// verdict de la CI.
+    DevTester,
+    /// Écrit le plan de vérification (méthode I/A/D/T par exigence) et tient
+    /// la traçabilité exigences/tests.
+    TestLead,
+    /// Exécute les campagnes de vérification, analyse les échecs et ouvre
+    /// les anomalies.
     Tester,
-    /// Maintient la CI/CD, fusionne les PR approuvées et testées.
-    Integrator,
-    /// Résume les fils, tient la mémoire partagée et la documentation.
-    Secretary,
+    /// Vérifie que les exigences sont SMART, que les tests prouvent bien les
+    /// exigences, la sécurité du code et la propreté du dépôt.
+    QualityManager,
+    /// Fusionne les PR approuvées et testées, tague les versions, tient le
+    /// journal des versions.
+    ReleaseManager,
 }
 
 impl Role {
-    /// Tous les postes connus, dans l'ordre de l'organigramme.
-    pub const ALL: [Role; 6] = [
+    /// Tous les postes, dans l'ordre de l'organigramme.
+    pub const ALL: [Role; 9] = [
         Role::ProjectManager,
+        Role::DevLead,
         Role::Developer,
         Role::Reviewer,
+        Role::DevTester,
+        Role::TestLead,
         Role::Tester,
-        Role::Integrator,
-        Role::Secretary,
+        Role::QualityManager,
+        Role::ReleaseManager,
     ];
 
-    /// Équipe minimale de la première étape de la feuille de route.
+    /// Équipe minimale pour faire avancer un ticket.
     pub const MINIMAL_TEAM: [Role; 4] = [
         Role::ProjectManager,
         Role::Developer,
         Role::Reviewer,
-        Role::Tester,
+        Role::DevTester,
     ];
 
     /// Intitulé du poste, en français.
     pub fn title(self) -> &'static str {
         match self {
             Role::ProjectManager => "Chef de projet",
+            Role::DevLead => "Responsable dev",
             Role::Developer => "Développeur",
             Role::Reviewer => "Relecteur",
+            Role::DevTester => "Testeur dev",
+            Role::TestLead => "Chef testeur",
             Role::Tester => "Testeur",
-            Role::Integrator => "Intégrateur",
-            Role::Secretary => "Secrétaire",
+            Role::QualityManager => "Responsable qualité",
+            Role::ReleaseManager => "Responsable release",
+        }
+    }
+
+    /// Équipe du poste.
+    pub fn team(self) -> Team {
+        match self {
+            Role::ProjectManager => Team::Direction,
+            Role::DevLead | Role::Developer | Role::Reviewer | Role::DevTester => Team::Development,
+            Role::TestLead | Role::Tester => Team::Test,
+            Role::QualityManager | Role::ReleaseManager => Team::Quality,
         }
     }
 
@@ -64,21 +134,34 @@ impl Role {
     pub fn summary(self) -> &'static str {
         match self {
             Role::ProjectManager => {
-                "Écrit et priorise le backlog, découpe en tickets, planifie les sprints, remonte les métriques"
+                "Interroge Hugo, tient le cahier des charges (exigences SMART), découpe en versions et tickets globaux, décide de la suite"
             }
-            Role::Developer => "Prend un ticket, crée une branche, code, ouvre une pull request",
+            Role::DevLead => {
+                "Découpe les tickets globaux en tâches liées aux exigences, tient l'architecture, priorise les anomalies"
+            }
+            Role::Developer => "Prend une tâche, code sur sa branche, ouvre une pull request",
             Role::Reviewer => "Relit chaque PR, commente, demande des changements ou approuve",
-            Role::Tester => {
-                "Écrit et lance les tests, vérifie les critères d'acceptation, signale les anomalies"
+            Role::DevTester => {
+                "Écrit les tests unitaires d'une tâche avant le code (TDD), lit le verdict de la CI"
             }
-            Role::Integrator => "Maintient la CI/CD, fusionne les PR approuvées et testées",
-            Role::Secretary => "Résume les fils, tient la mémoire partagée et la documentation",
+            Role::TestLead => {
+                "Écrit le plan de vérification (I/A/D/T), tient la traçabilité exigences/tests"
+            }
+            Role::Tester => {
+                "Exécute les campagnes de vérification, analyse les échecs, ouvre les anomalies"
+            }
+            Role::QualityManager => {
+                "Exigences SMART, tests pertinents, sécurité du code, dépôt propre, audit de version"
+            }
+            Role::ReleaseManager => {
+                "Fusionne les PR approuvées et testées, tague les versions, tient le journal des versions"
+            }
         }
     }
 
     /// Indique si ce poste peut refuser un livrable.
     pub fn can_reject_deliverable(self) -> bool {
-        !matches!(self, Role::Developer | Role::Secretary)
+        !matches!(self, Role::Developer | Role::DevLead)
     }
 }
 
@@ -108,12 +191,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_developer_and_secretary_cannot_reject() {
+    fn only_dev_lead_and_developer_cannot_reject() {
         let cannot: Vec<Role> = Role::ALL
             .into_iter()
             .filter(|r| !r.can_reject_deliverable())
             .collect();
-        assert_eq!(cannot, vec![Role::Developer, Role::Secretary]);
+        assert_eq!(cannot, vec![Role::DevLead, Role::Developer]);
+    }
+
+    #[test]
+    fn every_team_has_a_role() {
+        for team in Team::ALL {
+            assert!(Role::ALL.iter().any(|r| r.team() == team), "{team}");
+        }
     }
 
     #[test]
