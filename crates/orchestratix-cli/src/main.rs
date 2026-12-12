@@ -161,6 +161,20 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
+    /// Agent de ménage : ferme les pull requests et supprime les branches des
+    /// agents qu'aucun ticket en cours ne suit plus, ferme les tickets Forgejo
+    /// orphelins ou en double. Ne touche jamais à ce qui a été créé à la main.
+    Menage {
+        /// Montre ce qui serait fait, sans rien changer.
+        #[arg(long)]
+        essai: bool,
+        /// Dépôts à ranger en plus de ceux déjà connus, séparés par des
+        /// virgules.
+        #[arg(long = "depot", env = "ORCHESTRATIX_DEPOT", value_delimiter = ',')]
+        depots: Vec<String>,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
     /// Enchaîne développeur, relecteur, testeur et intégrateur jusqu'au ticket
     /// terminé, au blocage ou à l'escalade au chef de projet.
     Cycle {
@@ -309,14 +323,58 @@ struct ForgeArgs {
     /// Jeton d'accès Forgejo (Paramètres › Applications).
     #[arg(long, env = "ORCHESTRATIX_FORGEJO_TOKEN", hide_env_values = true)]
     jeton: Option<String>,
-    /// Jeton du compte Forgejo du relecteur (par défaut le même). Avec un
-    /// compte à part, le relecteur peut vraiment approuver ou refuser la PR.
+    /// Jeton du compte Forgejo du relecteur (par défaut le jeton principal).
+    /// Avec un compte à part, le relecteur peut vraiment approuver ou
+    /// refuser la PR.
     #[arg(
         long,
         env = "ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR",
         hide_env_values = true
     )]
     jeton_relecteur: Option<String>,
+    /// Jeton du compte Forgejo du développeur (par défaut le jeton principal).
+    #[arg(
+        long,
+        env = "ORCHESTRATIX_FORGEJO_TOKEN_DEVELOPPEUR",
+        hide_env_values = true
+    )]
+    jeton_developpeur: Option<String>,
+    /// Jeton du compte Forgejo du testeur (par défaut le jeton principal).
+    #[arg(
+        long,
+        env = "ORCHESTRATIX_FORGEJO_TOKEN_TESTEUR",
+        hide_env_values = true
+    )]
+    jeton_testeur: Option<String>,
+    /// Jeton du compte Forgejo de l'intégrateur (par défaut le jeton principal).
+    #[arg(
+        long,
+        env = "ORCHESTRATIX_FORGEJO_TOKEN_INTEGRATEUR",
+        hide_env_values = true
+    )]
+    jeton_integrateur: Option<String>,
+    /// Jeton du compte Forgejo du chef de projet, qui publie aussi les
+    /// tickets (par défaut le jeton principal).
+    #[arg(long, env = "ORCHESTRATIX_FORGEJO_TOKEN_CHEF", hide_env_values = true)]
+    jeton_chef: Option<String>,
+    /// Jeton du compte Forgejo de l'agent de ménage (par défaut le jeton
+    /// principal).
+    #[arg(
+        long,
+        env = "ORCHESTRATIX_FORGEJO_TOKEN_MENAGE",
+        hide_env_values = true
+    )]
+    jeton_menage: Option<String>,
+}
+
+/// Un client Forgejo par agent : chacun signe ses actions de son propre compte.
+struct Accounts {
+    developer: ForgejoClient,
+    reviewer: ForgejoClient,
+    tester: ForgejoClient,
+    integrator: ForgejoClient,
+    manager: ForgejoClient,
+    janitor: ForgejoClient,
 }
 
 /// Aide affichée quand le jeton Forgejo manque ou est refusé.
@@ -344,12 +402,24 @@ impl ForgeArgs {
         Ok(ForgejoClient::new(&self.forgejo, self.token()?))
     }
 
-    fn reviewer_client(&self) -> Result<ForgejoClient> {
-        let token = match self.jeton_relecteur.as_deref().map(str::trim) {
+    /// Client du compte d'un agent, ou du compte principal sans jeton à part.
+    fn agent_client(&self, token: &Option<String>) -> Result<ForgejoClient> {
+        let token = match token.as_deref().map(str::trim) {
             Some(t) if !t.is_empty() => t.to_string(),
             _ => self.token()?,
         };
         Ok(ForgejoClient::new(&self.forgejo, token))
+    }
+
+    fn accounts(&self) -> Result<Accounts> {
+        Ok(Accounts {
+            developer: self.agent_client(&self.jeton_developpeur)?,
+            reviewer: self.agent_client(&self.jeton_relecteur)?,
+            tester: self.agent_client(&self.jeton_testeur)?,
+            integrator: self.agent_client(&self.jeton_integrateur)?,
+            manager: self.agent_client(&self.jeton_chef)?,
+            janitor: self.agent_client(&self.jeton_menage)?,
+        })
     }
 }
 
@@ -490,7 +560,7 @@ fn main() -> ExitCode {
             },
         ),
         Command::Synchroniser { depots, forge } => open_store(cli.base).and_then(|mut store| {
-            let client = forge.client()?;
+            let client = forge.accounts()?.manager;
             runtime().block_on(async {
                 if !synchronize(&client, &mut store, &depots, true).await {
                     return Err("synchronisation incomplète".into());
@@ -498,9 +568,22 @@ fn main() -> ExitCode {
                 Ok(())
             })
         }),
+        Command::Menage {
+            essai,
+            depots,
+            forge,
+        } => open_store(cli.base).and_then(|store| {
+            let client = forge.accounts()?.janitor;
+            runtime().block_on(async {
+                if !tidy(&client, &store, &depots, essai, true).await {
+                    return Err("ménage incomplet".into());
+                }
+                Ok(())
+            })
+        }),
         Command::Metriques => open_store(cli.base).and_then(|store| metriques(&store)),
         Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
-            let client = forge.client()?;
+            let client = forge.accounts()?.integrator;
             runtime()
                 .block_on(integrate(&client, &mut store, TicketId(ticket)))
                 .map(|_| ())
@@ -746,8 +829,7 @@ fn agents(
 /// modèle chargé à la fois.
 struct Crew<'a, E: orchestratix_core::Engine> {
     queue: &'a GpuQueue<E>,
-    forge: ForgejoClient,
-    review_forge: ForgejoClient,
+    forge: Accounts,
     dev: DeveloperConfig,
     reviewer: ReviewerConfig,
     tester: TesterConfig,
@@ -762,13 +844,12 @@ async fn run_agents(
     id: TicketId,
     mode: Mode,
 ) -> Result {
-    let (dev_forge, review_forge) = (forge.client()?, forge.reviewer_client()?);
+    let accounts = forge.accounts()?;
     let (queue, worker) = GpuQueue::new(OllamaClient::new(ollama), QueueConfig::default());
     let work = async move {
         let crew = Crew {
             queue: &queue,
-            forge: dev_forge,
-            review_forge,
+            forge: accounts,
             dev: team.developer(),
             reviewer: team.reviewer(),
             tester: team.tester(),
@@ -817,7 +898,7 @@ async fn cycle<E: orchestratix_core::Engine>(
                 println!("Ticket {id} : pull request approuvée et testée, prête à être fusionnée.");
                 break;
             }
-            if integrate(&crew.forge, store, id).await? {
+            if integrate(&crew.forge.integrator, store, id).await? {
                 break;
             }
             // La CI a échoué après mise à jour : nouveau tour.
@@ -840,7 +921,7 @@ async fn cycle<E: orchestratix_core::Engine>(
             if !merge {
                 break;
             }
-            if integrate(&crew.forge, store, id).await? {
+            if integrate(&crew.forge.integrator, store, id).await? {
                 break;
             }
         }
@@ -857,16 +938,21 @@ async fn plan<E: orchestratix_core::Engine>(
         "Le chef de projet ({}) découpe l'objectif {id}…",
         crew.manager.model
     );
-    let plan =
-        orchestratix_agents::manager::plan_goal(crew.queue, &crew.forge, store, id, &crew.manager)
-            .await?;
+    let plan = orchestratix_agents::manager::plan_goal(
+        crew.queue,
+        &crew.forge.manager,
+        store,
+        id,
+        &crew.manager,
+    )
+    .await?;
     println!("Chef de projet : {}", plan.summary);
     print_tickets(store, &plan.tickets)?;
     eprintln!(
         "  [{} tokens lus, {} générés]",
         plan.prompt_tokens, plan.completion_tokens
     );
-    synchronize(&crew.forge, store, &[], false).await;
+    synchronize(&crew.forge.manager, store, &[], false).await;
     println!("Lancez « orchestratix equipe » pour faire travailler l'équipe.");
     Ok(())
 }
@@ -893,7 +979,7 @@ async fn unblock<E: orchestratix_core::Engine>(
     );
     let r = orchestratix_agents::manager::resolve_blocked(
         crew.queue,
-        &crew.forge,
+        &crew.forge.manager,
         store,
         id,
         &crew.manager,
@@ -940,9 +1026,13 @@ async fn run_team<E: orchestratix_core::Engine>(
     let mut cycles: HashMap<TicketId, usize> = HashMap::new();
     let mut skip: HashSet<TicketId> = HashSet::new();
     let mut handled = 0;
+    // Ménage après une première synchronisation, pour qu'il voie quels
+    // tickets Forgejo sont bien suivis.
+    synchronize(&crew.forge.manager, store, depots, false).await;
+    tidy(&crew.forge.janitor, store, depots, false, false).await;
     loop {
         // Forgejo d'abord : tickets ouverts ou fermés à la main par Hugo.
-        synchronize(&crew.forge, store, depots, false).await;
+        synchronize(&crew.forge.manager, store, depots, false).await;
         for goal in manager::close_finished_goals(store)? {
             println!("Chef de projet : objectif {goal} atteint.");
         }
@@ -1003,7 +1093,8 @@ async fn run_team<E: orchestratix_core::Engine>(
             eprintln!("Ticket {id} bloqué : {e}");
         }
     }
-    synchronize(&crew.forge, store, depots, false).await;
+    synchronize(&crew.forge.manager, store, depots, false).await;
+    tidy(&crew.forge.janitor, store, depots, false, false).await;
     let waiting: Vec<Ticket> = store
         .tickets()?
         .into_iter()
@@ -1028,20 +1119,9 @@ async fn synchronize(
     extra: &[String],
     verbose: bool,
 ) -> bool {
-    let mut repos: Vec<String> = extra
-        .iter()
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty())
-        .collect();
-    match store.tickets() {
-        Ok(tickets) => repos.extend(tickets.into_iter().filter_map(|t| t.repository)),
-        Err(e) => {
-            eprintln!("Synchronisation impossible : {e}");
-            return false;
-        }
-    }
-    repos.sort();
-    repos.dedup();
+    let Some(repos) = known_repositories(store, extra) else {
+        return false;
+    };
     let mut ok = true;
     for repo in repos {
         match orchestratix_agents::sync::sync_repository(forge, store, &repo).await {
@@ -1063,6 +1143,64 @@ async fn synchronize(
             }
             Err(e) => {
                 eprintln!("Synchronisation de {repo} avec Forgejo impossible : {e}");
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+/// Dépôts connus de la base, plus ceux passés en option.
+fn known_repositories(store: &Store, extra: &[String]) -> Option<Vec<String>> {
+    let mut repos: Vec<String> = extra
+        .iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    match store.tickets() {
+        Ok(tickets) => repos.extend(tickets.into_iter().filter_map(|t| t.repository)),
+        Err(e) => {
+            eprintln!("Liste des dépôts impossible : {e}");
+            return None;
+        }
+    }
+    repos.sort();
+    repos.dedup();
+    Some(repos)
+}
+
+/// Passe l'agent de ménage sur les dépôts connus. Renvoie faux en cas d'échec.
+async fn tidy(
+    forge: &ForgejoClient,
+    store: &Store,
+    extra: &[String],
+    dry_run: bool,
+    verbose: bool,
+) -> bool {
+    let Some(repos) = known_repositories(store, extra) else {
+        return false;
+    };
+    let verb = if dry_run { "fermerait" } else { "ferme" };
+    let mut ok = true;
+    for repo in repos {
+        match orchestratix_agents::janitor::tidy_repository(forge, store, &repo, dry_run).await {
+            Ok(r) => {
+                for (n, reason) in &r.closed_pull_requests {
+                    println!("Ménage ({repo}) : {verb} la pull request n° {n} ({reason}).");
+                }
+                for b in &r.deleted_branches {
+                    let verb = if dry_run { "supprimerait" } else { "supprime" };
+                    println!("Ménage ({repo}) : {verb} la branche {b}.");
+                }
+                for (n, reason) in &r.closed_issues {
+                    println!("Ménage ({repo}) : {verb} le ticket Forgejo n° {n} ({reason}).");
+                }
+                if verbose && r.is_empty() {
+                    println!("Ménage ({repo}) : rien à ranger.");
+                }
+            }
+            Err(e) => {
+                eprintln!("Ménage de {repo} impossible : {e}");
                 ok = false;
             }
         }
@@ -1122,7 +1260,7 @@ async fn develop<E: orchestratix_core::Engine>(
     store: &mut Store,
     id: TicketId,
 ) -> Result {
-    let (queue, forge, config) = (crew.queue, &crew.forge, &crew.dev);
+    let (queue, forge, config) = (crew.queue, &crew.forge.developer, &crew.dev);
     eprintln!(
         "Le développeur ({}) travaille sur le ticket {id}…",
         config.model
@@ -1152,7 +1290,7 @@ async fn review<E: orchestratix_core::Engine>(
     store: &mut Store,
     id: TicketId,
 ) -> Result<orchestratix_agents::ReviewOutcome> {
-    let (queue, forge, config) = (crew.queue, &crew.review_forge, &crew.reviewer);
+    let (queue, forge, config) = (crew.queue, &crew.forge.reviewer, &crew.reviewer);
     eprintln!("Le relecteur ({}) relit le ticket {id}…", config.model);
     let outcome = orchestratix_agents::review_ticket(queue, forge, store, id, config).await?;
     let verdict = match outcome.verdict {
@@ -1184,7 +1322,7 @@ async fn test<E: orchestratix_core::Engine>(
     store: &mut Store,
     id: TicketId,
 ) -> Result<orchestratix_agents::TestOutcome> {
-    let (queue, forge, config) = (crew.queue, &crew.forge, &crew.tester);
+    let (queue, forge, config) = (crew.queue, &crew.forge.tester, &crew.tester);
     eprintln!(
         "Le testeur ({}) écrit des tests pour le ticket {id}…",
         config.model
