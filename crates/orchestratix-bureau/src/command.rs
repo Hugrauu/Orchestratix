@@ -1,0 +1,310 @@
+//! Les commandes lancées depuis l'interface passent par le programme
+//! `orchestratix` lui-même : mêmes options, mêmes règles (une commande
+//! d'agent devient un ordre si l'équipe travaille), aucune logique recopiée.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+/// Commandes proposées à côté du champ, avec ce qu'elles font.
+pub const COMMANDS: [(&str, &str); 16] = [
+    ("travailler ", "Développeur sur un ticket"),
+    ("relire ", "Relecteur sur la PR d'un ticket"),
+    ("tester ", "Testeur dev : tests d'abord ou verdict de la CI"),
+    ("integrer ", "Fusion d'une PR approuvée et testée"),
+    ("cycle ", "Fait avancer un ticket d'une étape"),
+    ("debloquer ", "Chef de projet : reprend un ticket bloqué"),
+    ("menage", "Responsable qualité : ménage et failles"),
+    ("objectif \"\" --depot ", "Nouvel objectif à cadrer"),
+    ("ticket liste", "Liste des tickets"),
+    ("ticket voir ", "Un ticket et son journal"),
+    ("ticket abandonner ", "Abandonne un ticket"),
+    ("ordre liste", "Ordres en attente"),
+    ("synchroniser", "Tickets ↔ Forgejo"),
+    ("matrice --depot ", "Matrice de conformité"),
+    ("metriques", "Métriques du projet"),
+    ("audit --depot ", "Audit qualité"),
+];
+
+/// Découpe une ligne de commande en mots, comme un terminal : les
+/// guillemets (" ou ') regroupent, l'antislash protège le caractère suivant.
+pub fn split_words(line: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                in_word = true;
+            }
+            (_, '\\') => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    in_word = true;
+                }
+            }
+            (None, c) if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            (_, c) => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("guillemet non refermé".into());
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// Commande(s) lancée(s), dont on suit la sortie.
+pub struct Run {
+    /// Ce qui a été lancé, pour l'affichage.
+    pub line: String,
+    /// Sortie et erreurs, ligne à ligne, au fil de l'eau.
+    pub output: Arc<Mutex<Vec<String>>>,
+    finished: Arc<Mutex<Option<bool>>>,
+}
+
+impl Run {
+    /// `None` tant que ça tourne, puis vrai si tout a réussi.
+    pub fn outcome(&self) -> Option<bool> {
+        *self
+            .finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Lance `orchestratix` et ses arguments.
+#[derive(Clone)]
+pub struct Launcher {
+    program: PathBuf,
+    base: Option<PathBuf>,
+}
+
+impl Launcher {
+    /// `program` : le programme `orchestratix` ; `base` : la base à passer
+    /// avec `--base`, si l'interface en a reçu une.
+    pub fn new(program: PathBuf, base: Option<PathBuf>) -> Self {
+        Self { program, base }
+    }
+
+    fn command(&self, words: &[String]) -> Command {
+        let mut cmd = Command::new(&self.program);
+        if let Some(base) = &self.base {
+            cmd.arg("--base").arg(base);
+        }
+        cmd.args(words);
+        // Pas de couleurs dans la sortie affichée par l'interface.
+        cmd.env("NO_COLOR", "1");
+        cmd
+    }
+
+    /// Lance une commande tapée par Hugo.
+    pub fn run(&self, line: &str, wake: impl Fn() + Send + Clone + 'static) -> Result<Run, String> {
+        self.run_all(line, &[line.to_string()], wake)
+    }
+
+    /// Lance des commandes l'une après l'autre, dans un fil à part ; `wake`
+    /// est appelé à chaque nouvelle ligne (pour redessiner la fenêtre).
+    pub fn run_all(
+        &self,
+        label: &str,
+        lines: &[String],
+        wake: impl Fn() + Send + Clone + 'static,
+    ) -> Result<Run, String> {
+        let mut all = Vec::new();
+        for line in lines {
+            let words = split_words(line)?;
+            if words.is_empty() {
+                return Err("commande vide".into());
+            }
+            if words[0] == "equipe" {
+                return Err("pour lancer l'équipe, utilisez le bouton « Lancer l'équipe »".into());
+            }
+            all.push(words);
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let finished = Arc::new(Mutex::new(None));
+        let run = Run {
+            line: label.to_string(),
+            output: output.clone(),
+            finished: finished.clone(),
+        };
+        let launcher = self.clone();
+        std::thread::spawn(move || {
+            let mut ok = true;
+            for words in all {
+                ok &= launcher.run_one(&words, &output, &wake);
+            }
+            *finished
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ok);
+            wake();
+        });
+        Ok(run)
+    }
+
+    fn run_one(
+        &self,
+        words: &[String],
+        output: &Arc<Mutex<Vec<String>>>,
+        wake: &(impl Fn() + Send + Clone + 'static),
+    ) -> bool {
+        let push = |line: String| {
+            output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line);
+        };
+        let mut child = match self
+            .command(words)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                push(format!("{} introuvable : {e}", self.program.display()));
+                return false;
+            }
+        };
+        let err = child
+            .stderr
+            .take()
+            .map(|e| follow(e, output.clone(), wake.clone()));
+        if let Some(out) = child.stdout.take() {
+            let _ = follow(out, output.clone(), wake.clone()).join();
+        }
+        if let Some(err) = err {
+            let _ = err.join();
+        }
+        child.wait().is_ok_and(|s| s.success())
+    }
+
+    /// Lance `orchestratix equipe` en tâche de fond ; sa sortie va dans
+    /// `log`. L'équipe continue si la fenêtre est fermée.
+    pub fn start_team(&self, log: &Path) -> Result<Child, String> {
+        if let Some(dir) = log.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let file = std::fs::File::create(log).map_err(|e| e.to_string())?;
+        let err = file.try_clone().map_err(|e| e.to_string())?;
+        self.command(&["equipe".to_string()])
+            .stdin(Stdio::null())
+            .stdout(file)
+            .stderr(err)
+            .spawn()
+            .map_err(|e| format!("{} introuvable : {e}", self.program.display()))
+    }
+}
+
+fn follow(
+    stream: impl Read + Send + 'static,
+    output: Arc<Mutex<Vec<String>>>,
+    wake: impl Fn() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(strip_ansi(&line));
+            wake();
+        }
+    })
+}
+
+/// Retire les codes de couleur du terminal.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for n in chars.by_ref() {
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Arrête l'équipe comme un Ctrl+C dans son terminal.
+pub fn interrupt(pid: u32) -> Result<(), String> {
+    let pid = rustix::process::Pid::from_raw(pid as i32).ok_or("numéro de processus invalide")?;
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_like_a_shell() {
+        assert_eq!(
+            split_words(r#"objectif "Un casse-briques" --depot hugo/cb"#).unwrap(),
+            ["objectif", "Un casse-briques", "--depot", "hugo/cb"]
+        );
+        assert_eq!(
+            split_words("repondre Q-3 'l\\'écran ' \"\"").unwrap(),
+            ["repondre", "Q-3", "l'écran ", ""]
+        );
+        assert_eq!(
+            split_words("  menage   --essai ").unwrap(),
+            ["menage", "--essai"]
+        );
+        assert!(split_words("objectif \"oups").is_err());
+    }
+
+    #[test]
+    fn removes_terminal_colours() {
+        assert_eq!(strip_ansi("\u{1b}[32m INFO\u{1b}[0m prêt"), " INFO prêt");
+    }
+
+    #[test]
+    fn runs_a_program_and_reads_its_output() {
+        // `echo` joue le rôle d'orchestratix.
+        let launcher = Launcher::new("echo".into(), Some("/tmp/x.db".into()));
+        let run = launcher
+            .run_all("deux", &["ticket liste".into(), "metriques".into()], || {})
+            .unwrap();
+        while run.outcome().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(run.outcome(), Some(true));
+        assert_eq!(
+            *run.output.lock().unwrap(),
+            [
+                "--base /tmp/x.db ticket liste",
+                "--base /tmp/x.db metriques"
+            ]
+        );
+        let missing = Launcher::new("/nulle/part".into(), None)
+            .run("metriques", || {})
+            .unwrap();
+        while missing.outcome().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(missing.outcome(), Some(false));
+        assert!(launcher.run("equipe", || {}).is_err());
+    }
+}

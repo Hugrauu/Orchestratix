@@ -289,6 +289,35 @@ fn disk_usage(path: &Path) -> (Option<u64>, Option<u64>) {
     }
 }
 
+impl Power {
+    /// « ≈ 187 W (GPU 120 W mesuré, CPU 38 W estimé, reste du PC 30 W
+    /// estimé) ».
+    pub fn summary(&self) -> String {
+        let gpu = self
+            .gpu_watts
+            .map(|w| format!("GPU {w:.0} W mesuré, "))
+            .unwrap_or_else(|| "GPU non mesuré, ".into());
+        let cpu = if self.cpu_measured {
+            "mesuré"
+        } else {
+            "estimé"
+        };
+        format!(
+            "≈ {:.0} W ({gpu}CPU {:.0} W {cpu}, reste du PC {REST_WATTS:.0} W estimé)",
+            self.total_watts, self.cpu_watts
+        )
+    }
+}
+
+/// Énergie lisible : « 85 Wh » ou « 3,42 kWh ».
+pub fn energy_label(wh: f64) -> String {
+    if wh < 1000.0 {
+        format!("{wh:.0} Wh")
+    } else {
+        format!("{:.2} kWh", wh / 1000.0).replace('.', ",")
+    }
+}
+
 /// Octets en Go lisibles (« 9,4 Go »).
 pub fn gigabytes(bytes: u64) -> String {
     format!("{:.1} Go", bytes as f64 / 1e9).replace('.', ",")
@@ -409,5 +438,7 @@ mod tests {
     fn readable_gigabytes() {
         assert_eq!(gigabytes(9_400_000_000), "9,4 Go");
         assert_eq!(megabytes(41_200_000), "41 Mo");
+        assert_eq!(energy_label(85.4), "85 Wh");
+        assert_eq!(energy_label(3420.0), "3,42 kWh");
     }
 }
