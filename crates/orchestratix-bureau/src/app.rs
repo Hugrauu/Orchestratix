@@ -137,7 +137,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Orchestratix").strong());
-            let t = &self.snap.team;
+            let t = self.snap.team.clone();
             let team = match (&t.running, &t.since) {
                 (true, Some(since)) => format!("équipe au travail depuis {since}"),
                 (true, None) => "équipe au travail".into(),
@@ -145,17 +145,38 @@ impl App {
             };
             ui.label(RichText::new(team).color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.snap.team.running {
+                    if ui.button("Arrêter l'équipe").clicked() {
+                        self.confirm_stop = true;
+                    }
+                } else if ui.button("Lancer l'équipe").clicked() {
+                    let log = self.base.with_file_name("equipe.log");
+                    match self.launcher.start_team(&log) {
+                        Ok(child) => self.team = Some(child),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                let n = self.snap.open_questions;
+                if n > 0 {
+                    let text = RichText::new(format!("{n} question(s) pour vous"))
+                        .strong()
+                        .color(Color32::from_rgb(0xe9, 0xd5, 0xff));
+                    if ui
+                        .add(egui::Button::new(text).fill(Color32::from_rgb(0x2e, 0x1f, 0x4d)))
+                        .clicked()
+                    {
+                        self.open_questions();
+                    }
+                }
                 let rendering = if self.cpu_rendering {
                     "Rendu CPU"
                 } else {
                     "Rendu GPU (OpenGL)"
                 };
-                ui.label(
-                    RichText::new(format!(
-                        "{rendering} · 1 image/s (12 quand un agent marche) · en pause si la fenêtre est cachée"
-                    ))
-                    .color(MUTED),
-                );
+                ui.label(RichText::new(format!("{rendering} · 1 image/s")).color(MUTED))
+                    .on_hover_text(
+                        "12 images/s quand un agent marche ; en pause quand la fenêtre est cachée",
+                    );
             });
         });
     }
@@ -211,32 +232,7 @@ impl App {
                 .map(|wh| format!(" · séance {}", energy_label(wh)))
                 .unwrap_or_default();
             style::stat(ui, "Électricité", &format!("{power}{session}"));
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if t.running {
-                    if ui.button("Arrêter l'équipe").clicked() {
-                        self.confirm_stop = true;
-                    }
-                } else if ui.button("Lancer l'équipe").clicked() {
-                    let log = self.base.with_file_name("equipe.log");
-                    match self.launcher.start_team(&log) {
-                        Ok(child) => self.team = Some(child),
-                        Err(e) => self.error = Some(e),
-                    }
-                }
-                let n = self.snap.open_questions;
-                if n > 0 {
-                    let text = RichText::new(format!("{n} question(s) pour vous"))
-                        .strong()
-                        .color(Color32::from_rgb(0xe9, 0xd5, 0xff));
-                    if ui
-                        .add(egui::Button::new(text).fill(Color32::from_rgb(0x2e, 0x1f, 0x4d)))
-                        .clicked()
-                    {
-                        self.open_questions();
-                    }
-                }
-            });
+            style::stat(ui, "CI", &ci_overview(&self.snap.ci));
         });
     }
 
@@ -255,6 +251,12 @@ impl App {
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("gauche")
+            .show(ui, |ui| self.left_content(ui));
+    }
+
+    fn left_content(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.label(RichText::new("Équipes").strong());
         for team in Team::ALL {
@@ -350,6 +352,18 @@ impl App {
         if let Some(wh) = t.total_energy_wh {
             ui.label(format!("Total : {}", energy_label(wh)));
         }
+        ui.add_space(10.0);
+        ui.label(RichText::new("CI").strong());
+        if self.snap.ci.is_empty() {
+            ui.label(
+                RichText::new("relevée toutes les 30 s pendant que l'équipe travaille")
+                    .small()
+                    .color(MUTED),
+            );
+        }
+        for r in &self.snap.ci {
+            style::ci_row(ui, r);
+        }
         if let Some(rss) = m.self_rss {
             ui.add_space(6.0);
             ui.label(
@@ -377,6 +391,12 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.label(agent.state.summary());
                 });
+        }
+        if let Some(ticket) = self.selected_ticket() {
+            for r in self.snap.ci.iter().filter(|r| r.ticket == Some(ticket)) {
+                ui.add_space(6.0);
+                style::ci_row(ui, r);
+            }
         }
         if !self.journal.is_empty() {
             ui.add_space(8.0);
@@ -595,6 +615,36 @@ impl App {
 }
 
 /// Met un texte entre guillemets pour `split_words`.
+/// Résumé de la CI pour le bandeau : « main verte · PR 2 vertes, 1 rouge ».
+fn ci_overview(records: &[orchestratix_store::CiRecord]) -> String {
+    use orchestratix_store::CiVerdict;
+    if records.is_empty() {
+        return "—".into();
+    }
+    let mut parts = Vec::new();
+    for r in records.iter().filter(|r| r.is_main()) {
+        parts.push(format!("{} {}", r.title, r.state.label()));
+    }
+    let prs: Vec<_> = records.iter().filter(|r| !r.is_main()).collect();
+    if !prs.is_empty() {
+        let count = |v: CiVerdict| prs.iter().filter(|r| r.state == v).count();
+        let mut p = Vec::new();
+        for (v, one, many) in [
+            (CiVerdict::Success, "verte", "vertes"),
+            (CiVerdict::Failure, "rouge", "rouges"),
+            (CiVerdict::Pending, "en cours", "en cours"),
+            (CiVerdict::None, "sans CI", "sans CI"),
+        ] {
+            let n = count(v);
+            if n > 0 {
+                p.push(format!("{n} {}", if n > 1 { many } else { one }));
+            }
+        }
+        parts.push(format!("PR : {}", p.join(", ")));
+    }
+    parts.join(" · ")
+}
+
 fn quote(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
