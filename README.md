@@ -17,7 +17,7 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - un client Forgejo (lecture du dépôt, commit sur une nouvelle branche, pull request) ;
 - l'agent développeur : il prend un ticket, lit le dépôt, demande le code au modèle sous forme de JSON contrôlé, vérifie la réponse et ouvre une pull request, puis la corrige si le relecteur le demande ;
 - l'agent relecteur : il relit le diff de la pull request au regard des critères d'acceptation, approuve ou demande des changements, et escalade le ticket au chef de projet après trois renvois ;
-- l'agent testeur : il écrit des tests GUT pour la pull request approuvée, les pousse, attend la CI de Forgejo et renvoie le journal des tests au développeur en cas d'échec ;
+- l'agent testeur, en TDD : il écrit d'abord les tests GUT du ticket sur une nouvelle branche, puis, une fois le code poussé par le développeur, attend la CI de Forgejo et renvoie le journal des tests au développeur en cas d'échec ;
 - l'agent chef de projet : il découpe un objectif en tickets ordonnés, reprend les tickets bloqués (relance depuis la branche principale ou redécoupage) et calcule les métriques du projet ;
 - l'agent intégrateur, sans modèle : il fusionne (squash) la pull request approuvée et testée, met d'abord la branche à jour si `main` a avancé, puis ferme le ticket ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
@@ -145,7 +145,7 @@ orchestratix cycle 1
 
 ### Tests Godot
 
-Le testeur n'exécute jamais de code lui-même : il écrit des tests GUT dans `test/` (il ne peut pas toucher au code du jeu), les pousse sur la pull request, et c'est la CI de Forgejo qui lance Godot sans écran, dans un conteneur. Il faut donc, une fois par dépôt :
+L'équipe travaille en TDD. Le testeur écrit d'abord les tests GUT du ticket dans `test/` (un test par critère d'acceptation, il ne peut pas toucher au code du jeu), sur une nouvelle branche `orchestratix/ticket-…`. Le développeur voit ces tests, écrit le code pour les faire passer sur la même branche (il ne peut pas modifier `test/`) et ouvre la pull request. Le testeur n'exécute jamais de code lui-même : c'est la CI de Forgejo qui lance Godot sans écran, dans un conteneur. Il faut donc, une fois par dépôt :
 
 1. Installer un exécuteur [Forgejo Actions](https://forgejo.org/docs/latest/admin/actions/) (`forgejo-runner`) avec l'étiquette `docker`, et activer Actions sur le dépôt (`installer.sh` le fait).
 2. Lancer `orchestratix depot preparer hugo/jeu` : une pull request ajoute `.forgejo/workflows/tests-godot.yml` (Godot 4.7.2 et GUT 9.7.1, versions modifiables en tête du fichier) et un test d'exemple. Fusionnez-la.
@@ -153,10 +153,10 @@ Le testeur n'exécute jamais de code lui-même : il écrit des tests GUT dans `t
 Ensuite :
 
 ```sh
-orchestratix tester 1     # sur une PR approuvée par le relecteur
+orchestratix tester 1     # tests d'abord, ou verdict de la CI si la PR existe
 ```
 
-Si la CI échoue, le workflow publie la fin du journal des tests en commentaire sur la PR ; le testeur le transmet au développeur et le ticket repasse « En cours ». Si elle réussit, la PR est prête à être fusionnée.
+Si la CI échoue, le workflow publie la fin du journal des tests en commentaire sur la PR ; le testeur le transmet au développeur et le ticket repasse « En cours ». Si elle réussit, les critères d'acceptation sont cochés dans le ticket Forgejo et la PR passe en relecture. Comme les tests vérifient déjà les critères, le relecteur ne bloque plus que pour un vrai bug ou du code sans rapport avec le ticket.
 
 ### Intégration
 
@@ -166,7 +166,7 @@ orchestratix integrer 1
 
 L'intégrateur ne fusionne que si le commit en tête de la PR est à la fois celui approuvé par le relecteur et celui testé, et si la CI est verte. Si `main` a avancé entre-temps, il fusionne `main` dans la branche, attend la CI sur le nouveau commit, puis fusionne la PR (squash, branche supprimée) ; le ticket passe « Terminé ». En cas de conflit, le ticket passe « Bloqué » pour le chef de projet ; si la CI échoue après la mise à jour, le ticket repart chez le développeur. Une PR déjà fusionnée à la main clôt simplement le ticket.
 
-`orchestratix cycle 1` enchaîne désormais développeur, relecteur, testeur et intégrateur jusqu'au ticket terminé ; `--sans-fusion` s'arrête à la PR approuvée et testée.
+`orchestratix cycle 1` enchaîne tests d'abord, code, CI, relecture et fusion, jusqu'au ticket terminé : chaque ticket vert part dans `main` aussitôt (intégration au fil de l'eau) ; `--sans-fusion` s'arrête à la PR testée et approuvée.
 
 Au troisième renvoi (relecture ou tests), le ticket passe « Bloqué » pour le chef de projet.
 
@@ -178,7 +178,7 @@ orchestratix equipe
 orchestratix metriques
 ```
 
-`objectif` enregistre l'objectif et le fait découper par le chef de projet en tickets courts (au plus 8), dans l'ordre où ils doivent être faits, chacun avec ses critères d'acceptation. `equipe` fait ensuite travailler tout le monde sans intervention : le ticket le plus prioritaire passe par développeur, relecteur, testeur et intégrateur, puis le suivant, jusqu'à ce que l'objectif soit atteint.
+`objectif` enregistre l'objectif et le fait découper par le chef de projet en tickets courts (au plus 8), dans l'ordre où ils doivent être faits, chacun avec ses critères d'acceptation. `equipe` fait ensuite travailler tout le monde sans intervention : le ticket le plus prioritaire passe par le testeur (tests d'abord), le développeur, la CI, le relecteur et l'intégrateur, puis le suivant, jusqu'à ce que l'objectif soit atteint.
 
 Quand un ticket est bloqué, le chef de projet le reprend (`orchestratix debloquer 3` pour le faire à la main) :
 

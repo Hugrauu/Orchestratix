@@ -22,4 +22,7 @@ pub use developer::{DeveloperConfig, DeveloperError, DeveloperOutcome, work_on_t
 pub use integrator::{IntegrationOutcome, IntegratorConfig, IntegratorError, integrate_ticket};
 pub use manager::{GoalPlan, ManagerConfig, ManagerError, Resolution};
 pub use reviewer::{ReviewOutcome, ReviewerConfig, ReviewerError, Verdict, review_ticket};
-pub use tester::{TestOutcome, TestVerdict, TesterConfig, TesterError, test_ticket};
+pub use tester::{
+    TestOutcome, TestVerdict, TesterConfig, TesterError, TestsWritten, check_ci, needs_tests_first,
+    write_tests,
+};

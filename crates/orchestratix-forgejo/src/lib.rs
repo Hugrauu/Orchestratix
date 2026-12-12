@@ -544,6 +544,29 @@ impl ForgejoClient {
         Ok(list.into_iter().map(|c| c.body).collect())
     }
 
+    /// Dernier commit d'une branche, ou `None` si elle n'existe pas.
+    pub async fn branch_head(&self, repo: &RepoRef, branch: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            commit: Head,
+        }
+        #[derive(Deserialize)]
+        struct Head {
+            id: String,
+        }
+        let r: Result<Raw> = self
+            .send(
+                self.http
+                    .get(self.url(repo, &format!("/branches/{branch}"))),
+            )
+            .await;
+        match r {
+            Ok(raw) => Ok(Some(raw.commit.id)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Indique si une branche existe.
     pub async fn branch_exists(&self, repo: &RepoRef, branch: &str) -> Result<bool> {
         #[derive(Deserialize)]
