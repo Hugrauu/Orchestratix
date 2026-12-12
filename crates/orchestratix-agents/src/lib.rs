@@ -7,6 +7,7 @@
 
 mod ci;
 pub mod developer;
+pub mod documents;
 pub mod godot_ci;
 mod guard;
 pub mod integrator;
