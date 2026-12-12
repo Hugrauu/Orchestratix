@@ -96,11 +96,21 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Enchaîne développeur, relecteur et testeur jusqu'à une PR approuvée et
-    /// testée, au blocage ou à l'escalade au chef de projet.
+    /// Fusionne la PR d'un ticket approuvé et testé, et clôt le ticket.
+    Integrer {
+        /// Numéro du ticket.
+        ticket: u64,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Enchaîne développeur, relecteur, testeur et intégrateur jusqu'au ticket
+    /// terminé, au blocage ou à l'escalade au chef de projet.
     Cycle {
         /// Numéro du ticket.
         ticket: u64,
+        /// S'arrête à la PR prête, sans la fusionner.
+        #[arg(long)]
+        sans_fusion: bool,
         #[command(flatten)]
         equipe: TeamArgs,
         #[command(flatten)]
@@ -285,9 +295,25 @@ fn main() -> ExitCode {
         } => agents(cli.base, &cli.ollama, &forge, &equipe, ticket, Mode::Test),
         Command::Cycle {
             ticket,
+            sans_fusion,
             equipe,
             forge,
-        } => agents(cli.base, &cli.ollama, &forge, &equipe, ticket, Mode::Cycle),
+        } => agents(
+            cli.base,
+            &cli.ollama,
+            &forge,
+            &equipe,
+            ticket,
+            Mode::Cycle {
+                merge: !sans_fusion,
+            },
+        ),
+        Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
+            let client = ForgejoClient::new(&forge.forgejo, forge.jeton.clone());
+            runtime()
+                .block_on(integrate(&client, &mut store, TicketId(ticket)))
+                .map(|_| ())
+        }),
         Command::Depot(DepotCommand::Preparer { depot, forge }) => {
             runtime().block_on(preparer(&depot, &forge))
         }
@@ -466,7 +492,7 @@ enum Mode {
     Develop,
     Review,
     Test,
-    Cycle,
+    Cycle { merge: bool },
 }
 
 fn agents(
@@ -517,7 +543,7 @@ async fn run_agents(
                 Mode::Test => test(&queue, &dev_forge, store, id, &tester)
                     .await
                     .map(|_| ()),
-                Mode::Cycle => {
+                Mode::Cycle { merge } => {
                     // Chaque renvoi (relecture ou tests) compte : au-delà du
                     // maximum, le ticket est déjà escaladé au chef de projet.
                     for _ in 0..=Ticket::MAX_REVIEW_REJECTIONS {
@@ -525,9 +551,20 @@ async fn run_agents(
                             develop(&queue, &dev_forge, store, id, &dev).await?;
                         }
                         let t = store.ticket(id)?;
-                        if t.tested_commit.is_some() && t.tested_commit == t.approved_commit {
-                            println!("Ticket {id} : pull request approuvée et testée, prête à être fusionnée.");
+                        if t.status() == TicketStatus::Done {
+                            println!("Ticket {id} terminé.");
                             break;
+                        }
+                        if t.tested_commit.is_some() && t.tested_commit == t.approved_commit {
+                            if !merge {
+                                println!("Ticket {id} : pull request approuvée et testée, prête à être fusionnée.");
+                                break;
+                            }
+                            if integrate(&dev_forge, store, id).await? {
+                                break;
+                            }
+                            // La CI a échoué après mise à jour : nouveau tour.
+                            continue;
                         }
                         if t.approved_commit.is_none() {
                             let r = review(&queue, &review_forge, store, id, &reviewer).await?;
@@ -539,8 +576,16 @@ async fn run_agents(
                             }
                         }
                         let o = test(&queue, &dev_forge, store, id, &tester).await?;
-                        if o.verdict == TestVerdict::Passed || o.escalated {
+                        if o.escalated {
                             break;
+                        }
+                        if o.verdict == TestVerdict::Passed {
+                            if !merge {
+                                break;
+                            }
+                            if integrate(&dev_forge, store, id).await? {
+                                break;
+                            }
                         }
                     }
                     Ok(())
@@ -652,6 +697,53 @@ async fn test<E: orchestratix_core::Engine>(
         outcome.prompt_tokens, outcome.completion_tokens
     );
     Ok(outcome)
+}
+
+/// Lance l'intégrateur. Renvoie vrai si le cycle est fini (fusion, conflit
+/// ou escalade), faux si le ticket repart chez le développeur.
+async fn integrate(forge: &ForgejoClient, store: &mut Store, id: TicketId) -> Result<bool> {
+    eprintln!("L'intégrateur vérifie le ticket {id}…");
+    let outcome = orchestratix_agents::integrate_ticket(
+        forge,
+        store,
+        id,
+        &orchestratix_agents::IntegratorConfig::default(),
+    )
+    .await?;
+    use orchestratix_agents::IntegrationOutcome::*;
+    Ok(match outcome {
+        Merged {
+            pull_request,
+            updated_first,
+        } => {
+            if updated_first {
+                println!(
+                    "Intégrateur : PR n° {pull_request} mise à jour avec la branche principale, CI au vert."
+                );
+            }
+            println!("Intégrateur : PR n° {pull_request} fusionnée. Ticket {id} terminé.");
+            true
+        }
+        AlreadyMerged { pull_request } => {
+            println!("Intégrateur : PR n° {pull_request} déjà fusionnée. Ticket {id} terminé.");
+            true
+        }
+        Conflict { pull_request } => {
+            println!(
+                "Intégrateur : PR n° {pull_request} en conflit avec la branche principale. Ticket {id} bloqué pour le chef de projet."
+            );
+            true
+        }
+        CiFailedAfterUpdate {
+            pull_request,
+            escalated,
+        } => {
+            println!(
+                "Intégrateur : après mise à jour, la CI échoue sur la PR n° {pull_request} : retour au développeur."
+            );
+            escalated
+        }
+    })
 }
 
 async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
