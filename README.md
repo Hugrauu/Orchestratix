@@ -15,9 +15,10 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - la file d'attente GPU : un seul appel de modèle à la fois, ordonné par priorité, qui regroupe les appels sur le modèle déjà chargé et décharge l'ancien avant d'en charger un autre ;
 - le stockage SQLite des tickets et de leur journal ;
 - un client Forgejo (lecture du dépôt, commit sur une nouvelle branche, pull request) ;
-- l'agent développeur : il prend un ticket, lit le dépôt, demande le code au modèle sous forme de JSON contrôlé, vérifie la réponse et ouvre une pull request ;
+- l'agent développeur : il prend un ticket, lit le dépôt, demande le code au modèle sous forme de JSON contrôlé, vérifie la réponse et ouvre une pull request, puis la corrige si le relecteur le demande ;
+- l'agent relecteur : il relit le diff de la pull request au regard des critères d'acceptation, approuve ou demande des changements, et escalade le ticket au chef de projet après trois renvois ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `travailler`.
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `travailler`, `relire`, `cycle`.
 
 ## Organisation du code
 
@@ -29,12 +30,12 @@ crates/
   orchestratix-scheduler/     file d'attente GPU
   orchestratix-store/         stockage SQLite (tickets et journal)
   orchestratix-forgejo/       client de l'API Forgejo
-  orchestratix-agents/        comportement des agents (développeur pour l'instant)
+  orchestratix-agents/        comportement des agents (développeur, relecteur)
   orchestratix-daemon/        binaire orchestratixd (service de fond)
   orchestratix-cli/           binaire orchestratix (ligne de commande)
 ```
 
-Prévu ensuite : agents relecteur et testeur, chef de projet, API locale du service, adaptateur llama.cpp, et interface egui avec la vue open space.
+Prévu ensuite : agent testeur, chef de projet, API locale du service, adaptateur llama.cpp, et interface egui avec la vue open space.
 
 Choix de conception :
 
@@ -66,7 +67,7 @@ cargo build --release
 
 L'adresse d'Ollama se règle avec `--ollama` ou `ORCHESTRATIX_OLLAMA_URL` (par défaut `http://127.0.0.1:11434`). Le niveau de journal se règle avec `ORCHESTRATIX_LOG` (par exemple `ORCHESTRATIX_LOG=debug`).
 
-### Faire travailler l'agent développeur
+### Faire travailler les agents
 
 1. Dans Forgejo, créez un dépôt avec au moins un premier commit (par exemple `hugo/jeu`), puis un jeton d'accès dans Paramètres › Applications, avec les droits en écriture sur les dépôts.
 2. Donnez le jeton à Orchestratix :
@@ -87,6 +88,22 @@ L'adresse d'Ollama se règle avec `--ollama` ou `ORCHESTRATIX_OLLAMA_URL` (par d
    ```
 
 Le développeur écrit ses fichiers en un commit sur la branche `orchestratix/ticket-<n>-<essai>` et ouvre une pull request vers la branche principale. Le ticket passe « En revue ». Si le modèle répond mal deux fois de suite, le ticket passe « Bloqué » avec la raison dans son journal, et `orchestratix travailler` peut le relancer.
+
+Ensuite, le relecteur relit la pull request :
+
+```sh
+orchestratix relire 1
+```
+
+S'il demande des changements, ses remarques sont publiées sur la PR et le ticket repasse « En cours » ; `orchestratix travailler 1` fait alors corriger la même PR par le développeur. Pour tout enchaîner seul jusqu'à l'approbation :
+
+```sh
+orchestratix cycle 1
+```
+
+Au troisième renvoi, le ticket passe « Bloqué » : c'est au chef de projet (pour l'instant, vous) de le redécouper ou de le réattribuer.
+
+Forgejo interdit à un compte d'approuver sa propre pull request. Pour que le relecteur puisse vraiment approuver ou refuser, créez-lui son propre compte Forgejo, donnez-lui le droit d'écriture sur le dépôt et passez son jeton dans `ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR`. Sans cela, son avis est publié comme commentaire avec le verdict en tête. Le relecteur travaille à température nulle ; `--modele-relecteur` (ou `ORCHESTRATIX_MODELE_RELECTEUR`) lui donne un autre modèle que le développeur.
 
 Garde-fous : réponse JSON imposée par un schéma, au plus 12 fichiers par ticket, chemins limités au dépôt, `.git`, `.forgejo`, `.github` et fichiers `.env` interdits, branche principale jamais modifiée directement.
 
