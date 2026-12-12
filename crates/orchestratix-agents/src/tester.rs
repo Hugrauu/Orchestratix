@@ -249,7 +249,7 @@ async fn run<E: Engine>(
             temperature: config.temperature,
             context_tokens: config.context_tokens,
             max_tokens: config.max_answer_tokens,
-            schema: TESTS_SCHEMA,
+            schema: Some(TESTS_SCHEMA),
             attempts: config.attempts,
             priority: ticket.priority,
             ticket: ticket.id,
