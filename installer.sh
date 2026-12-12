@@ -9,6 +9,11 @@
 # Étapes : paquets système et Docker, Rust, compilation d'Orchestratix,
 # Ollama et le modèle, Forgejo et son exécuteur de CI (Docker), comptes,
 # jetons, dépôt de jeu prêt pour les agents, variables d'environnement.
+
+# Lancé avec « sh installer.sh » (dash sous Ubuntu) : on se relance sous bash.
+if [ -z "${BASH_VERSION:-}" ]; then
+    exec bash "$0" "$@"
+fi
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
