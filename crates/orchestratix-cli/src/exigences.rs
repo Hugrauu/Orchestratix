@@ -1,0 +1,456 @@
+//! Commandes du cahier des charges, du plan de vérification, de la matrice
+//! de conformité et des documents du projet.
+
+use clap::{Subcommand, ValueEnum};
+use orchestratix_core::{
+    Conformity, Moscow, Requirement, RequirementId, RequirementStatus, VerificationId,
+    VerificationMethod,
+};
+use orchestratix_forgejo::RepoRef;
+use orchestratix_store::{NewRequirement, NewVerification, Store};
+
+use crate::Result;
+
+#[derive(Debug, Subcommand)]
+pub enum RequirementCommand {
+    /// Ajoute une exigence au cahier des charges (à l'état brouillon).
+    Ajouter {
+        /// Énoncé, de la forme « Le jeu doit… ».
+        enonce: String,
+        /// Dépôt du projet (proprietaire/nom).
+        #[arg(long, env = "ORCHESTRATIX_DEPOT")]
+        depot: String,
+        /// Critère mesurable qui dit si l'exigence est respectée.
+        #[arg(short, long, default_value = "")]
+        critere: String,
+        /// Priorité MoSCoW.
+        #[arg(short, long, value_enum, default_value_t = Importance::Indispensable)]
+        priorite: Importance,
+        /// Version du logiciel qui doit la satisfaire (par exemple v0.1).
+        #[arg(short, long)]
+        version: Option<String>,
+        /// Origine (réponse d'Hugo, objectif…).
+        #[arg(short, long, default_value = "")]
+        origine: String,
+    },
+    /// Liste les exigences.
+    Liste {
+        /// Dépôt du projet (tous par défaut).
+        #[arg(long)]
+        depot: Option<String>,
+    },
+    /// Affiche une exigence, ses vérifications et les tickets qui la servent.
+    Voir {
+        /// Exigence (EXG-3 ou 3).
+        exigence: RequirementId,
+    },
+    /// Réécrit une exigence : elle repasse en brouillon, à relire et valider.
+    Modifier {
+        /// Exigence (EXG-3 ou 3).
+        exigence: RequirementId,
+        /// Nouvel énoncé.
+        #[arg(short, long)]
+        enonce: Option<String>,
+        /// Nouveau critère mesurable.
+        #[arg(short, long)]
+        critere: Option<String>,
+        /// Nouvelle priorité.
+        #[arg(short, long, value_enum)]
+        priorite: Option<Importance>,
+        /// Nouvelle version cible.
+        #[arg(short, long)]
+        version: Option<String>,
+    },
+    /// Change l'état d'une exigence (relue, à reprendre, validée, retirée…).
+    Etat {
+        /// Exigence (EXG-3 ou 3).
+        exigence: RequirementId,
+        /// Nouvel état.
+        #[arg(value_enum)]
+        etat: Etat,
+        /// Motif ou remarque.
+        #[arg(short, long)]
+        note: Option<String>,
+    },
+    /// Hugo valide la référence du cahier des charges : toutes les exigences
+    /// relues du dépôt passent à « validée par Hugo ».
+    Valider {
+        /// Dépôt du projet (proprietaire/nom).
+        #[arg(long, env = "ORCHESTRATIX_DEPOT")]
+        depot: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VerificationCommand {
+    /// Ajoute une vérification au plan de vérification.
+    Ajouter {
+        /// Titre court.
+        titre: String,
+        /// Dépôt du projet (proprietaire/nom).
+        #[arg(long, env = "ORCHESTRATIX_DEPOT")]
+        depot: String,
+        /// Méthode : I (inspection), A (analyse), D (démonstration), T (test).
+        #[arg(short, long)]
+        methode: VerificationMethod,
+        /// Exigences couvertes, séparées par des virgules (EXG-1,EXG-4).
+        #[arg(short, long, value_delimiter = ',', required = true)]
+        exigences: Vec<RequirementId>,
+        /// Procédure : étapes à suivre ou fichier de test.
+        #[arg(short, long, default_value = "")]
+        procedure: String,
+        /// Critère de réussite.
+        #[arg(short, long, default_value = "")]
+        critere: String,
+    },
+    /// Liste les vérifications et leur dernier résultat.
+    Liste {
+        /// Dépôt du projet (tous par défaut).
+        #[arg(long)]
+        depot: Option<String>,
+    },
+    /// Enregistre le résultat d'une vérification (par exemple une
+    /// démonstration jouée par Hugo).
+    Resultat {
+        /// Vérification (TST-2 ou 2).
+        verification: VerificationId,
+        /// Résultat.
+        #[arg(value_enum)]
+        resultat: Issue,
+        /// Commit vérifié.
+        #[arg(long)]
+        commit: Option<String>,
+        /// Remarque.
+        #[arg(short, long, default_value = "")]
+        note: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Importance {
+    Indispensable,
+    Importante,
+    Souhaitable,
+    Exclue,
+}
+
+impl From<Importance> for Moscow {
+    fn from(i: Importance) -> Self {
+        match i {
+            Importance::Indispensable => Moscow::Must,
+            Importance::Importante => Moscow::Should,
+            Importance::Souhaitable => Moscow::Could,
+            Importance::Exclue => Moscow::Wont,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Etat {
+    Brouillon,
+    Relue,
+    AReprendre,
+    Validee,
+    Retiree,
+}
+
+impl From<Etat> for RequirementStatus {
+    fn from(e: Etat) -> Self {
+        match e {
+            Etat::Brouillon => RequirementStatus::Draft,
+            Etat::Relue => RequirementStatus::Reviewed,
+            Etat::AReprendre => RequirementStatus::Rejected,
+            Etat::Validee => RequirementStatus::Baselined,
+            Etat::Retiree => RequirementStatus::Withdrawn,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Issue {
+    Ok,
+    Ko,
+}
+
+fn check_repo(depot: &str) -> Result {
+    if RepoRef::parse(depot).is_none() {
+        return Err(format!("dépôt « {depot} » invalide : attendu proprietaire/nom").into());
+    }
+    Ok(())
+}
+
+fn print_requirement_line(r: &Requirement) {
+    println!(
+        "{}  {:<17} {:<13} {:<6} {}",
+        r.id,
+        r.status.label(),
+        r.priority.label(),
+        r.version.as_deref().unwrap_or("—"),
+        r.statement
+    );
+}
+
+pub fn requirement(store: &mut Store, cmd: RequirementCommand) -> Result {
+    match cmd {
+        RequirementCommand::Ajouter {
+            enonce,
+            depot,
+            critere,
+            priorite,
+            version,
+            origine,
+        } => {
+            check_repo(&depot)?;
+            let r = store.create_requirement(NewRequirement {
+                repository: depot,
+                statement: enonce,
+                criterion: critere,
+                priority: priorite.into(),
+                version,
+                origin: origine,
+            })?;
+            println!("Exigence {} ajoutée (brouillon) : {}", r.id, r.statement);
+            if r.criterion.is_empty() {
+                println!("Attention : sans critère mesurable, elle ne sera pas jugée SMART.");
+            }
+        }
+        RequirementCommand::Liste { depot } => {
+            let reqs = store.requirements(depot.as_deref())?;
+            if reqs.is_empty() {
+                println!(
+                    "Aucune exigence. Exemple : orchestratix exigence ajouter \"Le jeu doit afficher le score\" --critere \"visible en permanence\" --depot hugo/casse-briques"
+                );
+            }
+            for r in &reqs {
+                print_requirement_line(r);
+            }
+        }
+        RequirementCommand::Voir { exigence } => {
+            let r = store.requirement(exigence)?;
+            println!("{} : {}", r.id, r.statement);
+            println!(
+                "Critère : {}",
+                if r.criterion.is_empty() {
+                    "—"
+                } else {
+                    &r.criterion
+                }
+            );
+            println!(
+                "Priorité : {}   Version : {}   État : {}",
+                r.priority,
+                r.version.as_deref().unwrap_or("à définir"),
+                r.status
+            );
+            println!("Dépôt : {}", r.repository);
+            if !r.origin.is_empty() {
+                println!("Origine : {}", r.origin);
+            }
+            if let Some(n) = &r.review_note {
+                println!("Remarque qualité : {n}");
+            }
+            let latest = store.latest_results(Some(&r.repository))?;
+            let verifs: Vec<_> = store
+                .verifications(Some(&r.repository))?
+                .into_iter()
+                .filter(|v| v.requirements.contains(&r.id))
+                .collect();
+            if verifs.is_empty() {
+                println!("\nAucune vérification ne la couvre encore.");
+            } else {
+                println!("\nVérifications :");
+                for v in verifs {
+                    let res = match latest.get(&v.id) {
+                        Some(x) if x.passed => "OK",
+                        Some(_) => "KO",
+                        None => "à faire",
+                    };
+                    println!("  {} ({}) {} : {res}", v.id, v.method.letter(), v.title);
+                }
+            }
+            let tickets: Vec<_> = store
+                .tickets()?
+                .into_iter()
+                .filter(|t| {
+                    store
+                        .ticket_requirements(t.id)
+                        .is_ok_and(|reqs| reqs.contains(&r.id))
+                })
+                .map(|t| t.id.to_string())
+                .collect();
+            if !tickets.is_empty() {
+                println!("\nTickets : {}", tickets.join(", "));
+            }
+        }
+        RequirementCommand::Modifier {
+            exigence,
+            enonce,
+            critere,
+            priorite,
+            version,
+        } => {
+            let mut r = store.requirement(exigence)?;
+            if let Some(e) = enonce {
+                r.statement = e;
+            }
+            if let Some(c) = critere {
+                r.criterion = c;
+            }
+            if let Some(p) = priorite {
+                r.priority = p.into();
+            }
+            if let Some(v) = version {
+                r.version = Some(v);
+            }
+            store.rewrite_requirement(&mut r)?;
+            println!("Exigence {} réécrite : à relire puis valider.", r.id);
+        }
+        RequirementCommand::Etat {
+            exigence,
+            etat,
+            note,
+        } => {
+            let r = store.set_requirement_status(exigence, etat.into(), note.as_deref())?;
+            println!("Exigence {} : {}", r.id, r.status);
+        }
+        RequirementCommand::Valider { depot } => {
+            check_repo(&depot)?;
+            let reqs = store.requirements(Some(&depot))?;
+            let mut validated = 0;
+            for r in reqs
+                .iter()
+                .filter(|r| r.status == RequirementStatus::Reviewed)
+            {
+                store.set_requirement_status(r.id, RequirementStatus::Baselined, None)?;
+                validated += 1;
+            }
+            let waiting: Vec<_> = reqs
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.status,
+                        RequirementStatus::Draft | RequirementStatus::Rejected
+                    )
+                })
+                .map(|r| r.id.to_string())
+                .collect();
+            println!("{validated} exigence(s) validée(s) dans la référence de {depot}.");
+            if !waiting.is_empty() {
+                println!(
+                    "Pas encore relues par la qualité, donc non validées : {}",
+                    waiting.join(", ")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn verification(store: &mut Store, cmd: VerificationCommand) -> Result {
+    match cmd {
+        VerificationCommand::Ajouter {
+            titre,
+            depot,
+            methode,
+            exigences,
+            procedure,
+            critere,
+        } => {
+            check_repo(&depot)?;
+            let v = store.create_verification(NewVerification {
+                repository: depot,
+                title: titre,
+                method: methode,
+                procedure,
+                success_criterion: critere,
+                requirements: exigences,
+            })?;
+            println!(
+                "Vérification {} ({}) ajoutée, couvre {}",
+                v.id,
+                v.method,
+                v.requirements
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        VerificationCommand::Liste { depot } => {
+            let verifs = store.verifications(depot.as_deref())?;
+            let latest = store.latest_results(depot.as_deref())?;
+            if verifs.is_empty() {
+                println!("Aucune vérification.");
+            }
+            for v in verifs {
+                let res = match latest.get(&v.id) {
+                    Some(x) if x.passed => "OK",
+                    Some(_) => "KO",
+                    None => "à faire",
+                };
+                println!(
+                    "{}  {}  {:<8} {:<40} {}",
+                    v.id,
+                    v.method.letter(),
+                    res,
+                    v.title,
+                    v.requirements
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+        VerificationCommand::Resultat {
+            verification,
+            resultat,
+            commit,
+            note,
+        } => {
+            let passed = matches!(resultat, Issue::Ok);
+            store.record_result(verification, passed, commit.as_deref(), &note)?;
+            println!(
+                "Résultat de {verification} enregistré : {}",
+                if passed { "OK" } else { "KO" }
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn matrix(store: &Store, depot: &str) -> Result {
+    check_repo(depot)?;
+    let rows = store.conformity(depot)?;
+    if rows.is_empty() {
+        println!("Aucune exigence pour {depot}.");
+        return Ok(());
+    }
+    for row in &rows {
+        let verifs = row
+            .verifications
+            .iter()
+            .map(|(id, m, passed)| {
+                let res = match passed {
+                    Some(true) => "OK",
+                    Some(false) => "KO",
+                    None => "?",
+                };
+                format!("{id}({}):{res}", m.letter())
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "{}  {:<13} {}",
+            row.requirement,
+            row.conformity.label(),
+            if verifs.is_empty() { "—" } else { &verifs }
+        );
+    }
+    let ok = rows
+        .iter()
+        .filter(|r| r.conformity == Conformity::Compliant)
+        .count();
+    println!("\n{ok}/{} exigence(s) conforme(s).", rows.len());
+    Ok(())
+}

@@ -1,0 +1,224 @@
+//! Cadrage d'un objectif : questions du chef de projet au directeur (Hugo)
+//! et leurs réponses.
+
+use std::fmt;
+use std::str::FromStr;
+
+use orchestratix_core::TicketId;
+use rusqlite::{OptionalExtension, params};
+
+use crate::{NOW, Result, Store, StoreError};
+
+/// Identifiant d'une question, affiché `Q-3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct QuestionId(pub u64);
+
+impl fmt::Display for QuestionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Q-{}", self.0)
+    }
+}
+
+impl FromStr for QuestionId {
+    type Err = String;
+
+    /// Accepte `Q-3`, `q3` ou `3`.
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let t = s.trim();
+        let digits = t
+            .strip_prefix(['Q', 'q'])
+            .map(|d| d.trim_start_matches('-'))
+            .unwrap_or(t);
+        match digits.parse::<u64>() {
+            Ok(n) if n > 0 => Ok(Self(n)),
+            _ => Err(format!("« {s} » n'est pas un numéro de question (Q-3)")),
+        }
+    }
+}
+
+/// Une question posée à Hugo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// Identifiant.
+    pub id: QuestionId,
+    /// Objectif cadré.
+    pub ticket: TicketId,
+    /// Tour de questions (1, 2…).
+    pub round: u32,
+    /// La question.
+    pub text: String,
+    /// La réponse d'Hugo, une fois donnée.
+    pub answer: Option<String>,
+}
+
+/// Étape du cadrage d'un objectif.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Framing {
+    /// Pas de cadrage : l'objectif est découpé directement en tâches.
+    #[default]
+    Off,
+    /// Le chef de projet interroge Hugo.
+    Interview,
+    /// Les exigences sont écrites ; la suite dépend de leur état.
+    Written,
+}
+
+impl Framing {
+    fn code(self) -> &'static str {
+        match self {
+            Framing::Off => "off",
+            Framing::Interview => "interview",
+            Framing::Written => "written",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        [Framing::Off, Framing::Interview, Framing::Written]
+            .into_iter()
+            .find(|f| f.code() == code)
+    }
+}
+
+impl Store {
+    /// Étape du cadrage d'un objectif.
+    pub fn framing(&self, ticket: TicketId) -> Result<Framing> {
+        let code: String = self
+            .conn
+            .query_row(
+                "SELECT framing FROM tickets WHERE id = ?1",
+                [ticket.0 as i64],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound(ticket))?;
+        Framing::from_code(&code).ok_or_else(|| StoreError::Corrupt(format!("cadrage « {code} »")))
+    }
+
+    /// Change l'étape du cadrage d'un objectif.
+    pub fn set_framing(&mut self, ticket: TicketId, framing: Framing) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE tickets SET framing = ?2 WHERE id = ?1",
+            params![ticket.0 as i64, framing.code()],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(ticket));
+        }
+        Ok(())
+    }
+
+    /// Enregistre un tour de questions sur un objectif.
+    pub fn ask_questions(
+        &mut self,
+        ticket: TicketId,
+        round: u32,
+        texts: &[String],
+    ) -> Result<Vec<Question>> {
+        self.ticket(ticket)?;
+        let tx = self.conn.transaction()?;
+        let mut ids = Vec::new();
+        for text in texts {
+            tx.execute(
+                "INSERT INTO questions (ticket_id, round, text) VALUES (?1, ?2, ?3)",
+                params![ticket.0 as i64, round, text.trim()],
+            )?;
+            ids.push(QuestionId(tx.last_insert_rowid() as u64));
+        }
+        tx.commit()?;
+        ids.into_iter().map(|id| self.question(id)).collect()
+    }
+
+    /// Lit une question.
+    pub fn question(&self, id: QuestionId) -> Result<Question> {
+        self.conn
+            .query_row(
+                "SELECT id, ticket_id, round, text, answer FROM questions WHERE id = ?1",
+                [id.0 as i64],
+                read,
+            )
+            .optional()?
+            .ok_or(StoreError::QuestionNotFound(id))
+    }
+
+    /// Questions posées sur un objectif (ou sur tous), dans l'ordre.
+    pub fn questions(&self, ticket: Option<TicketId>) -> Result<Vec<Question>> {
+        Ok(self
+            .conn
+            .prepare(
+                "SELECT id, ticket_id, round, text, answer FROM questions
+                 WHERE ?1 IS NULL OR ticket_id = ?1 ORDER BY id",
+            )?
+            .query_map([ticket.map(|t| t.0 as i64)], read)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Enregistre (ou remplace) la réponse d'Hugo.
+    pub fn answer_question(&mut self, id: QuestionId, answer: &str) -> Result<Question> {
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return Err(StoreError::Invalid("la réponse est vide".into()));
+        }
+        let changed = self.conn.execute(
+            &format!("UPDATE questions SET answer = ?2, answered_at = {NOW} WHERE id = ?1"),
+            params![id.0 as i64, answer],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::QuestionNotFound(id));
+        }
+        self.question(id)
+    }
+}
+
+fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
+    Ok(Question {
+        id: QuestionId(r.get::<_, i64>(0)? as u64),
+        ticket: TicketId(r.get::<_, i64>(1)? as u64),
+        round: r.get(2)?,
+        text: r.get(3)?,
+        answer: r.get(4)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NewTicket;
+
+    #[test]
+    fn questions_and_framing() {
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = store
+            .create_ticket(NewTicket {
+                title: "Casse-briques".into(),
+                goal: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.framing(goal.id).unwrap(), Framing::Off);
+        store.set_framing(goal.id, Framing::Interview).unwrap();
+        assert_eq!(store.framing(goal.id).unwrap(), Framing::Interview);
+
+        let qs = store
+            .ask_questions(
+                goal.id,
+                1,
+                &["Combien de vies ?".into(), " Clavier ? ".into()],
+            )
+            .unwrap();
+        assert_eq!(qs[0].id.to_string(), "Q-1");
+        assert_eq!(qs[1].text, "Clavier ?");
+        assert!(store.answer_question(qs[0].id, "  ").is_err());
+        let a = store.answer_question(qs[0].id, "3 vies").unwrap();
+        assert_eq!(a.answer.as_deref(), Some("3 vies"));
+        let all = store.questions(Some(goal.id)).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].answer, None);
+        assert!(store.questions(Some(TicketId(9))).unwrap().is_empty());
+        assert!(matches!(
+            store.answer_question(QuestionId(9), "x"),
+            Err(StoreError::QuestionNotFound(_))
+        ));
+        assert_eq!("q3".parse::<QuestionId>(), Ok(QuestionId(3)));
+        assert_eq!("Q-12".parse::<QuestionId>(), Ok(QuestionId(12)));
+        assert!("R-1".parse::<QuestionId>().is_err());
+    }
+}

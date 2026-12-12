@@ -6,9 +6,15 @@
 //! plus tard, l'interface graphique s'appuient tous sur lui.
 
 pub mod agent;
+pub mod documents;
 pub mod engine;
+pub mod requirement;
 pub mod ticket;
 
-pub use agent::{AgentId, AgentProfile, Role};
+pub use agent::{AgentId, AgentProfile, Role, Team};
 pub use engine::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason};
+pub use requirement::{
+    Conformity, ConformityRow, Moscow, Requirement, RequirementId, RequirementStatus, Verification,
+    VerificationId, VerificationMethod, VerificationResult, conformity_matrix,
+};
 pub use ticket::{Priority, Ticket, TicketId, TicketStatus, TransitionError};
