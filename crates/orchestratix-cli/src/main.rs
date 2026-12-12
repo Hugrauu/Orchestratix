@@ -1381,7 +1381,11 @@ async fn write_tests<E: orchestratix_core::Engine>(
     );
     let w = orchestratix_agents::write_tests(queue, forge, store, id, config).await?;
     println!("Testeur : {}", w.summary);
-    println!("  Tests : {} (branche {})", w.test_files.join(", "), w.branch);
+    println!(
+        "  Tests : {} (branche {})",
+        w.test_files.join(", "),
+        w.branch
+    );
     eprintln!(
         "  [{} tokens lus, {} générés]",
         w.prompt_tokens, w.completion_tokens
