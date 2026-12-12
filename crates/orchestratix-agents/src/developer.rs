@@ -158,6 +158,9 @@ pub async fn work_on_ticket<E: Engine>(
             ticket.branch = Some(outcome.branch.clone());
             ticket.pull_request = Some(outcome.pull_request.number);
             ticket.review_feedback = None;
+            // Le code a changé : relecture et tests sont à refaire.
+            ticket.approved_commit = None;
+            ticket.tested_commit = None;
             store.update(&ticket)?;
             store.transition(
                 &mut ticket,
@@ -235,8 +238,8 @@ async fn develop<E: Engine>(
         repository_context(forge, repo, &tree_ref, &tree, config.max_context_chars).await?;
     if let Some(feedback) = &ticket.review_feedback {
         context.push_str(&format!(
-            "\n# Changements demandés par le relecteur\n\n{feedback}\n\n\
-Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour répondre au relecteur.\n"
+            "\n# Changements demandés (relecture ou tests)\n\n{feedback}\n\n\
+Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour répondre à ces demandes.\n"
         ));
     }
     let is_godot = tree.iter().any(|f| f.path.ends_with("project.godot"));
@@ -366,7 +369,7 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
 }
 
 /// Liste des fichiers puis contenu des fichiers texte, dans la limite du budget.
-async fn repository_context(
+pub(crate) async fn repository_context(
     forge: &ForgejoClient,
     repo: &RepoRef,
     branch: &str,

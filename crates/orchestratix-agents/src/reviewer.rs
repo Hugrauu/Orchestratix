@@ -75,6 +75,8 @@ pub struct ReviewOutcome {
     pub posted: ReviewPosted,
     /// Vrai si le ticket a été renvoyé trop de fois et passe au chef de projet.
     pub escalated: bool,
+    /// Commit relu.
+    pub reviewed_commit: String,
     /// Tokens lus, tous essais compris.
     pub prompt_tokens: u32,
     /// Tokens générés, tous essais compris.
@@ -138,6 +140,8 @@ pub async fn review_ticket<E: Engine>(
 
     match outcome.verdict {
         Verdict::Approved => {
+            ticket.approved_commit = Some(outcome.reviewed_commit.clone());
+            store.update(&ticket)?;
             store.add_note(
                 id,
                 &format!(
@@ -149,24 +153,13 @@ pub async fn review_ticket<E: Engine>(
         Verdict::ChangesRequested => {
             ticket.review_feedback = Some(format_problems(&outcome.problems));
             store.update(&ticket)?;
-            store.transition(
-                &mut ticket,
-                TicketStatus::InProgress,
-                &format!(
-                    "Relecteur ({}) : changements demandés sur la pull request n° {number} ({} problème(s)). {}",
-                    config.model,
-                    outcome.problems.len(),
-                    outcome.summary
-                ),
-            )?;
-            if ticket.needs_escalation() {
-                let note = format!(
-                    "Renvoyé {} fois en relecture : à redécouper ou réattribuer par le chef de projet",
-                    ticket.review_rejections
-                );
-                store.transition(&mut ticket, TicketStatus::Blocked, &note)?;
-                outcome.escalated = true;
-            }
+            let note = format!(
+                "Relecteur ({}) : changements demandés sur la pull request n° {number} ({} problème(s)). {}",
+                config.model,
+                outcome.problems.len(),
+                outcome.summary
+            );
+            outcome.escalated = llm::send_back(store, &mut ticket, &note)?;
         }
     }
     Ok(outcome)
@@ -256,6 +249,7 @@ async fn review<E: Engine>(
         problems,
         posted,
         escalated: false,
+        reviewed_commit: pr.head_sha,
         prompt_tokens: answer.prompt_tokens,
         completion_tokens: answer.completion_tokens,
     })
@@ -623,6 +617,7 @@ mod tests {
         assert_eq!(t.review_rejections, 1);
         assert_eq!(t.review_feedback, None);
         assert_eq!(t.pull_request, Some(5));
+        assert_eq!(t.approved_commit.as_deref(), Some("h"));
     }
 
     #[tokio::test]
