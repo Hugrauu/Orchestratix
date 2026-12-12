@@ -16,6 +16,9 @@ path = "src/main.rs"
 orchestratix-core.workspace = true
 orchestratix-ollama.workspace = true
 orchestratix-scheduler.workspace = true
+orchestratix-store.workspace = true
+orchestratix-forgejo.workspace = true
+orchestratix-agents.workspace = true
 clap.workspace = true
 tokio.workspace = true
 
