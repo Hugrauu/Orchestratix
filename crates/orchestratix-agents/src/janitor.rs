@@ -22,7 +22,7 @@ use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
 use orchestratix_store::{Store, StoreError};
 use tracing::info;
 
-use crate::sync::MARKER;
+use crate::sync::{MARKER, TESTS_MARKER};
 
 /// Préfixe des branches de tickets créées par l'agent développeur. Les
 /// autres branches `orchestratix/…` (comme celle qui ajoute le workflow de
@@ -129,6 +129,28 @@ pub async fn tidy_repository(
         .filter_map(|t| t.issue.map(|n| (n, t.id)))
         .collect();
     for issue in forge.issues(&repo, false).await? {
+        // Ticket « [Tests] … » dont la tâche ne le suit plus.
+        if let Some(id) = marked(&issue.body, TESTS_MARKER) {
+            if store.test_issue(id)? == Some(issue.number) {
+                continue;
+            }
+            let reason = format!("la tâche {id} ne suit plus ce ticket de rédaction des tests");
+            if !dry_run {
+                info!(issue = issue.number, %reason, "ménage : ticket Forgejo fermé");
+                forge
+                    .comment(
+                        &repo,
+                        issue.number,
+                        &format!("Fermé par l'agent de ménage d'Orchestratix : {reason}."),
+                    )
+                    .await?;
+                forge
+                    .update_issue(&repo, issue.number, &issue.title, &issue.body, false)
+                    .await?;
+            }
+            report.closed_issues.push((issue.number, reason));
+            continue;
+        }
         let Some(id) = marked_ticket(&issue.body) else {
             continue;
         };
@@ -151,6 +173,14 @@ pub async fn tidy_repository(
                     &format!("Fermé par l'agent de ménage d'Orchestratix : {reason}."),
                 )
                 .await?;
+            // Forgejo refuse de fermer un ticket encore bloqué.
+            if let Ok(deps) = forge.dependencies(&repo, issue.number).await {
+                for (blocker, open) in deps {
+                    if open {
+                        let _ = forge.remove_dependency(&repo, issue.number, blocker).await;
+                    }
+                }
+            }
             forge
                 .update_issue(&repo, issue.number, &issue.title, &issue.body, false)
                 .await?;
@@ -180,7 +210,11 @@ fn pr_reason(tickets: &[Ticket], number: u64, head: &str) -> String {
 
 /// Numéro de ticket du marqueur caché, s'il y en a un.
 fn marked_ticket(body: &str) -> Option<TicketId> {
-    let rest = &body[body.find(MARKER)? + MARKER.len()..];
+    marked(body, MARKER)
+}
+
+fn marked(body: &str, marker: &str) -> Option<TicketId> {
+    let rest = &body[body.find(marker)? + marker.len()..];
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok().map(TicketId)
 }

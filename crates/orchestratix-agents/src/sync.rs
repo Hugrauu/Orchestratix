@@ -12,14 +12,18 @@
 //! - un ticket ouvert dans Forgejo par quelqu'un d'autre qu'Orchestratix est
 //!   importé : comme objectif à découper, ou comme tâche directe s'il porte
 //!   l'étiquette `tâche` ;
-//! - fermer à la main un ticket Forgejo abandonne le ticket d'Orchestratix.
+//! - fermer à la main un ticket Forgejo abandonne le ticket d'Orchestratix ;
+//! - les liens entre tickets sont des dépendances natives de Forgejo
+//!   (« bloqué par ») : un objectif est bloqué par ses tickets, et chaque
+//!   tâche par son ticket « [Tests] … », la rédaction des tests par le
+//!   testeur, qui se ferme quand les tests sont écrits (TDD).
 
 use std::collections::{HashMap, HashSet};
 
 use orchestratix_core::{Priority, Ticket, TicketId, TicketStatus};
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, Issue, RepoRef};
 use orchestratix_store::{NewTicket, Store, StoreError};
-use tracing::info;
+use tracing::{info, warn};
 
 /// Marqueur caché placé dans le texte des tickets publiés par Orchestratix.
 pub(crate) const MARKER: &str = "<!-- orchestratix ticket=";
@@ -29,6 +33,11 @@ pub const TASK_LABEL: &str = "tâche";
 pub const GOAL_LABEL: &str = "objectif";
 /// Étiquette des anomalies : importées comme tâches directes, prioritaires.
 pub const ANOMALY_LABEL: &str = "anomalie";
+/// Étiquette des tickets « rédaction des tests » d'une tâche.
+pub const TESTS_LABEL: &str = "tests";
+/// Marqueur caché des tickets « rédaction des tests » (suivi du numéro de
+/// la tâche d'Orchestratix).
+pub(crate) const TESTS_MARKER: &str = "<!-- orchestratix tests=";
 
 /// Bilan d'une synchronisation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -80,7 +89,12 @@ pub async fn sync_repository(
     let linked: HashSet<u64> = store.tickets()?.iter().filter_map(|t| t.issue).collect();
     let mut new_issues: Vec<&Issue> = issues
         .values()
-        .filter(|i| i.open && !i.body.contains(MARKER) && !linked.contains(&i.number))
+        .filter(|i| {
+            i.open
+                && !i.body.contains(MARKER)
+                && !i.body.contains(TESTS_MARKER)
+                && !linked.contains(&i.number)
+        })
         .collect();
     new_issues.sort_by_key(|i| i.number);
     for issue in new_issues {
@@ -123,6 +137,11 @@ pub async fn sync_repository(
         .iter()
         .filter_map(|t| t.issue.map(|n| (t.id, n)))
         .collect();
+    // Dépendances désactivées dans le dépôt : on n'insiste pas.
+    let mut links = Links {
+        repository,
+        enabled: true,
+    };
     for t in &order {
         let mut ticket = store.ticket(t.id)?;
         let number = match ticket.issue {
@@ -160,6 +179,28 @@ pub async fn sync_repository(
         }
 
         let mut changed = false;
+        // La rédaction des tests d'abord : son ticket doit être fermé avant
+        // que Forgejo accepte de fermer la tâche qu'il bloque.
+        if !ticket.goal
+            && sync_test_issue(forge, store, &repo, &ticket, number, &issues, &labels).await?
+        {
+            changed = true;
+        }
+        // Pas de nouveau lien vers un ticket fermé : il a été retiré pour
+        // pouvoir le fermer.
+        if let Some(n) = store.test_issue(ticket.id)?
+            && !ticket.status().is_final()
+        {
+            links.add(forge, store, &repo, number, n).await?;
+        }
+        if let Some(p) = ticket.parent
+            && let parent_ticket = store.ticket(p)?
+            && parent_ticket.goal
+            && !parent_ticket.status().is_final()
+            && let Some(&parent) = numbers.get(&p)
+        {
+            links.add(forge, store, &repo, parent, number).await?;
+        }
         let body = render(store, &ticket, &numbers)?;
         let open = !ticket.status().is_final();
         let wanted = wanted_labels(&ticket, &labels);
@@ -169,6 +210,9 @@ pub async fn sync_repository(
                     || issue.body.trim() != body.trim()
                     || issue.open != open
                 {
+                    if issue.open && !open {
+                        links.unblock(forge, store, &repo, number).await;
+                    }
                     forge
                         .update_issue(&repo, number, &ticket.title, &body, open)
                         .await?;
@@ -193,6 +237,7 @@ pub async fn sync_repository(
             }
             None => {
                 if !open {
+                    links.unblock(forge, store, &repo, number).await;
                     forge
                         .update_issue(&repo, number, &ticket.title, &body, open)
                         .await?;
@@ -223,6 +268,134 @@ pub async fn sync_repository(
         }
     }
     Ok(report)
+}
+
+/// Pose les dépendances natives de Forgejo, une seule fois chacune.
+struct Links<'a> {
+    repository: &'a str,
+    enabled: bool,
+}
+
+impl Links<'_> {
+    /// `blocked` est bloqué par `blocker`.
+    async fn add(
+        &mut self,
+        forge: &ForgejoClient,
+        store: &mut Store,
+        repo: &RepoRef,
+        blocked: u64,
+        blocker: u64,
+    ) -> Result<(), StoreError> {
+        if !self.enabled || store.has_issue_dependency(self.repository, blocked, blocker)? {
+            return Ok(());
+        }
+        match forge.add_dependency(repo, blocked, blocker).await {
+            Ok(()) => store.set_issue_dependency(self.repository, blocked, blocker, true),
+            Err(e) => {
+                warn!(
+                    repository = self.repository,
+                    error = %e,
+                    "dépendances Forgejo indisponibles (activez-les dans les paramètres du dépôt)"
+                );
+                self.enabled = false;
+                Ok(())
+            }
+        }
+    }
+
+    /// Retire les dépendances encore ouvertes d'un ticket avant de le
+    /// fermer : Forgejo refuse sinon (objectif abandonné avant ses tickets).
+    async fn unblock(&self, forge: &ForgejoClient, store: &mut Store, repo: &RepoRef, n: u64) {
+        unblock(forge, store, self.repository, repo, n).await;
+    }
+}
+
+/// Retire les dépendances encore ouvertes du ticket Forgejo `n`. Sans effet
+/// si les dépendances sont désactivées.
+pub(crate) async fn unblock(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    repository: &str,
+    repo: &RepoRef,
+    n: u64,
+) {
+    let Ok(deps) = forge.dependencies(repo, n).await else {
+        return;
+    };
+    for (blocker, open) in deps {
+        if open && forge.remove_dependency(repo, n, blocker).await.is_ok() {
+            let _ = store.set_issue_dependency(repository, n, blocker, false);
+        }
+    }
+}
+
+/// Ticket « [Tests] … » d'une tâche : ouvert tant que le testeur n'a pas
+/// écrit les tests, fermé ensuite (rouvert si la tâche repart de zéro).
+/// Renvoie vrai si Forgejo a été modifié.
+async fn sync_test_issue(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    repo: &RepoRef,
+    ticket: &Ticket,
+    task_number: u64,
+    issues: &HashMap<u64, Issue>,
+    labels: &[(String, u64)],
+) -> Result<bool, SyncError> {
+    // Pas encore de branche : les tests restent à écrire (un ticket bloqué
+    // avant ses tests garde aussi ce ticket ouvert).
+    let not_started = ticket.branch.is_none() && ticket.pull_request.is_none();
+    let open = not_started && !ticket.status().is_final();
+    let state = if open {
+        TicketStatus::Planned
+    } else if ticket.status() == TicketStatus::Abandoned && not_started {
+        TicketStatus::Abandoned
+    } else {
+        TicketStatus::Done
+    };
+    let title = format!("[Tests] {}", ticket.title);
+    let body = format!(
+        "Rédaction des tests GUT de #{task_number} par le testeur, avant le code (TDD) : les \
+tests sont écrits sur la branche de la tâche, puis le développeur code jusqu'à ce qu'ils passent.\n\n\
+Ce ticket se ferme dès que les tests sont écrits ; il bloque la tâche jusque-là.\n\n---\n\
+Suivi par Orchestratix (ticket {}).\n{TESTS_MARKER}{} -->",
+        ticket.id, ticket.id.0
+    );
+    let wanted: Vec<u64> = labels
+        .iter()
+        .filter(|(name, _)| *name == TESTS_LABEL || *name == status_label(state))
+        .map(|(_, id)| *id)
+        .collect();
+    let existing = store.test_issue(ticket.id)?;
+    let Some(n) = existing else {
+        if !open {
+            return Ok(false);
+        }
+        let n = forge.create_issue(repo, &title, &body, &wanted).await?;
+        store.set_test_issue(ticket.id, Some(n))?;
+        info!(ticket = %ticket.id, issue = n, "ticket de rédaction des tests publié");
+        return Ok(true);
+    };
+    let Some(issue) = issues.get(&n) else {
+        // Supprimé dans Forgejo : recréé au prochain passage s'il sert encore.
+        store.set_test_issue(ticket.id, None)?;
+        return Ok(false);
+    };
+    let mut changed = false;
+    if issue.open != open || issue.title != title || issue.body.trim() != body.trim() {
+        forge.update_issue(repo, n, &title, &body, open).await?;
+        changed = true;
+    }
+    let current: HashSet<&str> = issue.labels.iter().map(String::as_str).collect();
+    let expected: HashSet<&str> = labels
+        .iter()
+        .filter(|(_, id)| wanted.contains(id))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if current != expected {
+        forge.set_issue_labels(repo, n, &wanted).await?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// Crée le ticket d'Orchestratix correspondant à un ticket Forgejo.
@@ -388,6 +561,34 @@ fn status_label(status: TicketStatus) -> String {
     format!("état/{}", status.label())
 }
 
+/// Définition d'un état, en description de son étiquette (200 caractères
+/// au plus pour Forgejo).
+pub fn status_description(status: TicketStatus) -> &'static str {
+    match status {
+        TicketStatus::New => {
+            "Créé, pas encore prêt : objectif à cadrer ou à découper par le chef de projet"
+        }
+        TicketStatus::Planned => {
+            "Prêt : dans la file de l'équipe, pris par ordre de priorité (anomalies d'abord)"
+        }
+        TicketStatus::InProgress => {
+            "Un agent y travaille : tests écrits par le testeur, puis code par le développeur"
+        }
+        TicketStatus::Blocked => {
+            "Arrêté : échecs répétés, conflit ou décision attendue d'Hugo ; le chef de projet le reprend"
+        }
+        TicketStatus::InReview => {
+            "Pull request ouverte : verdict de la CI, relecture, puis fusion par l'intégrateur"
+        }
+        TicketStatus::Done => {
+            "Fini : pull request fusionnée, ou tous les tickets de l'objectif terminés"
+        }
+        TicketStatus::Abandoned => {
+            "Arrêté pour de bon : fermé à la main, remplacé par un redécoupage ou devenu inutile"
+        }
+    }
+}
+
 /// Crée les étiquettes d'Orchestratix qui manquent dans le dépôt.
 async fn ensure_labels(
     forge: &ForgejoClient,
@@ -406,12 +607,7 @@ async fn ensure_labels(
                 TicketStatus::Done => "#0e8a16",
                 TicketStatus::Abandoned => "#cccccc",
             };
-            (
-                status_label(*s),
-                color,
-                "État du ticket dans Orchestratix",
-                true,
-            )
+            (status_label(*s), color, status_description(*s), true)
         })
         .collect();
     wanted.push((
@@ -427,6 +623,12 @@ async fn ensure_labels(
         false,
     ));
     wanted.push((
+        TESTS_LABEL.into(),
+        "#e99695",
+        "Rédaction des tests par le testeur avant le code (TDD) : bloque la tâche jusqu'à ce que les tests soient écrits",
+        false,
+    ));
+    wanted.push((
         TASK_LABEL.into(),
         "#006b75",
         "À importer comme tâche directe, sans découpage",
@@ -435,7 +637,14 @@ async fn ensure_labels(
     let mut out = Vec::new();
     for (name, color, description, exclusive) in wanted {
         let id = match existing.iter().find(|l| l.name == name) {
-            Some(l) => l.id,
+            Some(l) => {
+                if l.description != description {
+                    forge
+                        .update_label_description(repo, l.id, description)
+                        .await?;
+                }
+                l.id
+            }
             None => {
                 forge
                     .create_label(repo, &name, color, description, exclusive)
@@ -451,6 +660,14 @@ async fn ensure_labels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_state_label_has_a_short_definition() {
+        for s in TicketStatus::ALL {
+            let d = status_description(s);
+            assert!(!d.is_empty() && d.chars().count() <= 200, "{s:?}");
+        }
+    }
 
     #[test]
     fn imported_issue_keeps_checklist_as_criteria() {
