@@ -172,8 +172,9 @@ enum Command {
     Objectif {
         /// L'objectif, en une phrase ou un paragraphe.
         texte: String,
-        /// Dépôt Forgejo où faire le travail (proprietaire/nom).
-        #[arg(long)]
+        /// Dépôt Forgejo où faire le travail (proprietaire/nom), par défaut
+        /// le dépôt courant (`orchestratix depot choisir`).
+        #[arg(long, env = "ORCHESTRATIX_DEPOT")]
         depot: String,
         /// Priorité de l'objectif et de ses tickets.
         #[arg(short, long, value_enum, default_value_t = Priorite::Normale)]
@@ -308,6 +309,35 @@ enum DepotCommand {
     Preparer {
         /// Dépôt Forgejo (proprietaire/nom).
         depot: String,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Liste les dépôts Forgejo accessibles avec votre jeton.
+    Liste {
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Choisit le dépôt courant, sur lequel travaillent les agents : il est
+    /// écrit dans ~/.config/orchestratix/env (ORCHESTRATIX_DEPOT).
+    Choisir {
+        /// Dépôt Forgejo (proprietaire/nom).
+        depot: String,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Crée un dépôt privé prêt pour les agents (projet Godot vide, tests
+    /// GUT en CI, comptes des agents), en fait le dépôt courant et, avec
+    /// --objectif, y dépose les instructions de départ pour le chef de projet.
+    Creer {
+        /// Nom du dépôt (lettres, chiffres, - _ .).
+        nom: String,
+        /// Instructions de départ : un objectif que le chef de projet cadre
+        /// (questions, cahier des charges) au prochain tour de l'équipe.
+        #[arg(long)]
+        objectif: Option<String>,
+        /// Priorité de l'objectif.
+        #[arg(short, long, value_enum, default_value_t = Priorite::Normale)]
+        priorite: Priorite,
         #[command(flatten)]
         forge: ForgeArgs,
     },
@@ -1011,6 +1041,27 @@ fn dispatch(cli: Cli) -> Result {
         Command::Depot(DepotCommand::Preparer { depot, forge }) => {
             runtime().block_on(preparer(&depot, &forge))
         }
+        Command::Depot(DepotCommand::Liste { forge }) => runtime().block_on(async {
+            for name in forge.client()?.user_repositories().await? {
+                println!("{name}");
+            }
+            Ok(())
+        }),
+        Command::Depot(DepotCommand::Choisir { depot, forge }) => {
+            runtime().block_on(choose_repository(&depot, &forge))
+        }
+        Command::Depot(DepotCommand::Creer {
+            nom,
+            objectif,
+            priorite,
+            forge,
+        }) => runtime().block_on(create_repository(
+            cli.base.clone(),
+            &nom,
+            objectif.as_deref(),
+            priorite.into(),
+            &forge,
+        )),
     }
 }
 
@@ -2452,6 +2503,156 @@ async fn integrate(forge: &ForgejoClient, store: &mut Store, id: TicketId) -> Re
     })
 }
 
+/// Comptes Forgejo des agents, créés par installer.sh.
+const AGENT_ACCOUNTS: [&str; 7] = [
+    "developpeur",
+    "relecteur",
+    "testeur",
+    "integrateur",
+    "chef-de-projet",
+    "responsable-dev",
+    "menage",
+];
+
+/// Fichier des réglages d'Orchestratix, écrit par installer.sh.
+fn settings_file() -> Result<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .ok_or("dossier de configuration introuvable (HOME)")?;
+    Ok(config.join("orchestratix").join("env"))
+}
+
+/// Remplace (ou ajoute) la ligne `export NOM=valeur` d'un fichier de réglages.
+fn set_setting(text: &str, key: &str, value: &str) -> String {
+    let line = format!("export {key}={value}");
+    let mut found = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let t = l.trim_start();
+            let t = t.strip_prefix("export ").unwrap_or(t).trim_start();
+            if t.strip_prefix(key).is_some_and(|r| r.starts_with('=')) {
+                found = true;
+                line.clone()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        out.push(line);
+    }
+    out.join("\n") + "\n"
+}
+
+/// Écrit le dépôt courant dans le fichier des réglages.
+fn save_current_repository(depot: &str) -> Result {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let path = settings_file()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let new = set_setting(&text, "ORCHESTRATIX_DEPOT", depot);
+    // Le fichier contient les jetons : lisible par vous seul.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?
+        .write_all(new.as_bytes())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+const CURRENT_REPOSITORY_NOTE: &str = "Pris en compte par la fenêtre et les nouveaux terminaux ; \
+dans un terminal déjà ouvert : source ~/.config/orchestratix/env. Une équipe déjà lancée garde \
+l'ancien dépôt jusqu'à son redémarrage.";
+
+async fn choose_repository(depot: &str, forge: &ForgeArgs) -> Result {
+    let repo = RepoRef::parse(depot)
+        .ok_or_else(|| format!("dépôt « {depot} » invalide : attendu proprietaire/nom"))?;
+    let info = forge.client()?.repository(&repo).await?;
+    save_current_repository(&info.full_name)?;
+    println!("Dépôt courant : {}", info.full_name);
+    println!("{CURRENT_REPOSITORY_NOTE}");
+    Ok(())
+}
+
+async fn create_repository(
+    base: Option<PathBuf>,
+    name: &str,
+    goal: Option<&str>,
+    priority: orchestratix_core::Priority,
+    forge: &ForgeArgs,
+) -> Result {
+    let valid = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !valid {
+        return Err(format!(
+            "nom « {name} » invalide : lettres sans accent, chiffres, - _ . seulement"
+        )
+        .into());
+    }
+    // Ouvert avant de toucher à Forgejo, pour ne pas créer un dépôt sans
+    // pouvoir y déposer l'objectif.
+    let mut store = match goal {
+        Some(_) => Some(open_store(base)?),
+        None => None,
+    };
+    let client = forge.client()?;
+    let info = client
+        .create_repository(name, "Projet de l'équipe d'agents Orchestratix")
+        .await?;
+    let repo = RepoRef::parse(&info.full_name)
+        .ok_or_else(|| format!("nom de dépôt inattendu : {}", info.full_name))?;
+    println!("Dépôt créé : {}", info.full_name);
+    client
+        .commit(
+            &repo,
+            &orchestratix_forgejo::Commit {
+                branch: info.default_branch.clone(),
+                new_branch: None,
+                message: "Projet Godot 4 vide et tests GUT en CI".into(),
+                changes: orchestratix_agents::godot_ci::starter_files(name),
+            },
+        )
+        .await?;
+    println!(
+        "Projet Godot 4 vide et workflow de tests ajoutés sur {}.",
+        info.default_branch
+    );
+    if let Err(e) = client.enable_actions(&repo).await {
+        eprintln!("Attention : CI non activée ({e}) : Paramètres du dépôt › Actions.");
+    }
+    for account in AGENT_ACCOUNTS {
+        if let Err(e) = client.add_collaborator(&repo, account).await {
+            eprintln!("Attention : le compte {account} n'a pas pu être ajouté au dépôt ({e}).");
+        }
+    }
+    save_current_repository(&info.full_name)?;
+    println!("Dépôt courant : {}", info.full_name);
+    if let (Some(text), Some(store)) = (goal, store.as_mut()) {
+        let text = text.trim();
+        if !text.is_empty() {
+            let id =
+                orchestratix_agents::manager::create_goal(store, text, &info.full_name, priority)?;
+            store.set_framing(id, orchestratix_store::Framing::Interview)?;
+            println!(
+                "Objectif {id} enregistré : le chef de projet le cadre au prochain tour de l'équipe."
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
     let repo = RepoRef::parse(depot)
         .ok_or_else(|| format!("dépôt « {depot} » invalide : attendu proprietaire/nom"))?;
@@ -2739,6 +2940,25 @@ async fn publish_documents(store: &Store, depot: &str, forge: &ForgeArgs) -> Res
 
 fn gib(bytes: u64) -> String {
     format!("{:.1} Go", bytes as f64 / 1_073_741_824.0)
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::set_setting;
+
+    #[test]
+    fn current_repository_line_is_replaced_or_added() {
+        let text =
+            "# Réglages\nexport ORCHESTRATIX_DEPOT=hugo/jeu\nexport ORCHESTRATIX_DEPOT_X=1\n";
+        assert_eq!(
+            set_setting(text, "ORCHESTRATIX_DEPOT", "hugo/briques"),
+            "# Réglages\nexport ORCHESTRATIX_DEPOT=hugo/briques\nexport ORCHESTRATIX_DEPOT_X=1\n"
+        );
+        assert_eq!(
+            set_setting("", "ORCHESTRATIX_DEPOT", "hugo/b"),
+            "export ORCHESTRATIX_DEPOT=hugo/b\n"
+        );
+    }
 }
 
 #[cfg(test)]
