@@ -51,6 +51,11 @@ pub struct TeamStatus {
     pub gpu_waiting: u32,
     /// Débit du dernier appel (tokens générés par seconde, chargement compris).
     pub tokens_per_second: Option<f64>,
+    /// Énergie consommée par la machine depuis le début de la séance (Wh,
+    /// estimation).
+    pub energy_wh: Option<f64>,
+    /// Énergie cumulée sur toutes les séances (Wh, estimation).
+    pub total_energy_wh: Option<f64>,
 }
 
 /// Entrée récente du journal, tous tickets confondus.
@@ -94,10 +99,24 @@ impl Store {
         self.conn.execute_batch(&format!(
             "BEGIN;
              DELETE FROM activity;
-             INSERT OR REPLACE INTO team_status (id, pid, started_at, gpu_busy, gpu_waiting)
-             VALUES (1, {pid}, {NOW}, 0, 0);
+             INSERT INTO team_status (id, pid, started_at, gpu_busy, gpu_waiting, energy_wh)
+             VALUES (1, {pid}, {NOW}, 0, 0, 0)
+             ON CONFLICT (id) DO UPDATE SET pid = {pid}, started_at = {NOW}, gpu_busy = 0,
+                 gpu_waiting = 0, energy_wh = 0;
+             UPDATE orders SET status = 'pending' WHERE status = 'running';
              COMMIT;"
         ))?;
+        Ok(())
+    }
+
+    /// Ajoute l'énergie consommée depuis le relevé précédent (Wh) au cumul
+    /// de la séance et au cumul total.
+    pub fn add_team_energy(&mut self, wh: f64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE team_status SET energy_wh = coalesce(energy_wh, 0) + ?1,
+                 total_energy_wh = coalesce(total_energy_wh, 0) + ?1",
+            [wh],
+        )?;
         Ok(())
     }
 
@@ -211,7 +230,8 @@ impl Store {
             .conn
             .query_row(
                 "SELECT pid, strftime('%H:%M', started_at, 'localtime'), model, gpu_busy,
-                        gpu_waiting, tokens_per_second
+                        gpu_waiting, tokens_per_second, energy_wh,
+                        total_energy_wh
                  FROM team_status WHERE id = 1",
                 [],
                 |r| {
@@ -222,6 +242,8 @@ impl Store {
                         gpu_busy: r.get(3)?,
                         gpu_waiting: r.get::<_, i64>(4)? as u32,
                         tokens_per_second: r.get(5)?,
+                        energy_wh: r.get(6)?,
+                        total_energy_wh: r.get(7)?,
                     })
                 },
             )
@@ -288,6 +310,16 @@ mod tests {
         s.gpu_finished("qwen", 0, 0, 1.0).unwrap();
         assert_eq!(s.team_status().unwrap().tokens_per_second, Some(50.0));
 
+        s.add_team_energy(10.0).unwrap();
+        s.add_team_energy(2.5).unwrap();
+        assert_eq!(s.team_status().unwrap().energy_wh, Some(12.5));
+        // Nouvelle séance : le cumul de séance repart de zéro, pas le total.
+        s.start_team(42).unwrap();
+        s.add_team_energy(1.0).unwrap();
+        let st = s.team_status().unwrap();
+        assert_eq!((st.energy_wh, st.total_energy_wh), (Some(1.0), Some(13.5)));
+        s.begin_step(Role::Developer, Some(TicketId(4)), "code")
+            .unwrap();
         s.end_step().unwrap();
         assert!(s.activities().unwrap().is_empty());
         s.begin_step(Role::Tester, None, "campagne").unwrap();
