@@ -23,7 +23,7 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - l'agent intégrateur, sans modèle : il fusionne (squash) la pull request approuvée et testée, met d'abord la branche à jour si `main` a avancé, puis ferme le ticket ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
 - une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `questions`, `repondre`, `exigence`, `verification`, `matrice`, `documents`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `menage`, `audit`, `recette`, `livrer`, `metriques`, `etat` ;
-- `orchestratix etat` (ou `etat --suivre`) : qui travaille et sur quel ticket, qui attend son tour, la file GPU (modèle, débit), les tickets, les questions en attente et l'état de la machine (CPU, RAM, GPU, VRAM, température, disque) et sa consommation électrique : la carte graphique est mesurée par le pilote amdgpu, le processeur par son compteur RAPL s'il est lisible (sinon estimé d'après sa charge, de 10 à 65 W), le reste du PC compté 30 W ; l'énergie est cumulée par séance et au total. `orchestratix equipe` note son activité dans la base au fil de l'eau ; c'est ce que lira l'interface graphique ;
+- `orchestratix etat` (ou `etat --suivre`) : qui travaille et sur quel ticket, qui attend son tour, la file GPU (modèle, débit), les tickets, la CI, les questions en attente et l'état de la machine (CPU, RAM, GPU, VRAM, température, disque) et sa consommation électrique : la carte graphique est mesurée par le pilote amdgpu, le processeur par son compteur RAPL s'il est lisible (sinon estimé d'après sa charge, de 10 à 65 W), le reste du PC compté 30 W ; l'énergie est cumulée par séance et au total. `orchestratix equipe` note son activité dans la base au fil de l'eau ; c'est ce que lira l'interface graphique ;
 - les ordres du directeur : pendant qu'`orchestratix equipe` tourne, une commande qui fait travailler un agent (`travailler`, `relire`, `tester`, `integrer`, `cycle`, `debloquer`, `menage`, `objectif`) n'attend pas la fin de la séance : elle devient un ordre, traité juste après l'étape en cours, avant ce que le chef de projet avait prévu. `orchestratix ordre liste` les montre, `orchestratix ordre annuler N` en retire un.
 
 ## Organisation du code
@@ -52,15 +52,17 @@ Choix de conception :
 
 ## Interface graphique
 
-`orchestratix-bureau` ouvre la fenêtre d'Orchestratix (première version : les agents sont présentés par équipe ; l'open space vu de dessus arrive ensuite) :
+`orchestratix-bureau` ouvre la fenêtre d'Orchestratix :
 
-- en haut : modèle chargé, débit, file GPU, tickets, exigences conformes, électricité, questions du chef de projet et bouton pour lancer ou arrêter l'équipe (`orchestratix equipe` tourne alors en fond, sa sortie va dans `equipe.log` à côté de la base) ;
-- à gauche : l'état de la machine (CPU, RAM, GPU, VRAM, température, disque, consommation) ;
-- au centre : chaque agent, au bureau, à la machine à café ou libre ; un clic ouvre sa fiche à droite, avec le journal de son ticket et le fil d'actualité ;
+- en haut : l'équipe (au travail ou arrêtée), les questions du chef de projet et le bouton pour lancer ou arrêter l'équipe (`orchestratix equipe` tourne alors en fond, sa sortie va dans `equipe.log` à côté de la base), puis le modèle chargé, le débit, la file GPU, les tickets, les exigences conformes, l'électricité et la CI ;
+- à gauche : l'état de la machine (CPU, RAM, GPU, VRAM, température, disque, consommation) et la CI de chaque dépôt : branche principale et PR ouvertes, verte, rouge ou en cours, avec les vérifications en échec et un lien vers leur journal ;
+- au centre : l'open space vu de dessus, dessiné en formes simples. Chaque agent est à son bureau, dans la zone de son équipe ; une bulle dit sur quel ticket il travaille, un câble le relie à la salle GPU quand le modèle génère pour lui, et ceux qui attendent la file GPU font la queue à la machine à café. Le gyrophare du serveur de CI prend la couleur de la CI (rouge si une vérification échoue). Un clic sur un agent ouvre sa fiche à droite : son ticket, la CI de sa PR, le journal du ticket et le fil d'actualité ;
 - en bas : la ligne de commande, avec les commandes disponibles à côté. Tout ce qui y est tapé est passé tel quel au programme `orchestratix` (mêmes options, mêmes règles : une commande d'agent devient un ordre si l'équipe travaille) ;
 - le bouton des questions ouvre les questions du chef de projet ; chaque réponse passe par `orchestratix repondre`.
 
-La fenêtre ne fait que lire la base et lancer `orchestratix` : aucune règle n'y est recopiée. Elle se redessine une fois par seconde, et plus du tout quand elle est cachée. `orchestratix-bureau --rendu-cpu` la dessine sur le processeur (Mesa llvmpipe), sans prendre de mémoire vidéo aux modèles ; mesuré dans un conteneur sans carte graphique : environ 120 Mo de RAM et 2 % d'un cœur.
+La CI est relevée par `orchestratix equipe` toutes les 30 secondes (lecture seule dans Forgejo) et visible aussi dans `orchestratix etat`.
+
+La fenêtre ne fait que lire la base et lancer `orchestratix` : aucune règle n'y est recopiée. Elle se redessine une fois par seconde (12 fois pendant qu'un agent marche jusqu'à la machine à café), et plus du tout quand elle est cachée. `orchestratix-bureau --rendu-cpu` la dessine sur le processeur (Mesa llvmpipe), sans prendre de mémoire vidéo aux modèles ; mesuré dans un conteneur sans carte graphique : environ 125 Mo de RAM et 2 % d'un cœur.
 
 ## Installation en une commande
 
