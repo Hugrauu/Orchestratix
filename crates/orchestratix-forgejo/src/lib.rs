@@ -171,6 +171,47 @@ pub struct PullRequestInfo {
     pub head_sha: String,
     /// Branche visée.
     pub base_branch: String,
+    /// Vrai si la PR est déjà fusionnée.
+    pub merged: bool,
+    /// Vrai si Forgejo peut fusionner la PR sans conflit.
+    pub mergeable: bool,
+}
+
+/// Façon de fusionner une pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStyle {
+    /// Un seul commit sur la branche principale (historique lisible).
+    Squash,
+    /// Commit de fusion qui garde les commits de la PR.
+    Merge,
+    /// Commits de la PR rejoués sur la branche principale.
+    Rebase,
+}
+
+impl MergeStyle {
+    fn api_name(self) -> &'static str {
+        match self {
+            MergeStyle::Squash => "squash",
+            MergeStyle::Merge => "merge",
+            MergeStyle::Rebase => "rebase",
+        }
+    }
+}
+
+/// Demande de fusion.
+#[derive(Debug, Clone)]
+pub struct MergeRequest<'a> {
+    /// Style de fusion.
+    pub style: MergeStyle,
+    /// Titre du commit de fusion.
+    pub title: &'a str,
+    /// Message du commit de fusion.
+    pub message: &'a str,
+    /// Commit attendu en tête de la PR : la fusion est refusée s'il a changé
+    /// entre-temps, pour ne jamais fusionner du code non vérifié.
+    pub head_sha: &'a str,
+    /// Supprime la branche de la PR après la fusion.
+    pub delete_branch: bool,
 }
 
 /// État global de la CI sur un commit.
@@ -498,6 +539,8 @@ impl ForgejoClient {
             state: String,
             #[serde(default)]
             merged: bool,
+            #[serde(default)]
+            mergeable: bool,
             head: Branch,
             base: Branch,
         }
@@ -518,7 +561,50 @@ impl ForgejoClient {
             head_branch: pr.head.name,
             head_sha: pr.head.sha,
             base_branch: pr.base.name,
+            merged: pr.merged,
+            mergeable: pr.mergeable,
         })
+    }
+
+    /// Fusionne une pull request.
+    pub async fn merge_pull_request(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        merge: &MergeRequest<'_>,
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(rename = "Do")]
+            style: &'static str,
+            #[serde(rename = "MergeTitleField")]
+            title: &'a str,
+            #[serde(rename = "MergeMessageField")]
+            message: &'a str,
+            head_commit_id: &'a str,
+            delete_branch_after_merge: bool,
+        }
+        let req = self
+            .http
+            .post(self.url(repo, &format!("/pulls/{number}/merge")))
+            .json(&Body {
+                style: merge.style.api_name(),
+                title: merge.title,
+                message: merge.message,
+                head_commit_id: merge.head_sha,
+                delete_branch_after_merge: merge.delete_branch,
+            });
+        self.send_no_content(req).await
+    }
+
+    /// Fusionne la branche visée dans la branche de la PR, pour la mettre à
+    /// jour. Échoue (409) en cas de conflit.
+    pub async fn update_pull_request_branch(&self, repo: &RepoRef, number: u64) -> Result<()> {
+        let req = self
+            .http
+            .post(self.url(repo, &format!("/pulls/{number}/update")))
+            .query(&[("style", "merge")]);
+        self.send_no_content(req).await
     }
 
     /// Diff unifié d'une pull request.
@@ -583,6 +669,20 @@ impl ForgejoClient {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Envoie une requête dont la réponse n'a pas de contenu utile.
+    async fn send_no_content(&self, req: reqwest::RequestBuilder) -> Result<()> {
+        let resp = req
+            .header("Authorization", format!("token {}", self.token))
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        Err(api_error(status.as_u16(), text))
     }
 
     fn url(&self, repo: &RepoRef, rest: &str) -> String {
@@ -839,6 +939,52 @@ mod tests {
         assert_eq!(failed.state, CiState::Failure);
         assert_eq!(failed.checks[1].status, "failure");
         assert_eq!(failed.checks[1].target_url, "http://f/actions/runs/3");
+    }
+
+    #[tokio::test]
+    async fn merges_with_expected_head() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls/3/merge"))
+            .and(body_json(json!({
+                "Do": "squash",
+                "MergeTitleField": "#1 Score",
+                "MergeMessageField": "Fusion",
+                "head_commit_id": "abc",
+                "delete_branch_after_merge": true
+            })))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls/3/update"))
+            .and(query_param("style", "merge"))
+            .respond_with(
+                ResponseTemplate::new(409).set_body_json(json!({"message": "merge conflict"})),
+            )
+            .mount(&server)
+            .await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        client
+            .merge_pull_request(
+                &repo(),
+                3,
+                &MergeRequest {
+                    style: MergeStyle::Squash,
+                    title: "#1 Score",
+                    message: "Fusion",
+                    head_sha: "abc",
+                    delete_branch: true,
+                },
+            )
+            .await
+            .unwrap();
+        let err = client
+            .update_pull_request_branch(&repo(), 3)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ForgejoError::Api { status: 409, .. }));
     }
 
     #[tokio::test]

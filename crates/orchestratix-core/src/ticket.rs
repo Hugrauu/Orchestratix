@@ -119,6 +119,8 @@ impl TicketStatus {
             (Blocked, Planned | InProgress) => true,
             // Refus en revue : retour en cours avec un commentaire.
             (InReview, InProgress | Done) => true,
+            // Revue impossible à terminer (conflit de fusion…).
+            (InReview, Blocked) => true,
             _ => false,
         }
     }
