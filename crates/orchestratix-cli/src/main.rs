@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use orchestratix_agents::DeveloperConfig;
-use orchestratix_core::{ChatMessage, ChatRequest, Priority, Role, TicketId};
-use orchestratix_forgejo::{ForgejoClient, RepoRef};
+use orchestratix_agents::{DeveloperConfig, ReviewerConfig, Verdict};
+use orchestratix_core::{ChatMessage, ChatRequest, Priority, Role, Ticket, TicketId, TicketStatus};
+use orchestratix_forgejo::{ForgejoClient, RepoRef, ReviewPosted};
 use orchestratix_ollama::OllamaClient;
 use orchestratix_scheduler::{GpuQueue, QueueConfig};
 use orchestratix_store::{NewTicket, Store};
@@ -64,21 +64,32 @@ enum Command {
     /// Gère les tickets.
     #[command(subcommand)]
     Ticket(TicketCommand),
-    /// Fait travailler l'agent développeur sur un ticket, jusqu'à la pull request.
+    /// Fait travailler l'agent développeur sur un ticket, jusqu'à la pull request
+    /// (ou corrige la PR si le relecteur a demandé des changements).
     Travailler {
         /// Numéro du ticket.
         ticket: u64,
-        /// Modèle du développeur.
-        #[arg(
-            short,
-            long,
-            env = "ORCHESTRATIX_MODELE",
-            default_value = "qwen2.5-coder:7b"
-        )]
-        modele: String,
-        /// Fenêtre de contexte, en tokens.
-        #[arg(long, default_value_t = 16_384)]
-        contexte: u32,
+        #[command(flatten)]
+        equipe: TeamArgs,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Fait relire la pull request d'un ticket par l'agent relecteur.
+    Relire {
+        /// Numéro du ticket.
+        ticket: u64,
+        #[command(flatten)]
+        equipe: TeamArgs,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Enchaîne développeur et relecteur jusqu'à l'approbation, au blocage ou
+    /// à l'escalade au chef de projet.
+    Cycle {
+        /// Numéro du ticket.
+        ticket: u64,
+        #[command(flatten)]
+        equipe: TeamArgs,
         #[command(flatten)]
         forge: ForgeArgs,
     },
@@ -132,6 +143,45 @@ impl From<Priorite> for Priority {
 }
 
 #[derive(Debug, clap::Args)]
+struct TeamArgs {
+    /// Modèle du développeur.
+    #[arg(
+        short,
+        long,
+        env = "ORCHESTRATIX_MODELE",
+        default_value = "qwen2.5-coder:7b"
+    )]
+    modele: String,
+    /// Modèle du relecteur (par défaut celui du développeur).
+    #[arg(long, env = "ORCHESTRATIX_MODELE_RELECTEUR")]
+    modele_relecteur: Option<String>,
+    /// Fenêtre de contexte, en tokens.
+    #[arg(long, default_value_t = 16_384)]
+    contexte: u32,
+}
+
+impl TeamArgs {
+    fn developer(&self) -> DeveloperConfig {
+        DeveloperConfig {
+            model: self.modele.clone(),
+            context_tokens: self.contexte,
+            ..Default::default()
+        }
+    }
+
+    fn reviewer(&self) -> ReviewerConfig {
+        ReviewerConfig {
+            model: self
+                .modele_relecteur
+                .clone()
+                .unwrap_or_else(|| self.modele.clone()),
+            context_tokens: self.contexte,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, clap::Args)]
 struct ForgeArgs {
     /// Adresse de Forgejo.
     #[arg(long, env = "ORCHESTRATIX_FORGEJO_URL", default_value = orchestratix_forgejo::DEFAULT_URL)]
@@ -139,6 +189,14 @@ struct ForgeArgs {
     /// Jeton d'accès Forgejo (Paramètres › Applications).
     #[arg(long, env = "ORCHESTRATIX_FORGEJO_TOKEN", hide_env_values = true)]
     jeton: String,
+    /// Jeton du compte Forgejo du relecteur (par défaut le même). Avec un
+    /// compte à part, le relecteur peut vraiment approuver ou refuser la PR.
+    #[arg(
+        long,
+        env = "ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR",
+        hide_env_values = true
+    )]
+    jeton_relecteur: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -167,23 +225,26 @@ fn main() -> ExitCode {
         Command::Ticket(cmd) => open_store(cli.base).and_then(|mut store| ticket(&mut store, cmd)),
         Command::Travailler {
             ticket,
-            modele,
-            contexte,
+            equipe,
             forge,
-        } => open_store(cli.base).and_then(|mut store| {
-            let config = DeveloperConfig {
-                model: modele,
-                context_tokens: contexte,
-                ..Default::default()
-            };
-            runtime().block_on(travailler(
-                &cli.ollama,
-                &forge,
-                &mut store,
-                TicketId(ticket),
-                &config,
-            ))
-        }),
+        } => agents(
+            cli.base,
+            &cli.ollama,
+            &forge,
+            &equipe,
+            ticket,
+            Mode::Develop,
+        ),
+        Command::Relire {
+            ticket,
+            equipe,
+            forge,
+        } => agents(cli.base, &cli.ollama, &forge, &equipe, ticket, Mode::Review),
+        Command::Cycle {
+            ticket,
+            equipe,
+            forge,
+        } => agents(cli.base, &cli.ollama, &forge, &equipe, ticket, Mode::Cycle),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -354,37 +415,144 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
     Ok(())
 }
 
-async fn travailler(
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    Develop,
+    Review,
+    Cycle,
+}
+
+fn agents(
+    base: Option<PathBuf>,
     ollama: &str,
     forge: &ForgeArgs,
+    team: &TeamArgs,
+    ticket: u64,
+    mode: Mode,
+) -> Result {
+    let mut store = open_store(base)?;
+    runtime().block_on(run_agents(
+        ollama,
+        forge,
+        team,
+        &mut store,
+        TicketId(ticket),
+        mode,
+    ))
+}
+
+async fn run_agents(
+    ollama: &str,
+    forge: &ForgeArgs,
+    team: &TeamArgs,
+    store: &mut Store,
+    id: TicketId,
+    mode: Mode,
+) -> Result {
+    let dev_forge = ForgejoClient::new(&forge.forgejo, forge.jeton.clone());
+    let review_forge = ForgejoClient::new(
+        &forge.forgejo,
+        forge
+            .jeton_relecteur
+            .clone()
+            .unwrap_or_else(|| forge.jeton.clone()),
+    );
+    let (dev, reviewer) = (team.developer(), team.reviewer());
+    // Une seule file pour les deux agents : un seul modèle chargé à la fois.
+    let (queue, worker) = GpuQueue::new(OllamaClient::new(ollama), QueueConfig::default());
+    let work = async move {
+        let result = async {
+            match mode {
+                Mode::Develop => develop(&queue, &dev_forge, store, id, &dev).await,
+                Mode::Review => review(&queue, &review_forge, store, id, &reviewer)
+                    .await
+                    .map(|_| ()),
+                Mode::Cycle => {
+                    // Au plus un tour de plus que le nombre de renvois toléré :
+                    // au-delà, le relecteur a déjà escaladé le ticket.
+                    for _ in 0..=Ticket::MAX_REVIEW_REJECTIONS {
+                        if store.ticket(id)?.status() != TicketStatus::InReview {
+                            develop(&queue, &dev_forge, store, id, &dev).await?;
+                        }
+                        let outcome = review(&queue, &review_forge, store, id, &reviewer).await?;
+                        if outcome.verdict == Verdict::Approved || outcome.escalated {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        .await;
+        drop(queue);
+        result
+    };
+    let (result, ()) = tokio::join!(work, worker.run());
+    result
+}
+
+async fn develop<E: orchestratix_core::Engine>(
+    queue: &GpuQueue<E>,
+    forge: &ForgejoClient,
     store: &mut Store,
     id: TicketId,
     config: &DeveloperConfig,
 ) -> Result {
-    let client = ForgejoClient::new(&forge.forgejo, forge.jeton.clone());
-    let (queue, worker) = GpuQueue::new(OllamaClient::new(ollama), QueueConfig::default());
     eprintln!(
         "Le développeur ({}) travaille sur le ticket {id}…",
         config.model
     );
-    let work = async move {
-        let r = orchestratix_agents::work_on_ticket(&queue, &client, store, id, config).await;
-        drop(queue);
-        r
-    };
-    let (outcome, ()) = tokio::join!(work, worker.run());
-    let outcome = outcome?;
-    println!("{}", outcome.summary);
+    let outcome = orchestratix_agents::work_on_ticket(queue, forge, store, id, config).await?;
+    println!("Développeur : {}", outcome.summary);
     println!(
-        "Pull request n° {} : {}",
-        outcome.pull_request.number, outcome.pull_request.html_url
+        "  Pull request n° {} {} : {}",
+        outcome.pull_request.number,
+        if outcome.revised {
+            "corrigée"
+        } else {
+            "ouverte"
+        },
+        outcome.pull_request.html_url
     );
-    println!("Fichiers : {}", outcome.changed_files.join(", "));
+    println!("  Fichiers : {}", outcome.changed_files.join(", "));
     eprintln!(
-        "[{} tokens lus, {} générés]",
+        "  [{} tokens lus, {} générés]",
         outcome.prompt_tokens, outcome.completion_tokens
     );
     Ok(())
+}
+
+async fn review<E: orchestratix_core::Engine>(
+    queue: &GpuQueue<E>,
+    forge: &ForgejoClient,
+    store: &mut Store,
+    id: TicketId,
+    config: &ReviewerConfig,
+) -> Result<orchestratix_agents::ReviewOutcome> {
+    eprintln!("Le relecteur ({}) relit le ticket {id}…", config.model);
+    let outcome = orchestratix_agents::review_ticket(queue, forge, store, id, config).await?;
+    let verdict = match outcome.verdict {
+        Verdict::Approved => "approuvée",
+        Verdict::ChangesRequested => "changements demandés",
+    };
+    println!("Relecteur : {verdict}. {}", outcome.summary);
+    for p in &outcome.problems {
+        println!("  - {p}");
+    }
+    if outcome.posted == ReviewPosted::AsCommentOnOwnPull {
+        eprintln!(
+            "  (avis publié en commentaire : Forgejo interdit de relire sa propre PR ; \
+donnez au relecteur son propre compte avec ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR)"
+        );
+    }
+    if outcome.escalated {
+        println!("  Ticket bloqué après trop de renvois : à reprendre par le chef de projet.");
+    }
+    eprintln!(
+        "  [{} tokens lus, {} générés]",
+        outcome.prompt_tokens, outcome.completion_tokens
+    );
+    Ok(outcome)
 }
 
 fn gib(bytes: u64) -> String {

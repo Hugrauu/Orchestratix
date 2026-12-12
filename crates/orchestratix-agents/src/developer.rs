@@ -13,11 +13,15 @@
 //! 5. les fichiers sont écrits en un commit sur une nouvelle branche, puis
 //!    une pull request est ouverte et le ticket passe « En revue ».
 //!
+//! Si le relecteur a demandé des changements, l'agent repart de la branche de
+//! la pull request avec les remarques du relecteur, pousse un nouveau commit
+//! sur cette même branche et repasse le ticket « En revue ».
+//!
 //! En cas d'échec, le ticket passe « Bloqué » avec la raison dans son journal.
 
-use orchestratix_core::{ChatMessage, ChatRequest, Engine, Ticket, TicketId, TicketStatus};
+use orchestratix_core::{ChatMessage, Engine, Ticket, TicketId, TicketStatus};
 use orchestratix_forgejo::{
-    CommitOnNewBranch, FileChange, ForgejoClient, ForgejoError, PullRequest, RepoRef, TreeFile,
+    Commit, FileChange, ForgejoClient, ForgejoError, PullRequest, RepoRef, TreeFile,
 };
 use orchestratix_scheduler::GpuQueue;
 use orchestratix_store::{Store, StoreError};
@@ -25,6 +29,7 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::guard::{check_path, is_probably_text};
+use crate::llm;
 
 /// Réglages de l'agent développeur.
 #[derive(Debug, Clone)]
@@ -64,8 +69,10 @@ impl Default for DeveloperConfig {
 pub struct DeveloperOutcome {
     /// Pull request ouverte.
     pub pull_request: PullRequest,
-    /// Branche créée.
+    /// Branche de la pull request.
     pub branch: String,
+    /// Vrai si une pull request existante a été corrigée (plutôt qu'ouverte).
+    pub revised: bool,
     /// Fichiers modifiés.
     pub changed_files: Vec<String>,
     /// Résumé écrit par le modèle.
@@ -112,11 +119,6 @@ pub async fn work_on_ticket<E: Engine>(
         .ok_or_else(|| {
             DeveloperError::NotReady("aucun dépôt « proprietaire/nom » associé".into())
         })?;
-    if let Some(pr) = ticket.pull_request {
-        return Err(DeveloperError::NotReady(format!(
-            "une pull request existe déjà (n° {pr})"
-        )));
-    }
     match ticket.status() {
         TicketStatus::New => {
             store.transition(
@@ -125,29 +127,49 @@ pub async fn work_on_ticket<E: Engine>(
                 "Pris en charge par le développeur",
             )?;
         }
-        TicketStatus::Planned | TicketStatus::Blocked => {}
+        TicketStatus::Planned | TicketStatus::Blocked | TicketStatus::InProgress => {}
+        TicketStatus::InReview => {
+            return Err(DeveloperError::NotReady(
+                "la pull request attend sa relecture".into(),
+            ));
+        }
         other => {
             return Err(DeveloperError::NotReady(format!("état « {other} »")));
         }
     }
-    store.transition(
-        &mut ticket,
-        TicketStatus::InProgress,
-        &format!("Développeur ({}) : début du travail", config.model),
-    )?;
+    let what = if ticket.review_feedback.is_some() {
+        "corrige sa pull request après relecture"
+    } else {
+        "début du travail"
+    };
+    if ticket.status() != TicketStatus::InProgress {
+        store.transition(
+            &mut ticket,
+            TicketStatus::InProgress,
+            &format!("Développeur ({}) : {what}", config.model),
+        )?;
+    } else {
+        store.add_note(id, &format!("Développeur ({}) : {what}", config.model))?;
+    }
     info!(ticket = %id, repo = %repo, "développeur au travail");
 
     match develop(queue, forge, store, &ticket, &repo, config).await {
         Ok(outcome) => {
             ticket.branch = Some(outcome.branch.clone());
             ticket.pull_request = Some(outcome.pull_request.number);
+            ticket.review_feedback = None;
             store.update(&ticket)?;
             store.transition(
                 &mut ticket,
                 TicketStatus::InReview,
                 &format!(
-                    "Pull request n° {} ouverte : {} ({} fichier(s), {} tokens lus, {} générés)",
+                    "Pull request n° {} {} : {} ({} fichier(s), {} tokens lus, {} générés)",
                     outcome.pull_request.number,
+                    if outcome.revised {
+                        "corrigée"
+                    } else {
+                        "ouverte"
+                    },
                     outcome.pull_request.html_url,
                     outcome.changed_files.len(),
                     outcome.prompt_tokens,
@@ -176,75 +198,131 @@ async fn develop<E: Engine>(
     repo: &RepoRef,
     config: &DeveloperConfig,
 ) -> Result<DeveloperOutcome, DeveloperError> {
-    let info = forge.repository(repo).await?;
-    if info.empty {
-        return Err(DeveloperError::NotReady(
-            "le dépôt est vide : il faut au moins un premier commit".into(),
+    // Branche lue et écrite : celle de la PR existante pour une correction,
+    // sinon la branche principale, d'où partira une nouvelle branche.
+    let existing_pr = match ticket.pull_request {
+        Some(n) => {
+            let pr = forge.pull_request(repo, n).await?;
+            if !pr.open {
+                return Err(DeveloperError::NotReady(format!(
+                    "la pull request n° {n} est fermée ou fusionnée"
+                )));
+            }
+            Some(pr)
+        }
+        None => None,
+    };
+    let base = match &existing_pr {
+        Some(pr) => pr.head_branch.clone(),
+        None => {
+            let info = forge.repository(repo).await?;
+            if info.empty {
+                return Err(DeveloperError::NotReady(
+                    "le dépôt est vide : il faut au moins un premier commit".into(),
+                ));
+            }
+            info.default_branch
+        }
+    };
+    // L'arborescence se lit par empreinte de commit : l'API refuse les noms
+    // de branche qui contiennent « / », comme orchestratix/ticket-1-1.
+    let tree_ref = match &existing_pr {
+        Some(pr) => pr.head_sha.clone(),
+        None => base.clone(),
+    };
+    let tree = forge.tree(repo, &tree_ref).await?;
+    let mut context =
+        repository_context(forge, repo, &tree_ref, &tree, config.max_context_chars).await?;
+    if let Some(feedback) = &ticket.review_feedback {
+        context.push_str(&format!(
+            "\n# Changements demandés par le relecteur\n\n{feedback}\n\n\
+Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour répondre au relecteur.\n"
         ));
     }
-    let base = info.default_branch;
-    let tree = forge.tree(repo, &base).await?;
-    let context = repository_context(forge, repo, &base, &tree, config.max_context_chars).await?;
     let is_godot = tree.iter().any(|f| f.path.ends_with("project.godot"));
 
-    let mut messages = vec![
+    let messages = vec![
         ChatMessage::system(system_prompt(config.max_files, is_godot)),
         ChatMessage::user(ticket_prompt(ticket, repo, &base, &context)),
     ];
-    let (mut prompt_tokens, mut completion_tokens) = (0, 0);
-    let mut last_error = String::new();
-    let mut accepted = None;
+    let answer = llm::ask(
+        queue,
+        store,
+        llm::Ask {
+            model: &config.model,
+            temperature: config.temperature,
+            context_tokens: config.context_tokens,
+            schema: PROPOSAL_SCHEMA,
+            attempts: config.attempts,
+            priority: ticket.priority,
+            ticket: ticket.id,
+        },
+        messages,
+        |raw| parse_proposal(raw, &tree, config),
+    )
+    .await
+    .map_err(|e| match e {
+        llm::AskError::Store(e) => DeveloperError::Store(e),
+        llm::AskError::Model(e) => DeveloperError::Model(e),
+        llm::AskError::Rejected(e) => DeveloperError::Rejected(e),
+    })?;
+    let (prompt_tokens, completion_tokens) = (answer.prompt_tokens, answer.completion_tokens);
+    let (summary, changes) = answer.value;
 
-    for attempt in 1..=config.attempts.max(1) {
-        let mut request = ChatRequest::new(&config.model, messages.clone());
-        request.temperature = Some(config.temperature);
-        request.context_tokens = Some(config.context_tokens);
-        request.json_schema = Some(PROPOSAL_SCHEMA.into());
-        let response = queue
-            .submit(request, ticket.priority)
-            .await
-            .map_err(|e| DeveloperError::Model(e.to_string()))?;
-        prompt_tokens += response.prompt_tokens;
-        completion_tokens += response.completion_tokens;
+    let changed_files: Vec<String> = changes.iter().map(|c| c.path().to_owned()).collect();
+    let message = format!(
+        "{} {}\n\n{summary}\n\nAgent : développeur ({})",
+        ticket.id, ticket.title, config.model
+    );
 
-        match parse_proposal(&response.message.content, &tree, config) {
-            Ok(p) => {
-                accepted = Some(p);
-                break;
-            }
-            Err(reason) => {
-                warn!(ticket = %ticket.id, attempt, %reason, "réponse refusée");
-                store.add_note(
-                    ticket.id,
-                    &format!("Essai {attempt} : réponse du modèle refusée ({reason})"),
-                )?;
-                messages.push(response.message);
-                messages.push(ChatMessage::user(format!(
-                    "Ta réponse est refusée : {reason}. Recommence en respectant exactement le format JSON demandé et les règles."
-                )));
-                last_error = reason;
-            }
-        }
+    if let Some(pr) = existing_pr {
+        forge
+            .commit(
+                repo,
+                &Commit {
+                    branch: pr.head_branch.clone(),
+                    new_branch: None,
+                    message,
+                    changes,
+                },
+            )
+            .await?;
+        return Ok(DeveloperOutcome {
+            pull_request: PullRequest {
+                number: pr.number,
+                html_url: pr.html_url,
+            },
+            branch: pr.head_branch,
+            revised: true,
+            changed_files,
+            summary,
+            prompt_tokens,
+            completion_tokens,
+        });
     }
-    let (summary, changes) = accepted.ok_or(DeveloperError::Rejected(last_error))?;
 
     let attempt_no = ticket
         .history()
         .iter()
         .filter(|s| **s == TicketStatus::InProgress)
         .count();
-    let branch = format!("orchestratix/ticket-{}-{attempt_no}", ticket.id.0);
-    let changed_files: Vec<String> = changes.iter().map(|c| c.path().to_owned()).collect();
+    // Une branche du même nom peut rester d'une ancienne base de données :
+    // on prend le premier numéro libre.
+    let mut n = attempt_no;
+    let branch = loop {
+        let candidate = format!("orchestratix/ticket-{}-{n}", ticket.id.0);
+        if !forge.branch_exists(repo, &candidate).await? {
+            break candidate;
+        }
+        n += 1;
+    };
     forge
-        .commit_on_new_branch(
+        .commit(
             repo,
-            &CommitOnNewBranch {
-                base: base.clone(),
-                new_branch: branch.clone(),
-                message: format!(
-                    "{} {}\n\n{summary}\n\nAgent : développeur ({})",
-                    ticket.id, ticket.title, config.model
-                ),
+            &Commit {
+                branch: base.clone(),
+                new_branch: Some(branch.clone()),
+                message,
                 changes,
             },
         )
@@ -279,6 +357,7 @@ async fn develop<E: Engine>(
     Ok(DeveloperOutcome {
         pull_request,
         branch,
+        revised: false,
         changed_files,
         summary,
         prompt_tokens,
@@ -477,7 +556,7 @@ fn parse_proposal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orchestratix_core::{ChatResponse, Priority};
+    use orchestratix_core::{ChatRequest, ChatResponse, Priority};
     use orchestratix_scheduler::QueueConfig;
     use orchestratix_store::NewTicket;
     use serde_json::json;

@@ -134,13 +134,13 @@ impl FileChange {
     }
 }
 
-/// Commit à créer sur une nouvelle branche.
+/// Commit à créer.
 #[derive(Debug, Clone)]
-pub struct CommitOnNewBranch {
-    /// Branche de départ.
-    pub base: String,
-    /// Branche à créer.
-    pub new_branch: String,
+pub struct Commit {
+    /// Branche sur laquelle écrire, ou branche de départ si `new_branch` est donnée.
+    pub branch: String,
+    /// Branche à créer à partir de `branch` ; `None` pour écrire sur `branch`.
+    pub new_branch: Option<String>,
     /// Message du commit.
     pub message: String,
     /// Fichiers modifiés.
@@ -154,6 +154,55 @@ pub struct PullRequest {
     pub number: u64,
     /// Adresse web.
     pub html_url: String,
+}
+
+/// État détaillé d'une pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestInfo {
+    /// Numéro dans le dépôt.
+    pub number: u64,
+    /// Adresse web.
+    pub html_url: String,
+    /// Vrai si la PR est ouverte (ni fermée ni fusionnée).
+    pub open: bool,
+    /// Branche proposée.
+    pub head_branch: String,
+    /// Dernier commit de la branche proposée.
+    pub head_sha: String,
+    /// Branche visée.
+    pub base_branch: String,
+}
+
+/// Avis d'une relecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewEvent {
+    /// Approuve la PR.
+    Approve,
+    /// Demande des changements.
+    RequestChanges,
+    /// Simple commentaire, sans avis.
+    Comment,
+}
+
+impl ReviewEvent {
+    fn api_name(self) -> &'static str {
+        match self {
+            ReviewEvent::Approve => "APPROVED",
+            ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+            ReviewEvent::Comment => "COMMENT",
+        }
+    }
+}
+
+/// Façon dont la relecture a été publiée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewPosted {
+    /// Publiée avec l'avis demandé.
+    AsRequested,
+    /// Forgejo refuse qu'un compte approuve ou rejette sa propre PR : l'avis
+    /// a été publié comme simple commentaire. Donner au relecteur son propre
+    /// compte Forgejo évite ce repli.
+    AsCommentOnOwnPull,
 }
 
 /// Client d'une instance Forgejo.
@@ -249,17 +298,14 @@ impl ForgejoClient {
             .map_err(|_| ForgejoError::Decode(format!("{path} n'est pas du texte")))
     }
 
-    /// Crée une branche à partir de `base` avec un seul commit contenant
-    /// toutes les modifications. Renvoie l'empreinte du commit.
-    pub async fn commit_on_new_branch(
-        &self,
-        repo: &RepoRef,
-        commit: &CommitOnNewBranch,
-    ) -> Result<String> {
+    /// Écrit toutes les modifications en un seul commit, sur une branche
+    /// existante ou sur une nouvelle branche. Renvoie l'empreinte du commit.
+    pub async fn commit(&self, repo: &RepoRef, commit: &Commit) -> Result<String> {
         #[derive(Serialize)]
         struct Body<'a> {
             branch: &'a str,
-            new_branch: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            new_branch: Option<&'a str>,
             message: &'a str,
             files: Vec<Op<'a>>,
         }
@@ -306,8 +352,8 @@ impl ForgejoClient {
             })
             .collect();
         let body = Body {
-            branch: &commit.base,
-            new_branch: &commit.new_branch,
+            branch: &commit.branch,
+            new_branch: commit.new_branch.as_deref(),
             message: &commit.message,
             files,
         };
@@ -342,6 +388,119 @@ impl ForgejoClient {
         self.send(req).await
     }
 
+    /// Indique si une branche existe.
+    pub async fn branch_exists(&self, repo: &RepoRef, branch: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Ignored {}
+        let r: Result<Ignored> = self
+            .send(
+                self.http
+                    .get(self.url(repo, &format!("/branches/{branch}"))),
+            )
+            .await;
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Lit l'état d'une pull request.
+    pub async fn pull_request(&self, repo: &RepoRef, number: u64) -> Result<PullRequestInfo> {
+        #[derive(Deserialize)]
+        struct Pr {
+            number: u64,
+            html_url: String,
+            state: String,
+            #[serde(default)]
+            merged: bool,
+            head: Branch,
+            base: Branch,
+        }
+        #[derive(Deserialize)]
+        struct Branch {
+            #[serde(rename = "ref")]
+            name: String,
+            #[serde(default)]
+            sha: String,
+        }
+        let pr: Pr = self
+            .send(self.http.get(self.url(repo, &format!("/pulls/{number}"))))
+            .await?;
+        Ok(PullRequestInfo {
+            number: pr.number,
+            html_url: pr.html_url,
+            open: pr.state == "open" && !pr.merged,
+            head_branch: pr.head.name,
+            head_sha: pr.head.sha,
+            base_branch: pr.base.name,
+        })
+    }
+
+    /// Diff unifié d'une pull request.
+    pub async fn pull_request_diff(&self, repo: &RepoRef, number: u64) -> Result<String> {
+        let resp = self
+            .http
+            .get(self.url(repo, &format!("/pulls/{number}.diff")))
+            .header("Authorization", format!("token {}", self.token))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if status.is_success() {
+            Ok(text)
+        } else {
+            Err(api_error(status.as_u16(), text))
+        }
+    }
+
+    /// Publie une relecture sur une pull request.
+    ///
+    /// Si Forgejo refuse l'avis parce que le compte relit sa propre PR,
+    /// l'avis est republié comme commentaire, précédé du verdict.
+    pub async fn review(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        event: ReviewEvent,
+        body: &str,
+    ) -> Result<ReviewPosted> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            event: &'static str,
+            body: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct Ignored {}
+        let url = self.url(repo, &format!("/pulls/{number}/reviews"));
+        let first: Result<Ignored> = self
+            .send(self.http.post(&url).json(&Body {
+                event: event.api_name(),
+                body,
+            }))
+            .await;
+        match first {
+            Ok(_) => Ok(ReviewPosted::AsRequested),
+            Err(ForgejoError::Api { message, .. })
+                if event != ReviewEvent::Comment && message.contains("your own pull") =>
+            {
+                let verdict = match event {
+                    ReviewEvent::Approve => "Verdict du relecteur : approuvée",
+                    _ => "Verdict du relecteur : changements demandés",
+                };
+                let body = format!("**{verdict}**\n\n{body}");
+                let _: Ignored = self
+                    .send(self.http.post(&url).json(&Body {
+                        event: ReviewEvent::Comment.api_name(),
+                        body: &body,
+                    }))
+                    .await?;
+                Ok(ReviewPosted::AsCommentOnOwnPull)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn url(&self, repo: &RepoRef, rest: &str) -> String {
         format!("{}/repos/{}/{}{rest}", self.api, repo.owner, repo.name)
     }
@@ -355,26 +514,27 @@ impl ForgejoClient {
         if status.is_success() {
             return Ok(resp.json().await?);
         }
-        #[derive(Deserialize)]
-        struct ErrorBody {
-            message: String,
-        }
         let text = resp.text().await.unwrap_or_default();
-        let message = serde_json::from_str::<ErrorBody>(&text)
-            .map(|e| e.message)
-            .unwrap_or(text);
-        Err(ForgejoError::Api {
-            status: status.as_u16(),
-            message,
-        })
+        Err(api_error(status.as_u16(), text))
     }
+}
+
+fn api_error(status: u16, text: String) -> ForgejoError {
+    #[derive(Deserialize)]
+    struct ErrorBody {
+        message: String,
+    }
+    let message = serde_json::from_str::<ErrorBody>(&text)
+        .map(|e| e.message)
+        .unwrap_or(text);
+    ForgejoError::Api { status, message }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn repo() -> RepoRef {
@@ -480,11 +640,11 @@ mod tests {
             .mount(&server)
             .await;
         let sha = ForgejoClient::new(&server.uri(), "t")
-            .commit_on_new_branch(
+            .commit(
                 &repo(),
-                &CommitOnNewBranch {
-                    base: "main".into(),
-                    new_branch: "orchestratix/ticket-1-1".into(),
+                &Commit {
+                    branch: "main".into(),
+                    new_branch: Some("orchestratix/ticket-1-1".into()),
                     message: "Ticket #1".into(),
                     changes: vec![
                         FileChange::Create {
@@ -506,6 +666,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sha, "abc123");
+    }
+
+    #[tokio::test]
+    async fn reads_pull_request_and_diff() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls/3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": 3, "html_url": "http://f/3", "state": "open", "merged": false,
+                "head": {"ref": "orchestratix/ticket-1-1", "sha": "h1"},
+                "base": {"ref": "main", "sha": "b1"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls/3.diff"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("diff --git a/x b/x\n"))
+            .mount(&server)
+            .await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        let pr = client.pull_request(&repo(), 3).await.unwrap();
+        assert!(pr.open);
+        assert_eq!(pr.head_branch, "orchestratix/ticket-1-1");
+        assert_eq!(pr.base_branch, "main");
+        let diff = client.pull_request_diff(&repo(), 3).await.unwrap();
+        assert!(diff.starts_with("diff --git"));
+    }
+
+    #[tokio::test]
+    async fn review_on_own_pull_falls_back_to_comment() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls/3/reviews"))
+            .and(body_partial_json(json!({"event": "APPROVED"})))
+            .respond_with(
+                ResponseTemplate::new(422)
+                    .set_body_json(json!({"message": "approve your own pull is not allowed"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls/3/reviews"))
+            .and(body_partial_json(json!({
+                "event": "COMMENT",
+                "body": "**Verdict du relecteur : approuvée**\n\nBien."
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 1})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let posted = ForgejoClient::new(&server.uri(), "t")
+            .review(&repo(), 3, ReviewEvent::Approve, "Bien.")
+            .await
+            .unwrap();
+        assert_eq!(posted, ReviewPosted::AsCommentOnOwnPull);
+    }
+
+    #[tokio::test]
+    async fn checks_branch_existence() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/branches/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name": "main"})))
+            .mount(&server)
+            .await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        assert!(client.branch_exists(&repo(), "main").await.unwrap());
+        assert!(!client.branch_exists(&repo(), "autre").await.unwrap());
     }
 
     #[tokio::test]
