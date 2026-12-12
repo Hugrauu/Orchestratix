@@ -197,7 +197,7 @@ Les dépôts déjà connus d'Orchestratix sont synchronisés d'office ; pour qu'
 
 Forgejo interdit à un compte d'approuver sa propre pull request. Pour que le relecteur puisse vraiment approuver ou refuser, créez-lui son propre compte Forgejo, donnez-lui le droit d'écriture sur le dépôt et passez son jeton dans `ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR`. Sans cela, son avis est publié comme commentaire avec le verdict en tête. Le relecteur travaille à température nulle ; `--modele-relecteur` (ou `ORCHESTRATIX_MODELE_RELECTEUR`) lui donne un autre modèle que le développeur.
 
-Garde-fous : réponse JSON imposée par un schéma, au plus 12 fichiers par ticket, chemins limités au dépôt, `.git`, `.forgejo`, `.github` et fichiers `.env` interdits, branche principale jamais modifiée directement.
+Garde-fous : réponse JSON imposée par un schéma pour le chef de projet, le relecteur et le testeur ; le développeur, lui, écrit en texte simple (un « RÉSUMÉ : », puis un bloc « FICHIER : chemin » suivi du fichier complet dans un bloc de code), bien plus facile à tenir pour un petit modèle que des fichiers entiers glissés dans des chaînes JSON, et un bloc non fermé (réponse coupée) est refusé. Au plus 12 fichiers par ticket, chemins limités au dépôt, `.git`, `.forgejo`, `.github` et fichiers `.env` interdits, branche principale jamais modifiée directement.
 
 La base de données est dans `~/.local/share/orchestratix/orchestratix.db` (modifiable avec `--base` ou `ORCHESTRATIX_DB`).
 
