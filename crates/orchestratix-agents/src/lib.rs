@@ -7,5 +7,8 @@
 
 pub mod developer;
 mod guard;
+mod llm;
+pub mod reviewer;
 
 pub use developer::{DeveloperConfig, DeveloperError, DeveloperOutcome, work_on_ticket};
+pub use reviewer::{ReviewOutcome, ReviewerConfig, ReviewerError, Verdict, review_ticket};
