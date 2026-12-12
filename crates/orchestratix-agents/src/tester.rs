@@ -39,6 +39,8 @@ pub struct TesterConfig {
     pub model: String,
     /// Fenêtre de contexte demandée au moteur, en tokens.
     pub context_tokens: u32,
+    /// Longueur maximale d'une réponse du modèle, en tokens.
+    pub max_answer_tokens: u32,
     /// Température.
     pub temperature: f32,
     /// Budget de caractères pour le code montré au modèle.
@@ -60,6 +62,7 @@ impl Default for TesterConfig {
         Self {
             model: "qwen2.5-coder:7b".into(),
             context_tokens: 16_384,
+            max_answer_tokens: 6_144,
             temperature: 0.1,
             max_context_chars: 32_000,
             max_test_files: 4,
@@ -245,6 +248,7 @@ async fn run<E: Engine>(
             model: &config.model,
             temperature: config.temperature,
             context_tokens: config.context_tokens,
+            max_tokens: config.max_answer_tokens,
             schema: TESTS_SCHEMA,
             attempts: config.attempts,
             priority: ticket.priority,

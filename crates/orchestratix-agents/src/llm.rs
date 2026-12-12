@@ -16,6 +16,9 @@ pub struct Ask<'a> {
     pub temperature: f32,
     /// Fenêtre de contexte.
     pub context_tokens: u32,
+    /// Longueur maximale de la réponse, en tokens : un petit modèle peut
+    /// sinon écrire sans fin (espaces ou répétitions en mode JSON).
+    pub max_tokens: u32,
     /// Schéma JSON de la réponse.
     pub schema: &'a str,
     /// Nombre d'essais.
@@ -53,6 +56,7 @@ pub async fn ask<E: Engine, T>(
         let mut request = ChatRequest::new(ask.model, messages.clone());
         request.temperature = Some(ask.temperature);
         request.context_tokens = Some(ask.context_tokens);
+        request.max_tokens = Some(ask.max_tokens);
         request.json_schema = Some(ask.schema.into());
         let response = queue
             .submit(request, ask.priority)

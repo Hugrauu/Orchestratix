@@ -5,7 +5,7 @@
 //! de maintien en mémoire d'un modèle (`keep_alive`) et de le décharger : le
 //! planificateur GPU d'Orchestratix garde ainsi la main sur la VRAM.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use orchestratix_core::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,41 @@ pub enum OllamaError {
     /// Le schéma JSON demandé n'est pas du JSON valide.
     #[error("schéma JSON invalide : {0}")]
     Schema(serde_json::Error),
+    /// Le modèle n'a plus rien envoyé pendant trop longtemps.
+    #[error("le modèle {model} ne répond plus : {what}")]
+    Timeout {
+        /// Modèle appelé.
+        model: String,
+        /// Ce qui a dépassé le délai.
+        what: String,
+    },
+    /// Flux de réponse illisible ou interrompu.
+    #[error("réponse d'Ollama illisible : {0}")]
+    Stream(String),
+}
+
+/// Délais d'un appel au modèle. Les réponses arrivent en flux : tant que le
+/// modèle écrit, l'appel continue ; s'il se tait trop longtemps, il échoue au
+/// lieu de bloquer l'équipe en silence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// Attente maximale du premier token (chargement du modèle et lecture du
+    /// prompt compris, qui peuvent être longs sur processeur).
+    pub first_token: Duration,
+    /// Silence maximal entre deux morceaux de réponse.
+    pub between_tokens: Duration,
+    /// Intervalle entre deux messages de progression dans le journal.
+    pub progress_every: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            first_token: Duration::from_secs(15 * 60),
+            between_tokens: Duration::from_secs(2 * 60),
+            progress_every: Duration::from_secs(20),
+        }
+    }
 }
 
 /// Modèle installé.
@@ -62,6 +97,7 @@ pub struct OllamaClient {
     http: reqwest::Client,
     base_url: String,
     keep_alive: String,
+    timeouts: Timeouts,
 }
 
 impl OllamaClient {
@@ -74,7 +110,14 @@ impl OllamaClient {
             http: reqwest::Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             keep_alive: "10m".to_owned(),
+            timeouts: Timeouts::default(),
         }
+    }
+
+    /// Change les délais des appels au modèle.
+    pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.timeouts = timeouts;
+        self
     }
 
     /// Change la durée de maintien en mémoire après un appel (format Ollama : `30s`, `10m`, `1h`).
@@ -121,7 +164,10 @@ impl OllamaClient {
         Self::decode(resp).await
     }
 
-    async fn post_chat(&self, body: &wire::ChatBody<'_>) -> Result<wire::ChatReply, OllamaError> {
+    async fn post_chat(
+        &self,
+        body: &wire::ChatBody<'_>,
+    ) -> Result<serde::de::IgnoredAny, OllamaError> {
         let resp = self
             .http
             .post(format!("{}/api/chat", self.base_url))
@@ -129,6 +175,120 @@ impl OllamaClient {
             .send()
             .await?;
         Self::decode(resp).await
+    }
+
+    /// Envoie une conversation en mode flux et assemble la réponse, en
+    /// surveillant les délais et en notant la progression dans le journal.
+    async fn stream_chat(
+        &self,
+        model: &str,
+        body: &wire::ChatBody<'_>,
+    ) -> Result<ChatResponse, OllamaError> {
+        let t = self.timeouts;
+        let started = Instant::now();
+        let timeout = |what: String| OllamaError::Timeout {
+            model: model.to_owned(),
+            what,
+        };
+        let send = self
+            .http
+            .post(format!("{}/api/chat", self.base_url))
+            .json(body)
+            .send();
+        let mut resp = tokio::time::timeout(t.first_token, send)
+            .await
+            .map_err(|_| timeout(format!("aucune réponse en {}", human(t.first_token))))??;
+        if !resp.status().is_success() {
+            return Self::decode::<wire::StreamPart>(resp)
+                .await
+                .and(Err(OllamaError::Stream("réponse vide".into())));
+        }
+
+        let mut buffer = Vec::new();
+        let mut content = String::new();
+        let mut parts = 0u32;
+        let mut last_data = Instant::now();
+        let mut last_progress = Instant::now();
+        let done = loop {
+            let limit = if parts == 0 {
+                t.first_token
+            } else {
+                t.between_tokens
+            };
+            let silent = last_data.elapsed();
+            if silent >= limit {
+                return Err(timeout(if parts == 0 {
+                    format!("pas un mot en {}", human(limit))
+                } else {
+                    format!("silence de plus de {} après {parts} tokens", human(limit))
+                }));
+            }
+            let wait = (limit - silent).min(t.progress_every);
+            // Délai écoulé sans données : on boucle pour noter la progression.
+            if let Ok(chunk) = tokio::time::timeout(wait, resp.chunk()).await {
+                let Some(bytes) = chunk? else {
+                    return Err(OllamaError::Stream(format!(
+                        "flux interrompu après {parts} tokens"
+                    )));
+                };
+                last_data = Instant::now();
+                buffer.extend_from_slice(&bytes);
+            }
+            let mut finished = None;
+            while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=end).collect();
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let part: wire::StreamPart = serde_json::from_slice(&line)
+                    .map_err(|e| OllamaError::Stream(e.to_string()))?;
+                if let Some(error) = part.error {
+                    return Err(OllamaError::Api {
+                        status: 200,
+                        message: error,
+                    });
+                }
+                if let Some(m) = &part.message {
+                    content.push_str(&m.content);
+                }
+                if part.done {
+                    finished = Some(part);
+                    break;
+                }
+                parts += 1;
+            }
+            if let Some(part) = finished {
+                break part;
+            }
+            if last_progress.elapsed() >= t.progress_every {
+                last_progress = Instant::now();
+                let elapsed = started.elapsed();
+                if parts == 0 {
+                    tracing::info!(
+                        "{model} : en attente du premier mot depuis {} (chargement du modèle et lecture du prompt)",
+                        human(elapsed)
+                    );
+                } else {
+                    tracing::info!(
+                        "{model} : {parts} tokens écrits en {} ({:.1} tokens/s)",
+                        human(elapsed),
+                        f64::from(parts) / elapsed.as_secs_f64().max(0.001)
+                    );
+                }
+            }
+        };
+        if done.done_reason.as_deref() == Some("length") {
+            tracing::warn!("{model} : réponse coupée à la longueur maximale ({parts} tokens)");
+        }
+        Ok(ChatResponse {
+            message: ChatMessage {
+                role: ChatRole::Assistant,
+                content,
+            },
+            prompt_tokens: done.prompt_eval_count,
+            completion_tokens: done.eval_count,
+            duration: Duration::from_nanos(done.total_duration),
+        })
     }
 
     async fn decode<T: for<'de> Deserialize<'de>>(
@@ -153,17 +313,19 @@ impl Engine for OllamaClient {
     type Error = OllamaError;
 
     async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, OllamaError> {
+        let has_options = request.temperature.is_some()
+            || request.context_tokens.is_some()
+            || request.max_tokens.is_some();
         let body = wire::ChatBody {
             model: &request.model,
             messages: request.messages.iter().map(wire::Message::from).collect(),
-            stream: false,
+            stream: true,
             keep_alive: wire::KeepAlive::Text(&self.keep_alive),
-            options: (request.temperature.is_some() || request.context_tokens.is_some()).then_some(
-                wire::Options {
-                    temperature: request.temperature,
-                    num_ctx: request.context_tokens,
-                },
-            ),
+            options: has_options.then_some(wire::Options {
+                temperature: request.temperature,
+                num_ctx: request.context_tokens,
+                num_predict: request.max_tokens,
+            }),
             format: request
                 .json_schema
                 .as_deref()
@@ -171,16 +333,7 @@ impl Engine for OllamaClient {
                 .transpose()
                 .map_err(OllamaError::Schema)?,
         };
-        let reply = self.post_chat(&body).await?;
-        Ok(ChatResponse {
-            message: ChatMessage {
-                role: ChatRole::Assistant,
-                content: reply.message.content,
-            },
-            prompt_tokens: reply.prompt_eval_count,
-            completion_tokens: reply.eval_count,
-            duration: Duration::from_nanos(reply.total_duration),
-        })
+        self.stream_chat(&request.model, &body).await
     }
 
     async fn unload(&self, model: &str) -> Result<(), OllamaError> {
@@ -195,6 +348,16 @@ impl Engine for OllamaClient {
             format: None,
         };
         self.post_chat(&body).await.map(|_| ())
+    }
+}
+
+/// Durée lisible : « 45 s », « 3 min 05 ».
+fn human(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min {:02}", s / 60, s % 60)
     }
 }
 
@@ -227,6 +390,8 @@ mod wire {
         pub temperature: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub num_ctx: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub num_predict: Option<u32>,
     }
 
     #[derive(Serialize)]
@@ -249,9 +414,17 @@ mod wire {
         }
     }
 
+    /// Un morceau de réponse en mode flux (une ligne JSON).
     #[derive(Deserialize)]
-    pub struct ChatReply {
-        pub message: ReplyMessage,
+    pub struct StreamPart {
+        #[serde(default)]
+        pub message: Option<ReplyMessage>,
+        #[serde(default)]
+        pub done: bool,
+        #[serde(default)]
+        pub done_reason: Option<String>,
+        #[serde(default)]
+        pub error: Option<String>,
         #[serde(default)]
         pub prompt_eval_count: u32,
         #[serde(default)]
@@ -317,8 +490,13 @@ mod tests {
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// Réponse en flux, une ligne JSON par morceau, comme Ollama.
+    fn ndjson(parts: &[serde_json::Value]) -> String {
+        parts.iter().map(|p| format!("{p}\n")).collect()
+    }
+
     #[tokio::test]
-    async fn chat_sends_native_request_and_reads_usage() {
+    async fn chat_streams_native_request_and_reads_usage() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/chat"))
@@ -328,19 +506,23 @@ mod tests {
                     {"role": "system", "content": "Tu es développeur."},
                     {"role": "user", "content": "Bonjour"}
                 ],
-                "stream": false,
+                "stream": true,
                 "keep_alive": "10m",
-                "options": {"temperature": 0.5, "num_ctx": 8192},
+                "options": {"temperature": 0.5, "num_ctx": 8192, "num_predict": 100},
                 "format": {"type": "object"}
             })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "model": "qwen2.5-coder:7b",
-                "message": {"role": "assistant", "content": "Salut !"},
-                "done": true,
-                "total_duration": 1_500_000_000u64,
-                "prompt_eval_count": 12,
-                "eval_count": 3
-            })))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ndjson(&[
+                json!({"message": {"role": "assistant", "content": "Sal"}, "done": false}),
+                json!({"message": {"role": "assistant", "content": "ut !"}, "done": false}),
+                json!({
+                    "message": {"role": "assistant", "content": ""},
+                    "done": true,
+                    "done_reason": "stop",
+                    "total_duration": 1_500_000_000u64,
+                    "prompt_eval_count": 12,
+                    "eval_count": 3
+                }),
+            ])))
             .expect(1)
             .mount(&server)
             .await;
@@ -355,6 +537,7 @@ mod tests {
         );
         req.temperature = Some(0.5);
         req.context_tokens = Some(8192);
+        req.max_tokens = Some(100);
         req.json_schema = Some(r#"{"type": "object"}"#.into());
         let resp = client.chat(&req).await.unwrap();
 
@@ -362,6 +545,64 @@ mod tests {
         assert_eq!(resp.prompt_tokens, 12);
         assert_eq!(resp.completion_tokens, 3);
         assert_eq!(resp.duration, Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn silent_model_times_out_instead_of_hanging() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(ndjson(&[json!({"done": true})]))
+                    .set_delay(Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let client = OllamaClient::new(server.uri()).with_timeouts(Timeouts {
+            first_token: Duration::from_millis(300),
+            between_tokens: Duration::from_millis(300),
+            progress_every: Duration::from_millis(100),
+        });
+        let started = Instant::now();
+        let err = client
+            .chat(&ChatRequest::new("lent", vec![ChatMessage::user("?")]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OllamaError::Timeout { .. }), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn stream_errors_and_cuts_are_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ndjson(&[
+                json!({"message": {"content": "début"}, "done": false}),
+                json!({"error": "mémoire insuffisante"}),
+            ])))
+            .mount(&server)
+            .await;
+        let err = OllamaClient::new(server.uri())
+            .chat(&ChatRequest::new("m", vec![ChatMessage::user("?")]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mémoire insuffisante"), "{err}");
+
+        let cut = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ndjson(&[
+                json!({"message": {"content": "début"}, "done": false}),
+            ])))
+            .mount(&cut)
+            .await;
+        let err = OllamaClient::new(cut.uri())
+            .chat(&ChatRequest::new("m", vec![ChatMessage::user("?")]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OllamaError::Stream(_)), "{err}");
     }
 
     #[tokio::test]
