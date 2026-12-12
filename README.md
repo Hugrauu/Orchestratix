@@ -21,7 +21,7 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - l'agent chef de projet : il découpe un objectif en tickets ordonnés, reprend les tickets bloqués (relance depuis la branche principale ou redécoupage) et calcule les métriques du projet ;
 - l'agent intégrateur, sans modèle : il fusionne (squash) la pull request approuvée et testée, met d'abord la branche à jour si `main` a avancé, puis ferme le ticket ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `metriques`.
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `menage`, `metriques`.
 
 ## Organisation du code
 
@@ -33,7 +33,7 @@ crates/
   orchestratix-scheduler/     file d'attente GPU
   orchestratix-store/         stockage SQLite (tickets et journal)
   orchestratix-forgejo/       client de l'API Forgejo
-  orchestratix-agents/        comportement des agents (chef de projet, développeur, relecteur, testeur, intégrateur) et synchronisation des tickets avec Forgejo
+  orchestratix-agents/        comportement des agents (chef de projet, développeur, relecteur, testeur, intégrateur) synchronisation des tickets avec Forgejo et ménage
   orchestratix-daemon/        binaire orchestratixd (service de fond)
   orchestratix-cli/           binaire orchestratix (ligne de commande)
 ```
@@ -60,9 +60,11 @@ Le script vérifie et installe ce qui manque, puis déploie tout. On peut le rel
 2. Rust avec rustup, si `cargo` est absent, puis compilation et installation de `orchestratix` dans `~/.local/bin`.
 3. Ollama (script officiel), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement de `qwen2.5-coder:7b`.
 4. Forgejo 15 (version à support long) et son exécuteur de CI, dans Docker (`deploy/forgejo/compose.yml`), sur http://127.0.0.1:3000 uniquement.
-5. Deux comptes Forgejo : le vôtre (administrateur) et `relecteur`, avec leurs jetons. Les mots de passe sont dans `~/.config/orchestratix/forgejo-mots-de-passe`.
+5. Un compte Forgejo par agent, en plus du vôtre (administrateur) : `developpeur`, `relecteur`, `testeur`, `integrateur`, `chef-de-projet` et `menage`, chacun avec son jeton et le droit d'écriture sur le dépôt. Dans Forgejo, on voit ainsi qui a fait quoi, et le relecteur peut vraiment approuver la PR du développeur. Les mots de passe sont dans `~/.config/orchestratix/forgejo-mots-de-passe`.
 6. Un dépôt privé `<vous>/jeu` avec un projet Godot 4 vide et le workflow de tests GUT, prêt pour les agents.
 7. Les variables `ORCHESTRATIX_*` dans `~/.config/orchestratix/env`, chargé par `~/.bashrc`.
+
+Pour mettre à jour Orchestratix après un `git pull`, relancez `./installer.sh`, ou seulement `cargo install --locked --path crates/orchestratix-cli --root ~/.local` : la commande `orchestratix` est la copie de `~/.local/bin`, que `cargo build` ne remplace pas.
 
 Options : `--utilisateur NOM`, `--depot NOM`, `--modele NOM`, `--sans-ollama`, `--sans-modele`, `--sans-forgejo` (voir `./installer.sh --aide`). Ensuite, dans un nouveau terminal :
 
@@ -185,6 +187,16 @@ Quand un ticket est bloqué, le chef de projet le reprend (`orchestratix debloqu
 - si les réponses du développeur ont été coupées (trop longues ou en boucle), la simple relance est interdite : le ticket est redécoupé en tâches plus petites ;
 - après deux relances, ou pour une tâche déjà issue d'un redécoupage, le ticket reste « Bloqué » et `equipe` le liste à la fin : c'est à vous de décider.
 
+### Ménage
+
+L'agent de ménage range la forge derrière l'équipe, au début et à la fin de chaque `equipe`, ou à la demande avec `orchestratix menage` (`--essai` pour voir ce qu'il ferait sans rien changer). Il n'appelle aucun modèle et ne touche qu'à ce qu'Orchestratix a créé :
+
+- les pull requests ouvertes sur une branche `orchestratix/ticket-…` qu'aucun ticket en cours ne suit (ticket terminé, abandonné, relancé ou inconnu) sont fermées avec un commentaire ;
+- les branches `orchestratix/ticket-…` sans pull request ouverte et qu'aucun ticket en cours ne suit sont supprimées ;
+- les tickets Forgejo publiés par Orchestratix mais rattachés à aucun ticket de la base (doublon, ancienne base) sont fermés avec un commentaire.
+
+La branche principale, vos branches, la branche du workflow de tests et les tickets écrits à la main ne sont jamais touchés.
+
 ### Tickets dans Forgejo
 
 Les tickets d'Orchestratix sont recopiés dans les tickets (issues) du dépôt Forgejo : `equipe` synchronise au début de chaque tour et à la fin, `orchestratix synchroniser` le fait à la demande. Chaque ticket y montre sa description, ses critères d'acceptation (cochés une fois terminé), son objectif ou ses tâches, sa pull request (fermée automatiquement à la fusion grâce à « Closes #n ») et son état sous forme d'étiquette `état/…`. Le journal est publié en commentaires.
@@ -195,7 +207,7 @@ Les dépôts déjà connus d'Orchestratix sont synchronisés d'office ; pour qu'
 
 `metriques` affiche les objectifs atteints, les tickets par état, le délai moyen d'un ticket, le taux d'approbation en première relecture, le taux d'échec de la CI et les interventions du chef de projet. `--modele-chef` (ou `ORCHESTRATIX_MODELE_CHEF`) lui donne un autre modèle que le développeur.
 
-Forgejo interdit à un compte d'approuver sa propre pull request. Pour que le relecteur puisse vraiment approuver ou refuser, créez-lui son propre compte Forgejo, donnez-lui le droit d'écriture sur le dépôt et passez son jeton dans `ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR`. Sans cela, son avis est publié comme commentaire avec le verdict en tête. Le relecteur travaille à température nulle ; `--modele-relecteur` (ou `ORCHESTRATIX_MODELE_RELECTEUR`) lui donne un autre modèle que le développeur.
+Chaque agent agit sous son propre compte Forgejo si son jeton est fourni : `ORCHESTRATIX_FORGEJO_TOKEN_DEVELOPPEUR`, `_RELECTEUR`, `_TESTEUR`, `_INTEGRATEUR`, `_CHEF` (qui publie aussi les tickets) et `_MENAGE` ; sans jeton, il utilise le jeton principal. Forgejo interdit à un compte d'approuver sa propre pull request : si développeur et relecteur partagent un compte, l'avis du relecteur est publié comme commentaire avec le verdict en tête. Le relecteur travaille à température nulle ; `--modele-relecteur` (ou `ORCHESTRATIX_MODELE_RELECTEUR`) lui donne un autre modèle que le développeur.
 
 Garde-fous : réponse JSON imposée par un schéma pour le chef de projet, le relecteur et le testeur ; le développeur, lui, écrit en texte simple (un « RÉSUMÉ : », puis un bloc « FICHIER : chemin » suivi du fichier complet dans un bloc de code), bien plus facile à tenir pour un petit modèle que des fichiers entiers glissés dans des chaînes JSON, et un bloc non fermé (réponse coupée) est refusé. Au plus 12 fichiers par ticket, chemins limités au dépôt, `.git`, `.forgejo`, `.github` et fichiers `.env` interdits, branche principale jamais modifiée directement.
 

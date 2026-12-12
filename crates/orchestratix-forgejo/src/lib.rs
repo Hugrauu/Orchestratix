@@ -561,6 +561,68 @@ impl ForgejoClient {
         }
     }
 
+    /// Noms de toutes les branches du dépôt.
+    pub async fn branches(&self, repo: &RepoRef) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            name: String,
+        }
+        let mut out = Vec::new();
+        for page in 1.. {
+            let list: Vec<Raw> = self
+                .send(
+                    self.http
+                        .get(self.url(repo, "/branches"))
+                        .query(&[("limit", "50"), ("page", &page.to_string())]),
+                )
+                .await?;
+            let last = list.len() < 50;
+            out.extend(list.into_iter().map(|b| b.name));
+            if last || page >= 40 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Supprime une branche.
+    pub async fn delete_branch(&self, repo: &RepoRef, branch: &str) -> Result<()> {
+        let req = self
+            .http
+            .delete(self.url(repo, &format!("/branches/{branch}")));
+        self.send_no_content(req).await
+    }
+
+    /// Pull requests ouvertes : (numéro, branche proposée).
+    pub async fn open_pull_requests(&self, repo: &RepoRef) -> Result<Vec<(u64, String)>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            number: u64,
+            head: Head,
+        }
+        #[derive(Deserialize)]
+        struct Head {
+            #[serde(rename = "ref")]
+            name: String,
+        }
+        let mut out = Vec::new();
+        for page in 1.. {
+            let list: Vec<Raw> = self
+                .send(self.http.get(self.url(repo, "/pulls")).query(&[
+                    ("state", "open"),
+                    ("limit", "50"),
+                    ("page", &page.to_string()),
+                ]))
+                .await?;
+            let last = list.len() < 50;
+            out.extend(list.into_iter().map(|p| (p.number, p.head.name)));
+            if last || page >= 40 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Lit l'état d'une pull request.
     pub async fn pull_request(&self, repo: &RepoRef, number: u64) -> Result<PullRequestInfo> {
         #[derive(Deserialize)]
