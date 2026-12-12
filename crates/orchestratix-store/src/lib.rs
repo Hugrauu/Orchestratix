@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
-use orchestratix_core::{Priority, Ticket, TicketId, TicketStatus, TransitionError};
+use orchestratix_core::{
+    Priority, RequirementId, Ticket, TicketId, TicketStatus, TransitionError, VerificationId,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 /// Erreur de stockage.
@@ -22,10 +24,27 @@ pub enum StoreError {
     /// Changement d'état refusé.
     #[error(transparent)]
     Transition(#[from] TransitionError),
+    /// L'exigence demandée n'existe pas.
+    #[error("l'exigence {0} n'existe pas")]
+    RequirementNotFound(RequirementId),
+    /// La question demandée n'existe pas.
+    #[error("la question {0} n'existe pas")]
+    QuestionNotFound(QuestionId),
+    /// La vérification demandée n'existe pas.
+    #[error("la vérification {0} n'existe pas")]
+    VerificationNotFound(VerificationId),
+    /// Changement d'état d'exigence refusé, ou donnée refusée.
+    #[error("{0}")]
+    Invalid(String),
     /// Donnée enregistrée illisible (base modifiée à la main ?).
     #[error("donnée invalide en base : {0}")]
     Corrupt(String),
 }
+
+mod questions;
+mod requirements;
+pub use questions::{Framing, Question, QuestionId};
+pub use requirements::{NewRequirement, NewVerification};
 
 /// Raccourci pour les résultats du stockage.
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -63,7 +82,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 7;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -156,6 +175,73 @@ impl Store {
                 PRAGMA user_version = 5;
                 COMMIT;",
             )?;
+        }
+        if version < 6 {
+            conn.execute_batch(&format!(
+                "BEGIN;
+                CREATE TABLE requirements (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repository  TEXT NOT NULL,
+                    statement   TEXT NOT NULL,
+                    criterion   TEXT NOT NULL DEFAULT '',
+                    priority    TEXT NOT NULL,
+                    version     TEXT,
+                    origin      TEXT NOT NULL DEFAULT '',
+                    status      TEXT NOT NULL,
+                    review_note TEXT,
+                    created_at  TEXT NOT NULL DEFAULT ({NOW}),
+                    updated_at  TEXT NOT NULL DEFAULT ({NOW})
+                );
+                CREATE TABLE verifications (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repository        TEXT NOT NULL,
+                    title             TEXT NOT NULL,
+                    method            TEXT NOT NULL,
+                    procedure         TEXT NOT NULL DEFAULT '',
+                    success_criterion TEXT NOT NULL DEFAULT '',
+                    created_at        TEXT NOT NULL DEFAULT ({NOW})
+                );
+                CREATE TABLE verification_requirements (
+                    verification_id INTEGER NOT NULL REFERENCES verifications(id),
+                    requirement_id  INTEGER NOT NULL REFERENCES requirements(id),
+                    PRIMARY KEY (verification_id, requirement_id)
+                );
+                CREATE TABLE verification_results (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    verification_id INTEGER NOT NULL REFERENCES verifications(id),
+                    passed          INTEGER NOT NULL,
+                    commit_sha      TEXT,
+                    note            TEXT NOT NULL DEFAULT '',
+                    at              TEXT NOT NULL DEFAULT ({NOW})
+                );
+                CREATE INDEX verification_results_verification
+                    ON verification_results(verification_id);
+                CREATE TABLE ticket_requirements (
+                    ticket_id      INTEGER NOT NULL REFERENCES tickets(id),
+                    requirement_id INTEGER NOT NULL REFERENCES requirements(id),
+                    PRIMARY KEY (ticket_id, requirement_id)
+                );
+                PRAGMA user_version = 6;
+                COMMIT;"
+            ))?;
+        }
+        if version < 7 {
+            conn.execute_batch(&format!(
+                "BEGIN;
+                CREATE TABLE questions (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticket_id   INTEGER NOT NULL REFERENCES tickets(id),
+                    round       INTEGER NOT NULL,
+                    text        TEXT NOT NULL,
+                    answer      TEXT,
+                    asked_at    TEXT NOT NULL DEFAULT ({NOW}),
+                    answered_at TEXT
+                );
+                CREATE INDEX questions_ticket ON questions(ticket_id);
+                ALTER TABLE tickets ADD COLUMN framing TEXT NOT NULL DEFAULT 'off';
+                PRAGMA user_version = 7;
+                COMMIT;"
+            ))?;
         }
         Ok(Self { conn })
     }

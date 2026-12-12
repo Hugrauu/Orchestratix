@@ -10,7 +10,8 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 
 Étape 1 de la feuille de route (socle), en cours. Ce qui existe :
 
-- le modèle métier : postes, fiches d'agents, tickets et leur cycle de vie (Nouveau, Planifié, En cours, Bloqué, En revue, Terminé, Abandonné) ;
+- le modèle métier : organigramme par équipes (direction, développement, test, qualité), fiches d'agents, tickets et leur cycle de vie (Nouveau, Planifié, En cours, Bloqué, En revue, Terminé, Abandonné) ;
+- le cahier des charges (exigences EXG-… avec critère mesurable, priorité MoSCoW, version cible et état), le plan de vérification (vérifications TST-… avec leur méthode I/A/D/T et les exigences couvertes) et la matrice de conformité calculée sans modèle ;
 - l'interface commune des moteurs d'inférence et un adaptateur Ollama (réponse, liste des modèles installés et chargés, déchargement) ;
 - la file d'attente GPU : un seul appel de modèle à la fois, ordonné par priorité, qui regroupe les appels sur le modèle déjà chargé et décharge l'ancien avant d'en charger un autre ;
 - le stockage SQLite des tickets et de leur journal ;
@@ -21,7 +22,7 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - l'agent chef de projet : il découpe un objectif en tickets ordonnés, reprend les tickets bloqués (relance depuis la branche principale ou redécoupage) et calcule les métriques du projet ;
 - l'agent intégrateur, sans modèle : il fusionne (squash) la pull request approuvée et testée, met d'abord la branche à jour si `main` a avancé, puis ferme le ticket ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `menage`, `metriques`.
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `questions`, `repondre`, `exigence`, `verification`, `matrice`, `documents`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `menage`, `metriques`.
 
 ## Organisation du code
 
@@ -178,9 +179,19 @@ orchestratix equipe
 orchestratix metriques
 ```
 
-`objectif` enregistre l'objectif et le fait découper par le chef de projet en tickets courts (au plus 8), dans l'ordre où ils doivent être faits, chacun avec ses critères d'acceptation. `equipe` fait ensuite travailler tout le monde sans intervention : le ticket le plus prioritaire passe par le testeur (tests d'abord), le développeur, la CI, le relecteur et l'intégrateur, puis le suivant, jusqu'à ce que l'objectif soit atteint.
+`objectif` enregistre l'objectif et lance son **cadrage** par le chef de projet :
 
-Le chef de projet est le chef d'orchestre : après chaque action d'un agent, la main lui revient et il annonce la suivante (« Chef de projet : ticket #4 → développeur »). L'aiguillage suit des règles fixes, sans appel au modèle (un 7B à chaque étape coûterait trop de temps GPU) : ménage d'abord s'il reste des branches ou des PR à ranger, puis tickets bloqués, objectifs à découper, et enfin l'étape suivante du ticket le plus prioritaire, un ticket à la fois jusqu'à sa fusion. Le modèle n'est appelé que pour découper un objectif ou débloquer un ticket. Le ménage passe aussi dès qu'une action laisse des restes (fusion, relance, redécoupage, abandon).
+1. **Questions** : il vous pose quelques questions courtes (valeurs chiffrées, choix, priorités, hors périmètre), par tours de 5 au plus, 3 tours au plus, au moins un. Elles s'affichent dans le terminal et en commentaire du ticket Forgejo de l'objectif. Répondez avec `orchestratix repondre Q-3 "3 vies"`, ou en commentaire Forgejo, une réponse par ligne : `Q-3 : 3 vies`. `orchestratix questions` liste celles qui attendent.
+2. **Exigences** : quand les réponses suffisent, il écrit le cahier des charges : exigences « Le jeu doit… » avec un critère mesurable, une priorité et une version (v0.1 pour le minimum qui fonctionne).
+3. **Contrôle de forme**, sans modèle : énoncé en « doit », critère présent et sans mot vague (rapide, facile, intuitif…), version vX.Y. Une exigence refusée est réécrite par le chef de projet avec le motif. La revue SMART complète viendra avec le responsable qualité.
+4. **Validation** : vous relisez (`orchestratix exigence liste`) et validez la référence (`orchestratix exigence valider --depot …`), ou demandez une réécriture (`exigence etat EXG-4 a-reprendre --note "motif"`).
+5. **Versions** : le chef de projet range les exigences validées en tickets globaux (« [v0.1] Raquette et commandes »), reliés à leurs exigences, puis chacun est découpé en tâches (au plus 8) avec leurs critères d'acceptation.
+
+Le cahier des charges est publié dans `docs/` du dépôt à chaque étape. Pendant qu'il attend vos réponses, l'équipe continue les autres tickets. `--sans-cadrage` garde l'ancien fonctionnement : l'objectif est découpé directement en tâches.
+
+`equipe` fait ensuite travailler tout le monde sans intervention : le ticket le plus prioritaire passe par le testeur (tests d'abord), le développeur, la CI, le relecteur et l'intégrateur, puis le suivant, jusqu'à ce que l'objectif soit atteint. À la fin, il dit ce qui attend de vous (questions, validation, tickets bloqués).
+
+Le chef de projet est le chef d'orchestre : après chaque action d'un agent, la main lui revient et il annonce la suivante (« Chef de projet : ticket #4 → développeur »). L'aiguillage suit des règles fixes, sans appel au modèle (un 7B à chaque étape coûterait trop de temps GPU) : ménage d'abord s'il reste des branches ou des PR à ranger, puis tickets bloqués, cadrage des objectifs (sauf ce qui vous attend), objectifs à découper, et enfin l'étape suivante du ticket le plus prioritaire, un ticket à la fois jusqu'à sa fusion. Le modèle n'est appelé que pour cadrer ou découper un objectif, ou débloquer un ticket. Le ménage passe aussi dès qu'une action laisse des restes (fusion, relance, redécoupage, abandon).
 
 Pour repartir de zéro : `orchestratix ticket abandonner --tous` (ou des numéros), puis `orchestratix menage` ferme les PR et supprime les branches des tickets abandonnés. `orchestratix --version` affiche le commit compilé, pour vérifier quelle version tourne vraiment.
 
@@ -200,6 +211,33 @@ L'agent de ménage range la forge derrière l'équipe, au début et à la fin de
 - les tickets Forgejo publiés par Orchestratix mais rattachés à aucun ticket de la base (doublon, ancienne base) sont fermés avec un commentaire.
 
 La branche principale, vos branches, la branche du workflow de tests et les tickets écrits à la main ne sont jamais touchés.
+
+### Organisation et documents du projet
+
+L'équipe suit l'organigramme d'une équipe logicielle (`orchestratix postes`). Hugo est le directeur : il répond aux questions du chef de projet, valide le cahier des charges et la recette de chaque version.
+
+| Équipe | Postes |
+|---|---|
+| Direction | chef de projet |
+| Développement | responsable dev, développeur, relecteur, testeur dev |
+| Test | chef testeur, testeur |
+| Qualité | responsable qualité, responsable release |
+
+Les exigences et les vérifications sont tenues dans la base. Les agents les rempliront au fil des prochaines étapes ; on peut déjà les gérer à la main :
+
+```sh
+orchestratix exigence ajouter "Le jeu doit afficher le score" --critere "visible en permanence en haut de l'écran" --version v0.1 --depot hugo/casse-briques
+orchestratix exigence etat EXG-1 relue --note "SMART"     # responsable qualité
+orchestratix exigence valider --depot hugo/casse-briques   # Hugo valide la référence
+orchestratix verification ajouter "Score affiché" --methode D --exigences EXG-1 --depot hugo/casse-briques
+orchestratix verification resultat TST-1 ok --note "vu à la recette"
+orchestratix matrice --depot hugo/casse-briques
+orchestratix documents --depot hugo/casse-briques
+```
+
+Une exigence passe par brouillon → relue (SMART) → validée par Hugo ; une réécriture la remet en brouillon. Méthodes de vérification : **I** inspection, **A** analyse, **D** démonstration (jouée par Hugo), **T** test automatique. Une exigence est conforme quand toutes ses vérifications ont réussi à leur dernière exécution.
+
+`orchestratix documents` écrit `docs/cahier-des-charges.md`, `docs/plan-de-verification.md` et `docs/matrice-de-conformite.md` sur la branche principale du dépôt, en un commit et seulement s'ils ont changé : l'historique git garde chaque version du cahier des charges. `ticket creer --exigences EXG-1,EXG-2` relie un ticket aux exigences qu'il sert.
 
 ### Tickets dans Forgejo
 
