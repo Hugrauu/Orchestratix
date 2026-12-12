@@ -42,8 +42,10 @@ pub enum StoreError {
 }
 
 mod questions;
+mod releases;
 mod requirements;
 pub use questions::{Framing, Question, QuestionId};
+pub use releases::Release;
 pub use requirements::{NewRequirement, NewVerification};
 
 /// Raccourci pour les résultats du stockage.
@@ -84,7 +86,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -261,6 +263,21 @@ impl Store {
                 PRAGMA user_version = 9;
                 COMMIT;",
             )?;
+        }
+        if version < 10 {
+            conn.execute_batch(&format!(
+                "BEGIN;
+                CREATE TABLE releases (
+                    repository  TEXT NOT NULL,
+                    version     TEXT NOT NULL,
+                    commit_sha  TEXT NOT NULL,
+                    url         TEXT NOT NULL,
+                    released_at TEXT NOT NULL DEFAULT ({NOW}),
+                    PRIMARY KEY (repository, version)
+                );
+                PRAGMA user_version = 10;
+                COMMIT;"
+            ))?;
         }
         Ok(Self { conn })
     }
