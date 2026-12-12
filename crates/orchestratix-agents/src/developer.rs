@@ -264,7 +264,7 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
             temperature: config.temperature,
             context_tokens: config.context_tokens,
             max_tokens: config.max_answer_tokens,
-            schema: PROPOSAL_SCHEMA,
+            schema: None,
             attempts: config.attempts,
             priority: ticket.priority,
             ticket: ticket.id,
@@ -424,14 +424,23 @@ fn system_prompt(max_files: usize, is_godot: bool) -> String {
         "Tu es développeur dans une équipe logicielle autonome. Tu reçois un ticket et le contenu \
 du dépôt. Tu proposes les modifications de fichiers qui réalisent le ticket, et rien d'autre.
 
+Format de ta réponse, en texte simple (pas de JSON) :
+
+RÉSUMÉ : une à trois phrases en français qui expliquent le changement.
+
+FICHIER : chemin/du/fichier.gd
+```
+contenu COMPLET du fichier
+```
+
+Répète le bloc FICHIER pour chaque fichier créé ou remplacé. Pour supprimer un fichier existant, \
+écris une ligne « SUPPRIMER : chemin/du/fichier ». N'écris rien d'autre.
+
 Règles :
-- Réponds uniquement avec un objet JSON de la forme \
-{{\"summary\": \"…\", \"files\": [{{\"path\": \"…\", \"action\": \"write\", \"content\": \"…\"}}]}}.
-- action vaut \"write\" (créer ou remplacer un fichier) ou \"delete\" (supprimer un fichier existant).
-- Pour \"write\", content contient le fichier COMPLET, jamais un extrait ni un diff.
+- Chaque bloc contient le fichier COMPLET, jamais un extrait ni un diff, et se termine par ```.
 - Les chemins sont relatifs à la racine du dépôt. Ne touche pas à .git, .forgejo, .github ni aux fichiers .env.
-- Modifie le moins de fichiers possible, au plus {max_files}.
-- summary : une à trois phrases en français qui expliquent le changement.
+- Modifie le moins de fichiers possible, au plus {max_files}, et garde-les courts.
+- N'écris jamais deux fois la même ligne de suite ; arrête-toi dès que le ticket est réalisé.
 - Respecte le style et l'organisation du code existant."
     );
     if is_godot {
@@ -462,39 +471,139 @@ fn ticket_prompt(ticket: &Ticket, repo: &RepoRef, branch: &str, context: &str) -
     s
 }
 
-/// Schéma JSON imposé à la réponse du modèle.
-const PROPOSAL_SCHEMA: &str = r#"{
-  "type": "object",
-  "properties": {
-    "summary": {"type": "string"},
-    "files": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "path": {"type": "string"},
-          "action": {"type": "string", "enum": ["write", "delete"]},
-          "content": {"type": "string"}
-        },
-        "required": ["path", "action"]
-      }
-    }
-  },
-  "required": ["summary", "files"]
-}"#;
+struct ProposedFile {
+    path: String,
+    /// `None` pour une suppression.
+    content: Option<String>,
+}
 
+/// Réponse JSON de l'ancien format, encore acceptée si le modèle s'y tient.
 #[derive(Deserialize)]
-struct Proposal {
+struct JsonProposal {
     summary: String,
-    files: Vec<ProposedFile>,
+    files: Vec<JsonFile>,
 }
 
 #[derive(Deserialize)]
-struct ProposedFile {
+struct JsonFile {
     path: String,
     action: String,
     #[serde(default)]
     content: Option<String>,
+}
+
+fn parse_json(raw: &str) -> Result<(String, Vec<ProposedFile>), String> {
+    let p: JsonProposal = serde_json::from_str(raw).map_err(|e| format!("JSON illisible ({e})"))?;
+    let files = p
+        .files
+        .into_iter()
+        .map(|f| match f.action.as_str() {
+            "write" => Ok(ProposedFile {
+                content: Some(
+                    f.content
+                        .ok_or_else(|| format!("contenu manquant pour {}", f.path))?,
+                ),
+                path: f.path,
+            }),
+            "delete" => Ok(ProposedFile {
+                path: f.path,
+                content: None,
+            }),
+            other => Err(format!("action inconnue « {other} » pour {}", f.path)),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((p.summary, files))
+}
+
+/// Ligne « MOT : valeur » (casse, accents, titres Markdown et gras tolérés).
+fn marker<'a>(line: &'a str, words: &[&str]) -> Option<&'a str> {
+    let l = line
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .trim_start_matches("**");
+    let (head, rest) = l.split_once(':')?;
+    let head = head.trim().trim_end_matches("**").trim().to_lowercase();
+    if !words.contains(&head.as_str()) {
+        return None;
+    }
+    Some(rest.trim().trim_start_matches("**").trim())
+}
+
+/// Chemin écrit après « FICHIER : », débarrassé des décorations Markdown.
+fn clean_path(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c| c == '`' || c == '*' || c == '"' || c == '\'')
+        .trim()
+        .to_owned()
+}
+
+/// Lit le format texte : RÉSUMÉ, blocs FICHIER suivis d'un bloc de code,
+/// lignes SUPPRIMER.
+fn parse_blocks(raw: &str) -> Result<(String, Vec<ProposedFile>), String> {
+    const SUMMARY: &[&str] = &["résumé", "resume", "résume", "summary"];
+    const FILE: &[&str] = &["fichier", "file"];
+    const DELETE: &[&str] = &["supprimer", "delete"];
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut summary = String::new();
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(rest) = marker(line, SUMMARY) {
+            summary = rest.to_owned();
+            // Le résumé peut continuer sur les lignes suivantes.
+            while i + 1 < lines.len()
+                && !lines[i + 1].trim().is_empty()
+                && marker(lines[i + 1], FILE).is_none()
+                && marker(lines[i + 1], DELETE).is_none()
+                && !lines[i + 1].trim_start().starts_with("```")
+            {
+                i += 1;
+                summary.push(' ');
+                summary.push_str(lines[i].trim());
+            }
+        } else if let Some(rest) = marker(line, DELETE) {
+            files.push(ProposedFile {
+                path: clean_path(rest),
+                content: None,
+            });
+        } else if let Some(rest) = marker(line, FILE) {
+            let path = clean_path(rest);
+            // Le bloc de code commence à la prochaine ligne « ``` ».
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
+            }
+            if j >= lines.len() || !lines[j].trim_start().starts_with("```") {
+                return Err(format!(
+                    "pas de bloc de code ``` juste après « FICHIER : {path} »"
+                ));
+            }
+            let start = j + 1;
+            let end = (start..lines.len())
+                .find(|&k| lines[k].trim() == "```")
+                .ok_or_else(|| {
+                    format!(
+                        "le bloc de code de {path} n'est pas fermé par ``` (réponse incomplète)"
+                    )
+                })?;
+            let mut content = lines[start..end].join("\n");
+            content.push('\n');
+            files.push(ProposedFile {
+                path,
+                content: Some(content),
+            });
+            i = end;
+        }
+        i += 1;
+    }
+    if files.is_empty() {
+        return Err(
+            "aucun bloc « FICHIER : chemin » suivi d'un bloc de code ``` n'a été trouvé".into(),
+        );
+    }
+    Ok((summary, files))
 }
 
 /// Lit et vérifie la réponse du modèle. Renvoie la raison du refus.
@@ -503,36 +612,37 @@ fn parse_proposal(
     tree: &[TreeFile],
     config: &DeveloperConfig,
 ) -> Result<(String, Vec<FileChange>), String> {
-    let p: Proposal =
-        serde_json::from_str(raw.trim()).map_err(|e| format!("JSON illisible ({e})"))?;
-    let summary = p.summary.trim().to_owned();
+    let raw = raw.trim();
+    let (summary, files) = if raw.starts_with('{') {
+        parse_json(raw)?
+    } else {
+        parse_blocks(raw)?
+    };
+    let summary = summary.trim().to_owned();
     if summary.is_empty() {
-        return Err("summary est vide".into());
+        return Err("le RÉSUMÉ est vide".into());
     }
-    if p.files.is_empty() {
+    if files.is_empty() {
         return Err("aucun fichier modifié".into());
     }
-    if p.files.len() > config.max_files {
+    if files.len() > config.max_files {
         return Err(format!(
             "{} fichiers modifiés, le maximum est {}",
-            p.files.len(),
+            files.len(),
             config.max_files
         ));
     }
-    let mut changes = Vec::with_capacity(p.files.len());
-    for f in p.files {
+    let mut changes = Vec::with_capacity(files.len());
+    for f in files {
         check_path(&f.path)?;
         if changes.iter().any(|c: &FileChange| c.path() == f.path) {
             return Err(format!("{} apparaît deux fois", f.path));
         }
         let existing = tree.iter().find(|t| t.path == f.path);
-        let change = match (f.action.as_str(), existing) {
-            ("write", _) => {
-                let content = f
-                    .content
-                    .ok_or_else(|| format!("content manquant pour {}", f.path))?;
+        let change = match (f.content, existing) {
+            (Some(content), _) => {
                 if content.trim().is_empty() {
-                    return Err(format!("content vide pour {}", f.path));
+                    return Err(format!("contenu vide pour {}", f.path));
                 }
                 if content.chars().count() > config.max_file_chars {
                     return Err(format!(
@@ -552,17 +662,16 @@ fn parse_proposal(
                     },
                 }
             }
-            ("delete", Some(t)) => FileChange::Delete {
+            (None, Some(t)) => FileChange::Delete {
                 path: f.path,
                 sha: t.sha.clone(),
             },
-            ("delete", None) => {
+            (None, None) => {
                 return Err(format!(
                     "{} n'existe pas, impossible de le supprimer",
                     f.path
                 ));
             }
-            (other, _) => return Err(format!("action inconnue « {other} » pour {}", f.path)),
         };
         changes.push(change);
     }
@@ -614,10 +723,47 @@ mod tests {
     }
 
     #[test]
+    fn text_blocks_are_read_like_json() {
+        let raw = "Voici ma proposition.\n\n**RÉSUMÉ :** Ajoute le score\net le met à jour.\n\n\
+### FICHIER : `main.gd`\n```gdscript\nextends Node\n\nfunc _ready() -> void:\n\tpass\n```\n\n\
+FICHIER: score.gd\n\n```\nextends Label\n```\nSUPPRIMER : old.gd\n";
+        let mut tree = tree();
+        tree.push(TreeFile {
+            path: "old.gd".into(),
+            sha: "sha-old".into(),
+            size: 1,
+        });
+        let (summary, changes) = parse_proposal(raw, &tree, &cfg()).unwrap();
+        assert_eq!(summary, "Ajoute le score et le met à jour.");
+        assert_eq!(changes.len(), 3);
+        assert!(
+            matches!(&changes[0], FileChange::Update { path, content, .. }
+            if path == "main.gd" && content == "extends Node\n\nfunc _ready() -> void:\n\tpass\n")
+        );
+        assert!(matches!(&changes[1], FileChange::Create { path, content }
+            if path == "score.gd" && content == "extends Label\n"));
+        assert!(matches!(&changes[2], FileChange::Delete { path, .. } if path == "old.gd"));
+    }
+
+    #[test]
+    fn incomplete_text_blocks_are_refused() {
+        let cut = "RÉSUMÉ : x\nFICHIER : a.gd\n```\nextends Node\nvar a = 1\n";
+        let err = parse_proposal(cut, &tree(), &cfg()).unwrap_err();
+        assert!(err.contains("pas fermé"), "{err}");
+        let err = parse_proposal("RÉSUMÉ : x\nFICHIER : a.gd\nextends Node", &tree(), &cfg())
+            .unwrap_err();
+        assert!(err.contains("pas de bloc de code"), "{err}");
+        let err = parse_proposal("Je ne sais pas.", &tree(), &cfg()).unwrap_err();
+        assert!(err.contains("aucun bloc"), "{err}");
+        let err = parse_proposal("FICHIER : a.gd\n```\nx\n```", &tree(), &cfg()).unwrap_err();
+        assert!(err.contains("RÉSUMÉ"), "{err}");
+    }
+
+    #[test]
     fn proposal_guards() {
         let cases = [
-            ("pas du json", "JSON illisible"),
-            (r#"{"summary": "", "files": []}"#, "summary est vide"),
+            ("{pas du json", "JSON illisible"),
+            (r#"{"summary": "", "files": []}"#, "RÉSUMÉ est vide"),
             (r#"{"summary": "x", "files": []}"#, "aucun fichier"),
             (
                 r#"{"summary": "x", "files": [{"path": "../x", "action": "write", "content": "a"}]}"#,
@@ -625,7 +771,7 @@ mod tests {
             ),
             (
                 r#"{"summary": "x", "files": [{"path": "a.gd", "action": "write"}]}"#,
-                "content manquant",
+                "contenu manquant",
             ),
             (
                 r#"{"summary": "x", "files": [{"path": "nope.gd", "action": "delete"}]}"#,
@@ -653,7 +799,7 @@ mod tests {
     impl Engine for Scripted {
         type Error = Exhausted;
         async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, Exhausted> {
-            assert!(req.json_schema.is_some());
+            assert!(req.json_schema.is_none());
             let content = self.0.lock().unwrap().pop_front().ok_or(Exhausted)?;
             Ok(ChatResponse {
                 message: ChatMessage::assistant(content),
