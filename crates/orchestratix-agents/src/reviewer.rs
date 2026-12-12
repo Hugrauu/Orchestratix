@@ -131,6 +131,49 @@ pub async fn review_ticket<E: Engine>(
         .ok_or_else(|| ReviewerError::NotReady("aucun dépôt associé".into()))?;
     info!(ticket = %id, pr = number, "relecteur au travail");
 
+    // PR vide, ou fermée sans fusion : rien à relire, le ticket repart chez
+    // le développeur au lieu de rester coincé « En revue ».
+    let pr = forge.pull_request(&repo, number).await?;
+    let problem = if !pr.open && !pr.merged {
+        Some(format!(
+            "La pull request n° {number} a été fermée sans être fusionnée : repars de la branche principale avec une nouvelle pull request."
+        ))
+    } else if pr.open
+        && forge
+            .pull_request_diff(&repo, number)
+            .await?
+            .trim()
+            .is_empty()
+    {
+        Some(format!(
+            "La pull request n° {number} ne contient aucun changement par rapport à la branche principale : écris réellement le code demandé par le ticket."
+        ))
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        warn!(ticket = %id, pr = number, "{problem}");
+        if !pr.open {
+            ticket.pull_request = None;
+            ticket.branch = None;
+        }
+        ticket.review_feedback = Some(format!("- {problem}"));
+        ticket.approved_commit = None;
+        ticket.tested_commit = None;
+        store.update(&ticket)?;
+        let escalated = llm::send_back(store, &mut ticket, &format!("Relecteur : {problem}"))?;
+        return Ok(ReviewOutcome {
+            verdict: Verdict::ChangesRequested,
+            summary: problem.clone(),
+            problems: vec![problem],
+            posted: ReviewPosted::AsRequested,
+            escalated,
+            reviewed_commit: pr.head_sha,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        });
+    }
+
     let result = review(queue, forge, store, &ticket, &repo, number, config).await;
     let mut outcome = match result {
         Ok(o) => o,
@@ -567,6 +610,44 @@ mod tests {
             })
             .unwrap()
             .id
+    }
+
+    #[tokio::test]
+    async fn empty_pull_request_goes_back_to_the_developer() {
+        let forge = forge().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls/5.diff"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .with_priority(1)
+            .mount(&forge)
+            .await;
+        let mut store = Store::open_in_memory().unwrap();
+        let id = ticket(&mut store);
+        let (log, engine) = play(
+            &[Step::Develop, Step::Review],
+            &[WRITE],
+            &forge,
+            &mut store,
+            id,
+        )
+        .await;
+        assert_eq!(log[1], "relecture ChangesRequested escalade=false");
+        // Aucun appel au modèle pour relire une PR vide.
+        assert_eq!(engine.answers.lock().unwrap().len(), 0);
+        let t = store.ticket(id).unwrap();
+        assert_eq!(t.status(), TicketStatus::InProgress);
+        assert!(t.review_feedback.unwrap().contains("aucun changement"));
+    }
+
+    #[tokio::test]
+    async fn identical_files_are_not_a_change() {
+        let forge = forge().await;
+        let mut store = Store::open_in_memory().unwrap();
+        let id = ticket(&mut store);
+        let same = r#"{"summary": "Rien.", "files": [{"path": "main.gd", "action": "write", "content": "x"}]}"#;
+        let (log, _) = play(&[Step::Develop], &[same, same], &forge, &mut store, id).await;
+        assert!(log[0].contains("identiques"), "{}", log[0]);
+        assert_eq!(store.ticket(id).unwrap().status(), TicketStatus::Blocked);
     }
 
     #[tokio::test]
