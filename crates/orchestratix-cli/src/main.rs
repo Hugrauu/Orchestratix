@@ -88,6 +88,16 @@ enum Command {
         #[arg(long, env = "ORCHESTRATIX_DEPOT")]
         depot: String,
     },
+    /// Audit du responsable qualité : ce qui empêche encore la recette d'un
+    /// dépôt ou d'une version (sans modèle).
+    Audit {
+        /// Dépôt du projet (proprietaire/nom).
+        #[arg(long, env = "ORCHESTRATIX_DEPOT")]
+        depot: String,
+        /// Version à auditer (par exemple v0.1), sinon tout le dépôt.
+        #[arg(long)]
+        version: Option<String>,
+    },
     /// Publie le cahier des charges, le plan de vérification et la matrice de
     /// conformité dans docs/ du dépôt (un commit, seulement s'ils ont changé).
     Documents {
@@ -208,9 +218,11 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Agent de ménage : ferme les pull requests et supprime les branches des
-    /// agents qu'aucun ticket en cours ne suit plus, ferme les tickets Forgejo
-    /// orphelins ou en double. Ne touche jamais à ce qui a été créé à la main.
+    /// Responsable qualité : ferme les pull requests et supprime les branches
+    /// des agents qu'aucun ticket en cours ne suit plus, ferme les tickets
+    /// Forgejo orphelins ou en double (jamais ce qui a été créé à la main),
+    /// puis cherche des failles évidentes sur la branche principale (une
+    /// anomalie par alerte ; pas avec --essai).
     Menage {
         /// Montre ce qui serait fait, sans rien changer.
         #[arg(long)]
@@ -332,6 +344,9 @@ struct TeamArgs {
     /// Modèle du responsable dev (par défaut celui du chef de projet).
     #[arg(long, env = "ORCHESTRATIX_MODELE_RESPONSABLE_DEV")]
     modele_responsable_dev: Option<String>,
+    /// Modèle du responsable qualité (par défaut celui du relecteur).
+    #[arg(long, env = "ORCHESTRATIX_MODELE_QUALITE")]
+    modele_qualite: Option<String>,
     /// Fenêtre de contexte, en tokens.
     #[arg(long, default_value_t = 16_384)]
     contexte: u32,
@@ -373,6 +388,17 @@ impl TeamArgs {
         if let Some(m) = &self.modele_responsable_dev {
             config.model = m.clone();
         }
+        config
+    }
+
+    /// Responsable qualité : le modèle du relecteur, sauf choix contraire.
+    fn quality(&self) -> ManagerConfig {
+        let mut config = self.manager();
+        config.model = self
+            .modele_qualite
+            .clone()
+            .or_else(|| self.modele_relecteur.clone())
+            .unwrap_or_else(|| self.modele.clone());
         config
     }
 
@@ -746,15 +772,21 @@ fn main() -> ExitCode {
             essai,
             depots,
             forge,
-        } => open_store(cli.base).and_then(|store| {
+        } => open_store(cli.base).and_then(|mut store| {
             let client = forge.accounts()?.janitor;
             runtime().block_on(async {
-                if !tidy(&client, &store, &depots, essai, true).await {
+                let mut ok = tidy(&client, &store, &depots, essai, true).await;
+                if !essai {
+                    ok &= security(&client, &mut store, &depots).await;
+                }
+                if !ok {
                     return Err("ménage incomplet".into());
                 }
                 Ok(())
             })
         }),
+        Command::Audit { depot, version } => open_store(cli.base)
+            .and_then(|store| exigences::audit(&store, &depot, version.as_deref())),
         Command::Metriques => open_store(cli.base).and_then(|store| metriques(&store)),
         Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
             let client = forge.accounts()?.integrator;
@@ -1067,6 +1099,7 @@ struct Crew<'a, E: orchestratix_core::Engine> {
     manager: ManagerConfig,
     dev_lead: ManagerConfig,
     test_team: ManagerConfig,
+    quality: ManagerConfig,
 }
 
 async fn run_agents(
@@ -1092,6 +1125,7 @@ async fn run_agents(
             manager: team.manager(),
             dev_lead: team.dev_lead(),
             test_team: team.test_team(),
+            quality: team.quality(),
         };
         let result = match mode {
             Mode::Develop => develop(&crew, store, id).await,
@@ -1099,7 +1133,7 @@ async fn run_agents(
             Mode::Test => test(&crew, store, id).await.map(|_| ()),
             Mode::Cycle { merge } => cycle(&crew, store, id, merge).await,
             Mode::Plan => plan(&crew, store, id).await,
-            Mode::Frame => frame(&crew, store, id).await.map(|_| ()),
+            Mode::Frame => frame(&crew, store, id, false).await.map(|_| ()),
             Mode::Unblock => unblock(&crew, store, id).await.map(|_| ()),
             Mode::Team { limit, depots } => run_team(&crew, store, limit, &depots).await,
         };
@@ -1290,6 +1324,8 @@ async fn run_team<E: orchestratix_core::Engine>(
                 Step::Plan(_)
                     | Step::Split(_)
                     | Step::Frame(_)
+                    | Step::Qualify(_)
+                    | Step::ReviewVerifications(_)
                     | Step::Unblock(_)
                     | Step::PlanVerification(_)
                     | Step::Campaign(_)
@@ -1324,12 +1360,15 @@ async fn run_team<E: orchestratix_core::Engine>(
                     false,
                 )
                 .await;
+                security(&crew.forge.janitor, store, std::slice::from_ref(repo)).await;
                 untidy.remove(repo);
                 Ok(())
             }
             Step::Unblock(id) => unblock(crew, store, *id).await.map(|_| ()),
             Step::Plan(id) | Step::Split(id) => plan(crew, store, *id).await,
-            Step::Frame(id) => frame(crew, store, *id).await.map(|_| ()),
+            Step::Frame(id) => frame(crew, store, *id, false).await.map(|_| ()),
+            Step::Qualify(id) => frame(crew, store, *id, true).await.map(|_| ()),
+            Step::ReviewVerifications(id) => review_verifications(crew, store, *id).await,
             Step::PlanVerification(id) => plan_verification(crew, store, *id).await,
             Step::Campaign(id) => campaign(crew, store, *id).await,
             Step::WriteTests(id) => write_tests(crew, store, *id).await,
@@ -1780,19 +1819,31 @@ async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
 }
 
 /// Fait avancer le cadrage d'un objectif d'une étape.
+/// Cadrage d'un objectif. `quality` : la relecture SMART des exigences en
+/// brouillon est faite avec le modèle du responsable qualité.
 async fn frame<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
     store: &mut Store,
     id: TicketId,
+    quality: bool,
 ) -> Result<orchestratix_agents::framing::FramingOutcome> {
     use orchestratix_agents::framing::{self, FramingOutcome};
     // Le ticket Forgejo de l'objectif reçoit les questions : il doit exister.
     synchronize(&crew.forge.manager, store, &[], false).await;
-    eprintln!(
-        "Le chef de projet ({}) cadre l'objectif {id}…",
-        crew.manager.model
-    );
-    let out = framing::frame(crew.queue, &crew.forge.manager, store, id, &crew.manager).await?;
+    let config = if quality {
+        eprintln!(
+            "Le responsable qualité ({}) relit les exigences de l'objectif {id}…",
+            crew.quality.model
+        );
+        &crew.quality
+    } else {
+        eprintln!(
+            "Le chef de projet ({}) cadre l'objectif {id}…",
+            crew.manager.model
+        );
+        &crew.manager
+    };
+    let out = framing::frame(crew.queue, &crew.forge.manager, store, id, config).await?;
     println!("Chef de projet : objectif {id}, {out}.");
     match &out {
         FramingOutcome::Asked(questions) => {
@@ -1897,6 +1948,63 @@ async fn plan_verification<E: orchestratix_core::Engine>(
     }
     publish_quietly(crew, store, id).await;
     Ok(())
+}
+
+/// Responsable qualité : relecture du plan de vérification d'un objectif.
+async fn review_verifications<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result {
+    eprintln!(
+        "Le responsable qualité ({}) relit le plan de vérification de l'objectif {id}…",
+        crew.quality.model
+    );
+    let (accepted, rejected) =
+        orchestratix_agents::quality::review_verifications(crew.queue, store, id, &crew.quality)
+            .await?;
+    println!(
+        "Responsable qualité : {} vérification(s) acceptée(s), {} écartée(s).",
+        accepted.len(),
+        rejected.len()
+    );
+    for (v, reason) in &rejected {
+        println!("  {v} écartée : {reason}");
+    }
+    publish_quietly(crew, store, id).await;
+    Ok(())
+}
+
+/// Responsable qualité : recherche de failles évidentes sur la branche
+/// principale des dépôts. Renvoie faux en cas d'échec.
+async fn security(forge: &ForgejoClient, store: &mut Store, extra: &[String]) -> bool {
+    let Some(repos) = known_repositories(store, extra) else {
+        return false;
+    };
+    let mut ok = true;
+    for repo in repos {
+        match orchestratix_agents::quality::security_scan(forge, store, &repo).await {
+            Ok((findings, opened)) => {
+                for f in &findings {
+                    println!(
+                        "Sécurité ({repo}) : {} ligne {} : {}.",
+                        f.path, f.line, f.what
+                    );
+                }
+                for id in &opened {
+                    println!("Sécurité ({repo}) : anomalie {id} ouverte.");
+                }
+            }
+            Err(orchestratix_agents::quality::SecurityError::Forge(e)) if e.is_not_found() => {
+                forget_missing_repository(&repo);
+            }
+            Err(e) => {
+                eprintln!("Recherche de sécurité sur {repo} impossible : {e}");
+                ok = false;
+            }
+        }
+    }
+    ok
 }
 
 /// Testeur : campagne de vérification d'un ticket global terminé.

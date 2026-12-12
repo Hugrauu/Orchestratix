@@ -22,7 +22,7 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - l'agent chef de projet : il découpe un objectif en tickets ordonnés, reprend les tickets bloqués (relance depuis la branche principale ou redécoupage) et calcule les métriques du projet ;
 - l'agent intégrateur, sans modèle : il fusionne (squash) la pull request approuvée et testée, met d'abord la branche à jour si `main` a avancé, puis ferme le ticket ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `questions`, `repondre`, `exigence`, `verification`, `matrice`, `documents`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `menage`, `metriques`.
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `questions`, `repondre`, `exigence`, `verification`, `matrice`, `documents`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `menage`, `audit`, `metriques`.
 
 ## Organisation du code
 
@@ -183,18 +183,18 @@ orchestratix metriques
 
 1. **Questions** : il vous pose quelques questions courtes (valeurs chiffrées, choix, priorités, hors périmètre), par tours de 5 au plus, 3 tours au plus, au moins un. Elles s'affichent dans le terminal et en commentaire du ticket Forgejo de l'objectif. Répondez avec `orchestratix repondre Q-3 "3 vies"`, ou en commentaire Forgejo, une réponse par ligne : `Q-3 : 3 vies`. `orchestratix questions` liste celles qui attendent.
 2. **Exigences** : quand les réponses suffisent, il écrit le cahier des charges : exigences « Le jeu doit… » avec un critère mesurable, une priorité et une version (v0.1 pour le minimum qui fonctionne).
-3. **Contrôle de forme**, sans modèle : énoncé en « doit », critère présent et sans mot vague (rapide, facile, intuitif…), version vX.Y. Une exigence refusée est réécrite par le chef de projet avec le motif. La revue SMART complète viendra avec le responsable qualité.
+3. **Relecture par le responsable qualité** : d'abord un contrôle de forme sans modèle (énoncé en « doit », critère présent et sans mot vague comme rapide, facile, intuitif…, version vX.Y), puis une revue SMART par le modèle (spécifique, mesurable, atteignable, réaliste, vérifiable dans le jeu). Une exigence refusée est réécrite par le chef de projet avec le motif.
 4. **Validation** : vous relisez (`orchestratix exigence liste`) et validez la référence (`orchestratix exigence valider --depot …`), ou demandez une réécriture (`exigence etat EXG-4 a-reprendre --note "motif"`).
 5. **Versions** : le chef de projet range les exigences validées en tickets globaux (« [v0.1] Raquette et commandes »), reliés à leurs exigences, puis chacun est découpé en tâches (au plus 8) avec leurs critères d'acceptation.
 6. **Découpage par le responsable dev** : chaque ticket global est découpé en tâches (au plus 8), chacune reliée aux exigences qu'elle sert ; toutes les exigences du ticket global doivent être servies. Avant le premier découpage d'un dépôt, le responsable dev écrit la note d'architecture `docs/architecture.md` (structure, conventions, choix techniques) sur la branche principale ; elle guide ensuite chaque découpage et le développeur la lit avec le reste du dépôt.
-7. **Plan de vérification** : dès que des exigences sont validées, le chef testeur écrit les vérifications qui les couvrent, chacune avec sa méthode (I, A, D ou T), sa procédure et son critère de réussite. Le testeur dev cite l'exigence vérifiée (`# EXG-001`) au-dessus de chaque test qu'il écrit.
+7. **Plan de vérification** : dès que des exigences sont validées, le chef testeur écrit les vérifications qui les couvrent, chacune avec sa méthode (I, A, D ou T), sa procédure et son critère de réussite. Le testeur dev cite l'exigence vérifiée (`# EXG-001`) au-dessus de chaque test qu'il écrit. Le responsable qualité relit chaque vérification : si elle ne prouve pas vraiment ses exigences (procédure floue, méthode mal choisie), il l'écarte avec sa raison et le chef testeur en écrit une autre en tenant compte du refus. Après deux refus pour la même exigence, elle reste sans vérification et l'audit vous le signale.
 8. **Campagne de vérification** : quand un ticket global est terminé, le testeur vérifie ses exigences sur la branche principale. **T** sans modèle : CI verte et chaque exigence citée dans un test de `test/`. **I** et **A** : le modèle lit le code et rend un verdict argumenté. **D** : jouées par vous à la recette (`orchestratix verification resultat TST-… ok`). Chaque échec ouvre une anomalie prioritaire pour le responsable dev ; une fois l'anomalie corrigée, la vérification repasse. Après trois anomalies sur la même vérification, la décision vous revient. La matrice de conformité est republiée dans `docs/` après chaque campagne.
 
 Le cahier des charges est publié dans `docs/` du dépôt à chaque étape. Pendant qu'il attend vos réponses, l'équipe continue les autres tickets. `--sans-cadrage` garde l'ancien fonctionnement : l'objectif est découpé directement en tâches.
 
 `equipe` fait ensuite travailler tout le monde sans intervention : le ticket le plus prioritaire passe par le testeur (tests d'abord), le développeur, la CI, le relecteur et l'intégrateur, puis le suivant, jusqu'à ce que l'objectif soit atteint. À la fin, il dit ce qui attend de vous (questions, validation, tickets bloqués).
 
-Le chef de projet est le chef d'orchestre : après chaque action d'un agent, la main lui revient et il annonce la suivante (« Chef de projet : ticket #4 → développeur »). L'aiguillage suit des règles fixes, sans appel au modèle (un 7B à chaque étape coûterait trop de temps GPU) : ménage d'abord s'il reste des branches ou des PR à ranger, puis tickets bloqués, cadrage des objectifs (sauf ce qui vous attend), objectifs à découper, et enfin l'étape suivante du ticket le plus prioritaire, un ticket à la fois jusqu'à sa fusion. Le modèle n'est appelé que pour cadrer ou découper un objectif, ou débloquer un ticket. Le ménage passe aussi dès qu'une action laisse des restes (fusion, relance, redécoupage, abandon).
+Le chef de projet est le chef d'orchestre : après chaque action d'un agent, la main lui revient et il annonce la suivante (« Chef de projet : ticket #4 → développeur »). L'aiguillage suit des règles fixes, sans appel au modèle (un 7B à chaque étape coûterait trop de temps GPU) : ménage et sécurité d'abord s'il reste des branches ou des PR à ranger, puis tickets bloqués, cadrage et relecture SMART des objectifs (sauf ce qui vous attend), plan de vérification et sa relecture par la qualité, objectifs à découper, campagnes de vérification, et enfin l'étape suivante du ticket le plus prioritaire, un ticket à la fois jusqu'à sa fusion. Le ménage passe aussi dès qu'une action laisse des restes (fusion, relance, redécoupage, abandon).
 
 Pour repartir de zéro : `orchestratix ticket abandonner --tous` (ou des numéros), puis `orchestratix menage` ferme les PR et supprime les branches des tickets abandonnés. `orchestratix --version` affiche le commit compilé, pour vérifier quelle version tourne vraiment.
 
@@ -205,15 +205,19 @@ Quand un ticket est bloqué, le chef de projet le reprend (`orchestratix debloqu
 - si les réponses du développeur ont été coupées (trop longues ou en boucle), la simple relance est interdite : le ticket est redécoupé en tâches plus petites ;
 - après deux relances, ou pour une tâche déjà issue d'un redécoupage, le ticket reste « Bloqué » et `equipe` le liste à la fin : c'est à vous de décider.
 
-### Ménage
+### Responsable qualité : ménage, sécurité et audit
 
-L'agent de ménage range la forge derrière l'équipe, au début et à la fin de chaque `equipe`, ou à la demande avec `orchestratix menage` (`--essai` pour voir ce qu'il ferait sans rien changer). Il n'appelle aucun modèle et ne touche qu'à ce qu'Orchestratix a créé :
+Le responsable qualité (compte Forgejo `menage`, modèle du relecteur sauf `ORCHESTRATIX_MODELE_QUALITE`) relit les exigences (SMART) et le plan de vérification, comme décrit plus haut. Il range aussi la forge derrière l'équipe, au début et à la fin de chaque `equipe`, ou à la demande avec `orchestratix menage` (`--essai` pour voir ce qu'il ferait sans rien changer). Le ménage n'appelle aucun modèle et ne touche qu'à ce qu'Orchestratix a créé :
 
 - les pull requests ouvertes sur une branche `orchestratix/ticket-…` qu'aucun ticket en cours ne suit (ticket terminé, abandonné, relancé ou inconnu) sont fermées avec un commentaire ;
 - les branches `orchestratix/ticket-…` sans pull request ouverte et qu'aucun ticket en cours ne suit sont supprimées ;
 - les tickets Forgejo publiés par Orchestratix mais rattachés à aucun ticket de la base (doublon, ancienne base) sont fermés avec un commentaire.
 
 La branche principale, vos branches, la branche du workflow de tests et les tickets écrits à la main ne sont jamais touchés.
+
+Après le ménage, il cherche sans modèle des failles évidentes dans les scripts de la branche principale (`.gd`, `.tscn`, `.cfg`, `.json`, `.env`…) : commandes système (`OS.execute`…), accès réseau (le jeu reste local), code évalué à la volée, secret écrit en clair. Chaque alerte ouvre une anomalie prioritaire « [SÉCU] fichier : motif » pour l'équipe dev ; si c'est voulu, abandonnez-la.
+
+`orchestratix audit --depot hugo/casse-briques [--version v0.1]` dit ce qui empêche encore la recette : exigences non validées, sans vérification ou non conformes, vérifications pas encore relues ou pas encore passées, anomalies ouvertes (dont la sécurité), tâches pas terminées, et les démonstrations qu'il vous restera à jouer.
 
 ### Organisation et documents du projet
 

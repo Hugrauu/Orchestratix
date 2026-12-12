@@ -292,6 +292,19 @@ pub struct Verification {
     pub success_criterion: String,
     /// Exigences couvertes (au moins une).
     pub requirements: Vec<RequirementId>,
+    /// Avis du responsable qualité : `None` tant qu'il n'a pas relu,
+    /// `Some(false)` si la vérification ne prouve pas ses exigences (elle est
+    /// alors écartée du plan et de la matrice).
+    pub approved: Option<bool>,
+    /// Motif de l'avis du responsable qualité.
+    pub review_note: Option<String>,
+}
+
+impl Verification {
+    /// Vrai si la vérification compte (pas écartée par la qualité).
+    pub fn is_active(&self) -> bool {
+        self.approved != Some(false)
+    }
 }
 
 /// Résultat d'une exécution de vérification.
@@ -366,7 +379,7 @@ pub fn conformity_matrix(
         .map(|r| {
             let covering: Vec<_> = verifications
                 .iter()
-                .filter(|v| v.requirements.contains(&r.id))
+                .filter(|v| v.is_active() && v.requirements.contains(&r.id))
                 .map(|v| (v.id, v.method, latest.get(&v.id).map(|res| res.passed)))
                 .collect();
             let conformity = if covering.is_empty() {
@@ -414,6 +427,8 @@ mod tests {
             procedure: String::new(),
             success_criterion: String::new(),
             requirements: reqs.iter().map(|&r| RequirementId(r)).collect(),
+            approved: None,
+            review_note: None,
         }
     }
 
@@ -476,11 +491,14 @@ mod tests {
         let mut withdrawn = req(5);
         withdrawn.status = RequirementStatus::Withdrawn;
         let reqs = [req(1), req(2), req(3), req(4), withdrawn];
+        let mut rejected = verif(4, Test, &[4]);
+        rejected.approved = Some(false);
         // TST-1 couvre EXG-1 et EXG-2 ; TST-2 couvre EXG-2 ; TST-3 couvre EXG-3.
         let verifs = [
             verif(1, Test, &[1, 2]),
             verif(2, Demonstration, &[2]),
             verif(3, Analysis, &[3]),
+            rejected,
         ];
         let latest: HashMap<_, _> = [result(1, true), result(3, false)].into_iter().collect();
         let m = conformity_matrix(&reqs, &verifs, &latest);

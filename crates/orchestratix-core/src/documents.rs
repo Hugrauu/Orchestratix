@@ -121,7 +121,7 @@ pub fn verification_plan_document(repository: &str, verifications: &[Verificatio
         "# Plan de vérification – {repository}\n\n{GENERATED}\n\n\
 Méthodes : **I** inspection, **A** analyse, **D** démonstration (jouée par Hugo), **T** test automatique.\n"
     );
-    if verifications.is_empty() {
+    if !verifications.iter().any(Verification::is_active) {
         out.push_str("\nAucune vérification pour l'instant.\n");
         return out;
     }
@@ -129,7 +129,7 @@ Méthodes : **I** inspection, **A** analyse, **D** démonstration (jouée par Hu
         "\n| Vérification | Méthode | Titre | Exigences couvertes | Procédure | Critère de réussite |\n\
 |---|---|---|---|---|---|\n",
     );
-    for v in verifications {
+    for v in verifications.iter().filter(|v| v.is_active()) {
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} |\n",
             v.id,
@@ -269,6 +269,8 @@ mod tests {
             procedure: "test/test_balle.gd".into(),
             success_criterion: "vert".into(),
             requirements: vec![RequirementId(1)],
+            approved: Some(true),
+            review_note: None,
         }];
         let plan = verification_plan_document("hugo/cb", &verifs);
         assert!(plan.contains("| TST-001 | T | Rebond | EXG-001 | test/test_balle.gd | vert |"));
