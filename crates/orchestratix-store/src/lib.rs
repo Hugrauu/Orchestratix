@@ -1,0 +1,474 @@
+//! Stockage SQLite d'Orchestratix.
+//!
+//! Un seul fichier contient l'état de l'entreprise : les tickets et le journal
+//! de tout ce qui leur arrive. Chaque changement d'état est écrit dans une
+//! transaction avec son entrée de journal, pour qu'un redémarrage reprenne
+//! exactement là où le travail s'était arrêté.
+
+use std::path::Path;
+
+use orchestratix_core::{Priority, Ticket, TicketId, TicketStatus, TransitionError};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+/// Erreur de stockage.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// Erreur SQLite.
+    #[error("base de données : {0}")]
+    Sql(#[from] rusqlite::Error),
+    /// Le ticket demandé n'existe pas.
+    #[error("le ticket {0} n'existe pas")]
+    NotFound(TicketId),
+    /// Changement d'état refusé.
+    #[error(transparent)]
+    Transition(#[from] TransitionError),
+    /// Donnée enregistrée illisible (base modifiée à la main ?).
+    #[error("donnée invalide en base : {0}")]
+    Corrupt(String),
+}
+
+/// Raccourci pour les résultats du stockage.
+pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+/// Données d'un nouveau ticket.
+#[derive(Debug, Clone, Default)]
+pub struct NewTicket {
+    /// Titre court.
+    pub title: String,
+    /// Description libre.
+    pub description: String,
+    /// Critères d'acceptation.
+    pub acceptance_criteria: Vec<String>,
+    /// Priorité.
+    pub priority: Priority,
+    /// Dépôt de la forge (`proprietaire/nom`).
+    pub repository: Option<String>,
+}
+
+/// Entrée du journal d'un ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketEvent {
+    /// Date (UTC, ISO 8601).
+    pub at: String,
+    /// Nouvel état, si l'entrée est un changement d'état.
+    pub status: Option<TicketStatus>,
+    /// Explication libre.
+    pub note: String,
+}
+
+/// Version du schéma écrite dans `PRAGMA user_version`.
+const SCHEMA_VERSION: i64 = 1;
+
+const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+
+/// Accès à la base.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Ouvre (ou crée) la base à cet emplacement.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    /// Base en mémoire, pour les tests.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::Corrupt(format!(
+                "schéma {version} plus récent que ce programme ({SCHEMA_VERSION})"
+            )));
+        }
+        if version < 1 {
+            conn.execute_batch(&format!(
+                "BEGIN;
+                CREATE TABLE tickets (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title               TEXT NOT NULL,
+                    description         TEXT NOT NULL DEFAULT '',
+                    acceptance_criteria TEXT NOT NULL DEFAULT '[]',
+                    priority            INTEGER NOT NULL,
+                    status              TEXT NOT NULL,
+                    assignee            INTEGER,
+                    parent              INTEGER REFERENCES tickets(id),
+                    repository          TEXT,
+                    branch              TEXT,
+                    pull_request        INTEGER,
+                    review_rejections   INTEGER NOT NULL DEFAULT 0,
+                    created_at          TEXT NOT NULL DEFAULT ({NOW}),
+                    updated_at          TEXT NOT NULL DEFAULT ({NOW})
+                );
+                CREATE TABLE ticket_events (
+                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+                    at        TEXT NOT NULL DEFAULT ({NOW}),
+                    status    TEXT,
+                    note      TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX ticket_events_ticket ON ticket_events(ticket_id);
+                PRAGMA user_version = 1;
+                COMMIT;"
+            ))?;
+        }
+        Ok(Self { conn })
+    }
+
+    /// Crée un ticket à l'état « Nouveau ».
+    pub fn create_ticket(&mut self, new: NewTicket) -> Result<Ticket> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO tickets (title, description, acceptance_criteria, priority, status, repository)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                new.title,
+                new.description,
+                criteria_to_json(&new.acceptance_criteria),
+                priority_code(new.priority),
+                status_code(TicketStatus::New),
+                new.repository,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO ticket_events (ticket_id, status, note) VALUES (?1, ?2, 'Ticket créé')",
+            params![id, status_code(TicketStatus::New)],
+        )?;
+        tx.commit()?;
+        self.ticket(TicketId(id as u64))
+    }
+
+    /// Lit un ticket.
+    pub fn ticket(&self, id: TicketId) -> Result<Ticket> {
+        let ticket = self
+            .conn
+            .query_row(
+                "SELECT * FROM tickets WHERE id = ?1",
+                [id.0 as i64],
+                read_ticket,
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound(id))??;
+        let history = self.history(id)?;
+        let status = ticket.status();
+        Ok(ticket.restore(status, history))
+    }
+
+    /// Tous les tickets, du plus prioritaire au moins prioritaire, puis du plus ancien au plus récent.
+    pub fn tickets(&self) -> Result<Vec<Ticket>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM tickets ORDER BY priority DESC, id")?;
+        let rows = stmt.query_map([], read_ticket)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let t = row??;
+            let history = self.history(t.id)?;
+            let status = t.status();
+            out.push(t.restore(status, history));
+        }
+        Ok(out)
+    }
+
+    /// Enregistre les champs modifiables d'un ticket (pas son état : voir
+    /// [`Store::transition`]).
+    pub fn update(&mut self, ticket: &Ticket) -> Result<()> {
+        let changed = self.conn.execute(
+            &format!(
+                "UPDATE tickets SET title = ?2, description = ?3, acceptance_criteria = ?4,
+                    priority = ?5, assignee = ?6, parent = ?7, repository = ?8, branch = ?9,
+                    pull_request = ?10, updated_at = {NOW}
+                 WHERE id = ?1"
+            ),
+            params![
+                ticket.id.0 as i64,
+                ticket.title,
+                ticket.description,
+                criteria_to_json(&ticket.acceptance_criteria),
+                priority_code(ticket.priority),
+                ticket.assignee.map(|a| a.0 as i64),
+                ticket.parent.map(|p| p.0 as i64),
+                ticket.repository,
+                ticket.branch,
+                ticket.pull_request.map(|n| n as i64),
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(ticket.id));
+        }
+        Ok(())
+    }
+
+    /// Change l'état d'un ticket si la règle le permet, et le note au journal.
+    pub fn transition(
+        &mut self,
+        ticket: &mut Ticket,
+        next: TicketStatus,
+        note: &str,
+    ) -> Result<()> {
+        let mut updated = ticket.clone();
+        updated.transition(next)?;
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            &format!(
+                "UPDATE tickets SET status = ?2, review_rejections = ?3, updated_at = {NOW}
+                 WHERE id = ?1 AND status = ?4"
+            ),
+            params![
+                ticket.id.0 as i64,
+                status_code(next),
+                updated.review_rejections,
+                status_code(ticket.status()),
+            ],
+        )?;
+        if changed == 0 {
+            // Ticket absent, ou modifié entre-temps par quelqu'un d'autre.
+            return Err(StoreError::Corrupt(format!(
+                "le ticket {} n'est plus à l'état « {} » en base",
+                ticket.id,
+                ticket.status()
+            )));
+        }
+        tx.execute(
+            "INSERT INTO ticket_events (ticket_id, status, note) VALUES (?1, ?2, ?3)",
+            params![ticket.id.0 as i64, status_code(next), note],
+        )?;
+        tx.commit()?;
+        *ticket = updated;
+        Ok(())
+    }
+
+    /// Ajoute une note au journal d'un ticket, sans changer son état.
+    pub fn add_note(&mut self, id: TicketId, note: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO ticket_events (ticket_id, note) VALUES (?1, ?2)",
+            params![id.0 as i64, note],
+        )?;
+        Ok(())
+    }
+
+    /// Journal d'un ticket, du plus ancien au plus récent.
+    pub fn events(&self, id: TicketId) -> Result<Vec<TicketEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at, status, note FROM ticket_events WHERE ticket_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([id.0 as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (at, status, note) = row?;
+            out.push(TicketEvent {
+                at,
+                status: status.as_deref().map(parse_status).transpose()?,
+                note,
+            });
+        }
+        Ok(out)
+    }
+
+    fn history(&self, id: TicketId) -> Result<Vec<TicketStatus>> {
+        Ok(self
+            .events(id)?
+            .into_iter()
+            .filter_map(|e| e.status)
+            .collect())
+    }
+}
+
+/// Lit une ligne de `tickets`. L'erreur intérieure signale une donnée invalide.
+fn read_ticket(r: &Row<'_>) -> rusqlite::Result<Result<Ticket>> {
+    let id: i64 = r.get("id")?;
+    let status: String = r.get("status")?;
+    let priority: i64 = r.get("priority")?;
+    let criteria: String = r.get("acceptance_criteria")?;
+    let mut t = Ticket::new(TicketId(id as u64), r.get::<_, String>("title")?);
+    t.description = r.get("description")?;
+    t.assignee = r
+        .get::<_, Option<i64>>("assignee")?
+        .map(|a| orchestratix_core::AgentId(a as u64));
+    t.parent = r
+        .get::<_, Option<i64>>("parent")?
+        .map(|p| TicketId(p as u64));
+    t.repository = r.get("repository")?;
+    t.branch = r.get("branch")?;
+    t.pull_request = r.get::<_, Option<i64>>("pull_request")?.map(|n| n as u64);
+    t.review_rejections = r.get("review_rejections")?;
+    Ok((|| {
+        t.acceptance_criteria = serde_json::from_str(&criteria)
+            .map_err(|e| StoreError::Corrupt(format!("critères du ticket {id} : {e}")))?;
+        t.priority = parse_priority(priority)?;
+        let status = parse_status(&status)?;
+        Ok(t.restore(status, Vec::new()))
+    })())
+}
+
+fn criteria_to_json(c: &[String]) -> String {
+    serde_json::to_string(c).expect("une liste de textes se sérialise toujours")
+}
+
+fn priority_code(p: Priority) -> i64 {
+    match p {
+        Priority::Low => 0,
+        Priority::Normal => 1,
+        Priority::High => 2,
+        Priority::Urgent => 3,
+    }
+}
+
+fn parse_priority(code: i64) -> Result<Priority> {
+    Priority::ALL
+        .into_iter()
+        .find(|p| priority_code(*p) == code)
+        .ok_or_else(|| StoreError::Corrupt(format!("priorité {code}")))
+}
+
+fn status_code(s: TicketStatus) -> &'static str {
+    match s {
+        TicketStatus::New => "new",
+        TicketStatus::Planned => "planned",
+        TicketStatus::InProgress => "in_progress",
+        TicketStatus::Blocked => "blocked",
+        TicketStatus::InReview => "in_review",
+        TicketStatus::Done => "done",
+        TicketStatus::Abandoned => "abandoned",
+    }
+}
+
+fn parse_status(code: &str) -> Result<TicketStatus> {
+    TicketStatus::ALL
+        .into_iter()
+        .find(|s| status_code(*s) == code)
+        .ok_or_else(|| StoreError::Corrupt(format!("état « {code} »")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TicketStatus::*;
+
+    fn sample() -> NewTicket {
+        NewTicket {
+            title: "Afficher le score".into(),
+            description: "En haut à gauche".into(),
+            acceptance_criteria: vec!["Le score s'affiche".into(), "Il augmente".into()],
+            priority: Priority::High,
+            repository: Some("hugo/jeu".into()),
+        }
+    }
+
+    #[test]
+    fn create_and_read_back() {
+        let mut store = Store::open_in_memory().unwrap();
+        let t = store.create_ticket(sample()).unwrap();
+        assert_eq!(t.id, TicketId(1));
+        assert_eq!(t.status(), New);
+        assert_eq!(t.history(), &[New]);
+        assert_eq!(t.acceptance_criteria.len(), 2);
+        assert_eq!(t.priority, Priority::High);
+        assert_eq!(t.repository.as_deref(), Some("hugo/jeu"));
+    }
+
+    #[test]
+    fn transitions_are_persisted_with_journal() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut t = store.create_ticket(sample()).unwrap();
+        store.transition(&mut t, Planned, "planifié").unwrap();
+        store.transition(&mut t, InProgress, "au travail").unwrap();
+        store.add_note(t.id, "une remarque").unwrap();
+
+        let back = store.ticket(t.id).unwrap();
+        assert_eq!(back.status(), InProgress);
+        assert_eq!(back.history(), &[New, Planned, InProgress]);
+        let notes: Vec<_> = store
+            .events(t.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.note)
+            .collect();
+        assert_eq!(
+            notes,
+            ["Ticket créé", "planifié", "au travail", "une remarque"]
+        );
+    }
+
+    #[test]
+    fn forbidden_transition_changes_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut t = store.create_ticket(sample()).unwrap();
+        assert!(matches!(
+            store.transition(&mut t, Done, "trop tôt"),
+            Err(StoreError::Transition(_))
+        ));
+        assert_eq!(t.status(), New);
+        assert_eq!(store.ticket(t.id).unwrap().status(), New);
+    }
+
+    #[test]
+    fn stale_ticket_is_rejected() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut a = store.create_ticket(sample()).unwrap();
+        let mut b = a.clone();
+        store.transition(&mut a, Planned, "").unwrap();
+        // `b` croit encore le ticket à l'état « Nouveau ».
+        assert!(matches!(
+            store.transition(&mut b, Abandoned, ""),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(store.ticket(a.id).unwrap().status(), Planned);
+    }
+
+    #[test]
+    fn update_and_list() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut low = store
+            .create_ticket(NewTicket {
+                title: "Petit".into(),
+                priority: Priority::Low,
+                ..Default::default()
+            })
+            .unwrap();
+        store.create_ticket(sample()).unwrap();
+        low.branch = Some("orchestratix/ticket-1-1".into());
+        low.pull_request = Some(7);
+        store.update(&low).unwrap();
+
+        let all = store.tickets().unwrap();
+        assert_eq!(all[0].title, "Afficher le score"); // haute priorité d'abord
+        assert_eq!(all[1].pull_request, Some(7));
+        assert_eq!(all[1].branch.as_deref(), Some("orchestratix/ticket-1-1"));
+    }
+
+    #[test]
+    fn missing_ticket() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(matches!(
+            store.ticket(TicketId(42)),
+            Err(StoreError::NotFound(TicketId(42)))
+        ));
+    }
+
+    #[test]
+    fn reopening_a_file_keeps_data() {
+        let dir = std::env::temp_dir().join(format!("orchestratix-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("base.db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.create_ticket(sample()).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.tickets().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

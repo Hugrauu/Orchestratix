@@ -1,0 +1,23 @@
+[package]
+name = "orchestratix-forgejo"
+description = "Client de l'API de Forgejo : dépôts, fichiers, branches et pull requests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

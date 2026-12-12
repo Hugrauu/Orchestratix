@@ -1,0 +1,11 @@
+//! Comportement des agents d'Orchestratix.
+//!
+//! Chaque poste est une fonction qui prend un ticket, prépare le contexte,
+//! demande le travail au modèle via la file d'attente GPU, vérifie la réponse
+//! avec des garde-fous techniques, puis agit sur la forge et note tout dans le
+//! journal du ticket.
+
+pub mod developer;
+mod guard;
+
+pub use developer::{DeveloperConfig, DeveloperError, DeveloperOutcome, work_on_ticket};
