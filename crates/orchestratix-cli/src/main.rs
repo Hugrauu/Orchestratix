@@ -1241,6 +1241,24 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
             snap.requirements.compliant, snap.requirements.total
         );
     }
+    if !snap.ci.is_empty() {
+        let _ = writeln!(o, "\nCI :");
+        for r in &snap.ci {
+            let detail = if r.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", r.detail)
+            };
+            let _ = writeln!(
+                o,
+                "  {:<9} {}{detail}  [{} {}]",
+                r.state.label(),
+                orchestratix_view::ci_name(r),
+                r.repository,
+                r.time
+            );
+        }
+    }
     if !snap.orders.is_empty() {
         let _ = writeln!(o, "\nOrdres d'Hugo :");
         for ord in &snap.orders {
@@ -1450,9 +1468,13 @@ fn agents(
     let path = db_path(base)?;
     let mut store = open_store(Some(path.clone()))?;
     let observer = gpu_observer(&path)?;
-    let meter = matches!(mode, Mode::Team { .. })
-        .then(|| energy_meter(&path))
-        .transpose()?;
+    let meter = match &mode {
+        Mode::Team { depots, .. } => Some((
+            energy_meter(&path)?,
+            ci_watcher(&path, forge.client()?, depots.clone())?,
+        )),
+        _ => None,
+    };
     let work = run_agents(
         ollama,
         forge,
@@ -1464,10 +1486,12 @@ fn agents(
     );
     runtime().block_on(async {
         match meter {
-            // Le compteur tourne tant que l'équipe travaille.
-            Some(meter) => tokio::select! {
+            // Le compteur et la veille de la CI tournent tant que l'équipe
+            // travaille.
+            Some((meter, ci)) => tokio::select! {
                 r = work => r,
                 () = meter => unreachable!("le compteur ne s'arrête jamais"),
+                () = ci => unreachable!("la veille de la CI ne s'arrête jamais"),
             },
             None => work.await,
         }
@@ -1489,6 +1513,121 @@ fn energy_meter(path: &std::path::Path) -> Result<impl Future<Output = ()> + use
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         }
     })
+}
+
+/// Veille de la CI : toutes les 30 secondes, l'état de la CI de la branche
+/// principale et de chaque PR ouverte des dépôts connus, noté dans la base
+/// pour l'interface et `etat`. Lecture seule : rien n'est écrit dans Forgejo.
+fn ci_watcher(
+    path: &std::path::Path,
+    forge: ForgejoClient,
+    depots: Vec<String>,
+) -> Result<impl Future<Output = ()> + use<>> {
+    let mut log = Store::open(path)?;
+    Ok(async move {
+        // Dernière erreur signalée par dépôt, pour ne pas la répéter.
+        let mut reported: HashMap<String, String> = HashMap::new();
+        loop {
+            for repository in known_repositories(&log, &depots).unwrap_or_default() {
+                let result = watch_ci(&forge, &mut log, &repository).await;
+                match result {
+                    Ok(()) => {
+                        reported.remove(&repository);
+                    }
+                    Err(e) => {
+                        let e = e.to_string();
+                        if reported.get(&repository) != Some(&e) {
+                            eprintln!("CI de {repository} illisible : {e}");
+                            reported.insert(repository, e);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    })
+}
+
+/// Relève la CI d'un dépôt : branche principale puis PR ouvertes.
+async fn watch_ci(forge: &ForgejoClient, log: &mut Store, repository: &str) -> Result {
+    use orchestratix_store::{CiRecord, MAIN_BRANCH};
+    let Some(repo) = RepoRef::parse(repository) else {
+        return Ok(());
+    };
+    let tickets: HashMap<u64, (TicketId, String)> = log
+        .tickets()?
+        .into_iter()
+        .filter(|t| t.repository.as_deref() == Some(repository))
+        .filter_map(|t| t.pull_request.map(|n| (n, (t.id, t.title.clone()))))
+        .collect();
+    let info = forge.repository(&repo).await?;
+    let mut heads = Vec::new();
+    if let Some(sha) = forge.branch_head(&repo, &info.default_branch).await? {
+        heads.push((MAIN_BRANCH, None, info.default_branch.clone(), sha));
+    }
+    let open = forge.open_pull_requests(&repo).await?;
+    for (number, branch) in &open {
+        let pr = forge.pull_request(&repo, *number).await?;
+        let (ticket, title) = match tickets.get(number) {
+            Some((id, title)) => (Some(*id), title.clone()),
+            None => (None, branch.clone()),
+        };
+        heads.push((*number, ticket, title, pr.head_sha));
+    }
+    for (pull_request, ticket, title, sha) in heads {
+        let status = forge.ci_status(&repo, &sha).await?;
+        let (state, detail, url) = ci_summary(&status);
+        log.record_ci(&CiRecord {
+            repository: repository.to_string(),
+            pull_request,
+            ticket,
+            title,
+            sha,
+            state,
+            detail,
+            url,
+            time: String::new(),
+        })?;
+    }
+    let numbers: Vec<u64> = open.iter().map(|(n, _)| *n).collect();
+    log.forget_ci(repository, &numbers)?;
+    Ok(())
+}
+
+/// Verdict, vérifications à regarder (en échec, sinon en cours) et lien vers
+/// le journal de la première.
+fn ci_summary(
+    status: &orchestratix_forgejo::CiStatus,
+) -> (orchestratix_store::CiVerdict, String, String) {
+    use orchestratix_forgejo::CiState;
+    use orchestratix_store::CiVerdict;
+    let state = match status.state {
+        CiState::None => CiVerdict::None,
+        CiState::Pending => CiVerdict::Pending,
+        CiState::Success => CiVerdict::Success,
+        CiState::Failure => CiVerdict::Failure,
+    };
+    let wanted: &[&str] = match state {
+        CiVerdict::Failure => &["failure", "error"],
+        CiVerdict::Pending => &["pending"],
+        _ => &[],
+    };
+    let shown: Vec<_> = status
+        .checks
+        .iter()
+        .filter(|c| wanted.contains(&c.status.as_str()))
+        .collect();
+    let detail = shown
+        .iter()
+        .map(|c| c.context.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let url = shown
+        .first()
+        .or(status.checks.first().as_ref())
+        .map(|c| c.target_url.clone())
+        .unwrap_or_default();
+    (state, detail, url)
 }
 
 /// Observateur de la file GPU : note son activité dans la base, par sa

@@ -419,6 +419,7 @@ impl Office {
             2.4,
             Color32::from_rgb(0x33, 0x41, 0x55),
         ));
+        // Serveur de CI, coiffé d'un gyrophare à la couleur de la CI.
         layers.push(block(
             &v,
             9.4,
@@ -504,6 +505,20 @@ impl Office {
                 Color32::from_rgb(0x22, 0xc5, 0x5e)
             };
             painter.circle_filled(p + vec2(-4.0, 0.0), (v.scale / 12.0).max(1.5), on);
+        }
+        // Gyrophare de la CI : rouge si une vérification échoue, orange si
+        // une tourne, vert si tout passe, gris sans relevé.
+        if let Some(state) = ci_beacon(&snap.ci) {
+            let top = v.at(9.7, 1.9, 0.95);
+            let r = (v.scale / 7.0).max(3.0);
+            painter.circle_filled(top + vec2(0.0, -r), r, style::ci_color(state));
+            painter.text(
+                top + vec2(0.0, -2.4 * r),
+                Align2::CENTER_BOTTOM,
+                "CI",
+                label_font.clone(),
+                Color32::from_rgb(0x1e, 0x29, 0x3b),
+            );
         }
         if let Some(model) = &snap.team.model {
             let speed = snap
@@ -613,6 +628,23 @@ impl Office {
             ));
         }
         self.targets.get(&role).copied()
+    }
+}
+
+/// Couleur du gyrophare : le pire état parmi les relevés de la CI.
+fn ci_beacon(records: &[orchestratix_store::CiRecord]) -> Option<orchestratix_store::CiVerdict> {
+    use orchestratix_store::CiVerdict;
+    let has = |v: CiVerdict| records.iter().any(|r| r.state == v);
+    if records.is_empty() {
+        None
+    } else if has(CiVerdict::Failure) {
+        Some(CiVerdict::Failure)
+    } else if has(CiVerdict::Pending) {
+        Some(CiVerdict::Pending)
+    } else if has(CiVerdict::Success) {
+        Some(CiVerdict::Success)
+    } else {
+        Some(CiVerdict::None)
     }
 }
 

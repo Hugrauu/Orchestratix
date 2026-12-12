@@ -42,12 +42,14 @@ pub enum StoreError {
 }
 
 mod activity;
+mod ci;
 mod links;
 mod orders;
 mod questions;
 mod releases;
 mod requirements;
 pub use activity::{Activity, Busy, FeedItem, TeamStatus};
+pub use ci::{CiRecord, CiVerdict, MAIN_BRANCH};
 pub use orders::{Order, OrderKind, OrderStatus};
 pub use questions::{Framing, Question, QuestionId};
 pub use releases::Release;
@@ -91,7 +93,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -358,6 +360,25 @@ impl Store {
                 ALTER TABLE team_status ADD COLUMN energy_wh REAL;
                 ALTER TABLE team_status ADD COLUMN total_energy_wh REAL;
                 PRAGMA user_version = 13;
+                COMMIT;"
+            ))?;
+        }
+        if version < 14 {
+            conn.execute_batch(&format!(
+                "BEGIN;
+                CREATE TABLE ci_status (
+                    repository   TEXT NOT NULL,
+                    pull_request INTEGER NOT NULL,
+                    ticket_id    INTEGER,
+                    title        TEXT NOT NULL,
+                    sha          TEXT NOT NULL,
+                    state        TEXT NOT NULL,
+                    detail       TEXT NOT NULL DEFAULT '',
+                    url          TEXT NOT NULL DEFAULT '',
+                    updated_at   TEXT NOT NULL DEFAULT ({NOW}),
+                    PRIMARY KEY (repository, pull_request)
+                );
+                PRAGMA user_version = 14;
                 COMMIT;"
             ))?;
         }
