@@ -251,23 +251,46 @@ impl Store {
 
     fn verifications_where(&self, filter: &str, arg: i64) -> Result<Vec<Verification>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT v.id, v.repository, v.title, v.method, v.procedure, v.success_criterion
+            "SELECT v.id, v.repository, v.title, v.method, v.procedure, v.success_criterion,
+                    v.approved, v.review_note
              FROM verifications v WHERE {filter} ORDER BY v.id"
         ))?;
-        let rows: Vec<(i64, String, String, String, String, String)> = stmt
+        struct Raw {
+            id: i64,
+            repository: String,
+            title: String,
+            method: String,
+            procedure: String,
+            success_criterion: String,
+            approved: Option<bool>,
+            review_note: Option<String>,
+        }
+        let rows: Vec<Raw> = stmt
             .query_map([arg], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
+                Ok(Raw {
+                    id: r.get(0)?,
+                    repository: r.get(1)?,
+                    title: r.get(2)?,
+                    method: r.get(3)?,
+                    procedure: r.get(4)?,
+                    success_criterion: r.get(5)?,
+                    approved: r.get(6)?,
+                    review_note: r.get(7)?,
+                })
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut out = Vec::new();
-        for (id, repository, title, method, procedure, success_criterion) in rows {
+        for raw in rows {
+            let Raw {
+                id,
+                repository,
+                title,
+                method,
+                procedure,
+                success_criterion,
+                approved,
+                review_note,
+            } = raw;
             let requirements = self
                 .conn
                 .prepare(
@@ -287,9 +310,28 @@ impl Store {
                 procedure,
                 success_criterion,
                 requirements,
+                approved,
+                review_note,
             });
         }
         Ok(out)
+    }
+
+    /// Avis du responsable qualité sur une vérification.
+    pub fn review_verification(
+        &mut self,
+        id: VerificationId,
+        approved: bool,
+        note: &str,
+    ) -> Result<Verification> {
+        let changed = self.conn.execute(
+            "UPDATE verifications SET approved = ?2, review_note = ?3 WHERE id = ?1",
+            params![id.0 as i64, approved, note],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::VerificationNotFound(id));
+        }
+        self.verification(id)
     }
 
     /// Enregistre le résultat d'une exécution de vérification.

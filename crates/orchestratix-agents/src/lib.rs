@@ -17,6 +17,7 @@ pub mod janitor;
 mod llm;
 pub mod manager;
 pub mod metrics;
+pub mod quality;
 pub mod reviewer;
 pub mod sync;
 pub mod test_team;

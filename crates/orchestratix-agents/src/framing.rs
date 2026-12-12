@@ -98,7 +98,7 @@ impl fmt::Display for FramingOutcome {
             FramingOutcome::Written(r) => write!(f, "exigences écrites : {}", ids(r)),
             FramingOutcome::Checked { accepted, rejected } => write!(
                 f,
-                "contrôle de forme : {} acceptée(s), {} à reprendre",
+                "relecture SMART : {} acceptée(s), {} à reprendre",
                 accepted.len(),
                 rejected.len()
             ),
@@ -217,7 +217,7 @@ pub async fn frame<E: Engine>(
             Ok(FramingOutcome::Waiting(p))
         }
         Phase::Interview => interview(queue, forge, store, &goal, &repo, config).await,
-        Phase::Check(ids) => check(forge, store, &goal, &repo, &ids).await,
+        Phase::Check(ids) => check(queue, forge, store, &goal, &repo, &ids, config).await,
         Phase::Rewrite(ids) => rewrite(queue, store, &goal, &ids, config).await,
         Phase::PlanVersions => plan_versions(queue, store, &goal, config).await,
     };
@@ -457,23 +457,31 @@ fn is_version(v: &str) -> bool {
         })
 }
 
-async fn check(
+/// Relecture des exigences par le responsable qualité : contrôle de forme
+/// sans modèle, puis jugement SMART par le modèle, une exigence à la fois.
+async fn check<E: Engine>(
+    queue: &GpuQueue<E>,
     forge: &ForgejoClient,
     store: &mut Store,
     goal: &Ticket,
     repo: &RepoRef,
     ids: &[RequirementId],
+    config: &ManagerConfig,
 ) -> Result<FramingOutcome, ManagerError> {
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     for id in ids {
         let r = store.requirement(*id)?;
-        match formal_check(&r) {
-            Ok(()) => {
+        let verdict = match formal_check(&r) {
+            Ok(()) => crate::quality::smart_review(queue, store, goal, &r, config).await?,
+            Err(reason) => Err(reason),
+        };
+        match verdict {
+            Ok(note) => {
                 store.set_requirement_status(
                     *id,
                     RequirementStatus::Reviewed,
-                    Some("contrôle de forme réussi"),
+                    Some(&format!("SMART (responsable qualité) : {note}")),
                 )?;
                 accepted.push(*id);
             }
@@ -484,7 +492,7 @@ async fn check(
         }
     }
     let mut note = format!(
-        "Contrôle de forme des exigences : {} acceptée(s)",
+        "Responsable qualité : relecture SMART des exigences, {} acceptée(s)",
         accepted.len()
     );
     for (id, reason) in &rejected {
@@ -1229,9 +1237,10 @@ mod tests {
         let r = store.requirement(ids[0]).unwrap();
         assert_eq!(r.origin, "objectif #1 (réponses Q-1 à Q-2)");
 
-        // Contrôle de forme sans modèle, puis attente de la validation d'Hugo.
+        // Relecture SMART par la qualité, puis attente de la validation d'Hugo.
         assert_eq!(phase(&store, goal).unwrap(), Phase::Check(ids.clone()));
-        let out = with_queue(&[], async |q| {
+        let ok = json!({"verdict": "ok", "reason": "mesurable"}).to_string();
+        let out = with_queue(&[&ok, &ok, &ok], async |q| {
             frame(q, &client, &mut store, goal, &cfg()).await
         })
         .await
@@ -1266,7 +1275,21 @@ mod tests {
             Some("v0.1")
         );
         assert_eq!(phase(&store, goal).unwrap(), Phase::Check(vec![ids[2]]));
-        with_queue(&[], async |q| {
+        let ko =
+            json!({"verdict": "ko", "reason": "« entre parties » n'est pas testable"}).to_string();
+        let out = with_queue(&[&ko], async |q| {
+            frame(q, &client, &mut store, goal, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, FramingOutcome::Checked { ref rejected, .. } if rejected.len() == 1));
+        assert_eq!(
+            store.requirement(ids[2]).unwrap().review_note.as_deref(),
+            Some("« entre parties » n'est pas testable")
+        );
+        // Réécrite une seconde fois, puis acceptée.
+        with_queue(&[&rewritten, &ok], async |q| {
+            frame(q, &client, &mut store, goal, &cfg()).await?;
             frame(q, &client, &mut store, goal, &cfg()).await
         })
         .await
