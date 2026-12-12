@@ -15,19 +15,20 @@
 //!    des tests est transmis au développeur et le ticket repasse « En cours »
 //!    (au troisième renvoi, il est escaladé au chef de projet).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orchestratix_core::{ChatMessage, Engine, Ticket, TicketId, TicketStatus};
 use orchestratix_forgejo::{
-    CiCheck, CiState, Commit, FileChange, ForgejoClient, ForgejoError, RepoRef, TreeFile,
+    CiCheck, Commit, FileChange, ForgejoClient, ForgejoError, RepoRef, TreeFile,
 };
 use orchestratix_scheduler::GpuQueue;
 use orchestratix_store::{Store, StoreError};
 use serde::Deserialize;
 use tracing::{info, warn};
 
+use crate::ci;
 use crate::developer::repository_context;
-use crate::godot_ci::{CI_COMMENT_MARKER, TEST_DIR, WORKFLOW_PATH};
+use crate::godot_ci::{TEST_DIR, WORKFLOW_PATH};
 use crate::guard::check_path;
 use crate::llm;
 
@@ -287,10 +288,27 @@ async fn run<E: Engine>(
     )?;
 
     // 3. Attendre le verdict de la CI.
-    let (verdict, checks) = wait_for_ci(forge, repo, &commit, config).await?;
+    let wait = ci::CiWait {
+        start_timeout: config.ci_start_timeout,
+        timeout: config.ci_timeout,
+        poll_interval: config.poll_interval,
+    };
+    let (passed, checks) = ci::wait(forge, repo, &commit, &wait)
+        .await
+        .map_err(|e| match e {
+            ci::WaitError::Forge(e) => TesterError::Forge(e),
+            ci::WaitError::Timeout(m) => TesterError::Ci(m),
+        })?;
+    let verdict = if passed {
+        TestVerdict::Passed
+    } else {
+        TestVerdict::Failed
+    };
     let failure_report = match verdict {
         TestVerdict::Passed => None,
-        TestVerdict::Failed => Some(failure_report(forge, repo, number, &commit, &checks).await?),
+        TestVerdict::Failed => {
+            Some(ci::failure_report(forge, repo, number, &commit, &checks).await?)
+        }
     };
 
     Ok(TestOutcome {
@@ -306,72 +324,7 @@ async fn run<E: Engine>(
     })
 }
 
-async fn wait_for_ci(
-    forge: &ForgejoClient,
-    repo: &RepoRef,
-    sha: &str,
-    config: &TesterConfig,
-) -> Result<(TestVerdict, Vec<CiCheck>), TesterError> {
-    let start = Instant::now();
-    loop {
-        let status = forge.ci_status(repo, sha).await?;
-        let waited = start.elapsed();
-        match status.state {
-            CiState::Success => return Ok((TestVerdict::Passed, status.checks)),
-            CiState::Failure => return Ok((TestVerdict::Failed, status.checks)),
-            CiState::None if waited > config.ci_start_timeout => {
-                return Err(TesterError::Ci(format!(
-                    "aucune CI n'a démarré sur le commit {} après {} s : l'exécuteur Forgejo Actions tourne-t-il ?",
-                    short(sha),
-                    waited.as_secs()
-                )));
-            }
-            _ if waited > config.ci_timeout => {
-                return Err(TesterError::Ci(format!(
-                    "la CI n'a pas fini en {} min sur le commit {}",
-                    waited.as_secs() / 60,
-                    short(sha)
-                )));
-            }
-            _ => tokio::time::sleep(config.poll_interval).await,
-        }
-    }
-}
-
-/// Journal d'échec : commentaire publié par le workflow pour ce commit s'il
-/// existe, sinon la liste des vérifications en échec.
-async fn failure_report(
-    forge: &ForgejoClient,
-    repo: &RepoRef,
-    number: u64,
-    sha: &str,
-    checks: &[CiCheck],
-) -> Result<String, ForgejoError> {
-    let marker = format!("{CI_COMMENT_MARKER}{sha}");
-    let comments = forge.comments(repo, number).await?;
-    if let Some(c) = comments.iter().rev().find(|c| c.starts_with(&marker)) {
-        return Ok(c
-            .lines()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_owned());
-    }
-    let mut report = String::from("Vérifications en échec :\n");
-    for c in checks
-        .iter()
-        .filter(|c| matches!(c.status.as_str(), "failure" | "error"))
-    {
-        report.push_str(&format!(
-            "- {} : {} {}\n",
-            c.context, c.description, c.target_url
-        ));
-    }
-    Ok(report)
-}
-
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(8)]
 }
 
