@@ -33,6 +33,8 @@ pub struct ReviewerConfig {
     pub model: String,
     /// Fenêtre de contexte demandée au moteur, en tokens.
     pub context_tokens: u32,
+    /// Longueur maximale d'une réponse du modèle, en tokens.
+    pub max_answer_tokens: u32,
     /// Température (nulle par défaut, pour un avis stable).
     pub temperature: f32,
     /// Budget de caractères pour le diff montré au modèle.
@@ -46,6 +48,7 @@ impl Default for ReviewerConfig {
         Self {
             model: "qwen2.5-coder:7b".into(),
             context_tokens: 16_384,
+            max_answer_tokens: 2_048,
             temperature: 0.0,
             max_diff_chars: 40_000,
             attempts: 2,
@@ -208,6 +211,7 @@ async fn review<E: Engine>(
             model: &config.model,
             temperature: config.temperature,
             context_tokens: config.context_tokens,
+            max_tokens: config.max_answer_tokens,
             schema: VERDICT_SCHEMA,
             attempts: config.attempts,
             priority: ticket.priority,

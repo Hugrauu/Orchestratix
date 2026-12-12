@@ -192,6 +192,12 @@ Garde-fous : réponse JSON imposée par un schéma, au plus 12 fichiers par tick
 
 La base de données est dans `~/.local/share/orchestratix/orchestratix.db` (modifiable avec `--base` ou `ORCHESTRATIX_DB`).
 
+### Journal et délais
+
+Les commandes écrivent sur la sortie d'erreur ce que font les agents et le modèle : attente du premier mot (chargement du modèle, lecture du prompt), puis le nombre de tokens écrits et la vitesse toutes les 20 secondes. `ORCHESTRATIX_LOG=debug` en affiche plus, `ORCHESTRATIX_LOG=warn` moins.
+
+Un appel au modèle n'attend jamais sans fin : 15 minutes au plus pour le premier mot, 2 minutes de silence au plus ensuite, et une longueur de réponse plafonnée par agent (8 192 tokens pour le développeur, 6 144 pour le testeur, 4 096 pour le chef de projet, 2 048 pour le relecteur). Un appel qui dépasse échoue avec la raison, et le ticket passe « Bloqué » pour le chef de projet. Les requêtes vers Forgejo sont coupées au bout de 2 minutes.
+
 ### Ollama et la VRAM
 
 Orchestratix utilise l'API native d'Ollama, qui seule permet de décharger un modèle. La file d'attente GPU décharge le modèle précédent avant d'en appeler un autre, et un modèle inutilisé est libéré au bout de 10 minutes. Pour qu'Ollama lui-même ne garde jamais deux modèles en mémoire, on peut aussi régler `OLLAMA_MAX_LOADED_MODELS=1` dans son service.

@@ -39,6 +39,8 @@ pub struct ManagerConfig {
     pub model: String,
     /// Fenêtre de contexte demandée au moteur, en tokens.
     pub context_tokens: u32,
+    /// Longueur maximale d'une réponse du modèle, en tokens.
+    pub max_answer_tokens: u32,
     /// Température.
     pub temperature: f32,
     /// Nombre d'essais si la réponse du modèle est invalide.
@@ -56,6 +58,7 @@ impl Default for ManagerConfig {
         Self {
             model: "qwen2.5-coder:7b".into(),
             context_tokens: 16_384,
+            max_answer_tokens: 4_096,
             temperature: 0.2,
             attempts: 3,
             max_context_chars: 24_000,
@@ -280,6 +283,7 @@ async fn plan<E: Engine>(
             model: &config.model,
             temperature: config.temperature,
             context_tokens: config.context_tokens,
+            max_tokens: config.max_answer_tokens,
             schema: &tasks_schema(&["plan"]),
             attempts: config.attempts,
             priority: goal.priority,
@@ -416,6 +420,7 @@ pub async fn resolve_blocked<E: Engine>(
             model: &config.model,
             temperature: config.temperature,
             context_tokens: config.context_tokens,
+            max_tokens: config.max_answer_tokens,
             schema: &tasks_schema(&allowed),
             attempts: config.attempts,
             priority: ticket.priority,
