@@ -27,7 +27,10 @@ BIN_DIR=$HOME/.local/bin
 ORCH=$BIN_DIR/orchestratix
 
 UTILISATEUR=${USER:-$(id -un)}
-RELECTEUR=relecteur
+# Un compte Forgejo par agent : « compte:SUFFIXE » où SUFFIXE complète
+# ORCHESTRATIX_FORGEJO_TOKEN_SUFFIXE.
+AGENTS=(developpeur:DEVELOPPEUR relecteur:RELECTEUR testeur:TESTEUR integrateur:INTEGRATEUR
+    chef-de-projet:CHEF menage:MENAGE)
 DEPOT=jeu
 MODELE=qwen2.5-coder:7b
 AVEC_OLLAMA=1
@@ -180,8 +183,15 @@ fi
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
 JETON=""
-JETON_RELECTEUR=""
-[ -f "$ENV_FILE" ] && . "$ENV_FILE" && JETON=${ORCHESTRATIX_FORGEJO_TOKEN:-} && JETON_RELECTEUR=${ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR:-}
+declare -A JETONS=()
+if [ -f "$ENV_FILE" ]; then
+    . "$ENV_FILE"
+    JETON=${ORCHESTRATIX_FORGEJO_TOKEN:-}
+    for agent in "${AGENTS[@]}"; do
+        variable=ORCHESTRATIX_FORGEJO_TOKEN_${agent#*:}
+        JETONS[${agent#*:}]=${!variable:-}
+    done
+fi
 
 if [ "$AVEC_FORGEJO" = 1 ]; then
     etape "Forgejo"
@@ -208,7 +218,9 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
         info "Compte $nom créé (mot de passe dans $PASSWORD_FILE)."
     }
     creer_compte "$UTILISATEUR" --admin
-    creer_compte "$RELECTEUR"
+    for agent in "${AGENTS[@]}"; do
+        creer_compte "${agent%%:*}"
+    done
 
     jeton_valide() {
         [ -n "$1" ] && curl -fsS -o /dev/null -H "Authorization: token $1" "$FORGEJO_URL/api/v1/repos/search?limit=1"
@@ -223,12 +235,16 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
         JETON=$(nouveau_jeton "$UTILISATEUR" "write:repository,write:issue,write:user")
         info "Jeton de $UTILISATEUR créé."
     fi
-    if jeton_valide "$JETON_RELECTEUR"; then
-        info "Jeton du relecteur : valide."
-    else
-        JETON_RELECTEUR=$(nouveau_jeton "$RELECTEUR" "write:repository,write:issue")
-        info "Jeton du relecteur créé."
-    fi
+    for agent in "${AGENTS[@]}"; do
+        compte=${agent%%:*}
+        suffixe=${agent#*:}
+        if jeton_valide "${JETONS[$suffixe]:-}"; then
+            info "Jeton de $compte : valide."
+        else
+            JETONS[$suffixe]=$(nouveau_jeton "$compte" "write:repository,write:issue")
+            info "Jeton de $compte créé."
+        fi
+    done
 
     api() {
         # api MÉTHODE CHEMIN [JSON] : affiche le code HTTP, la réponse va dans $REPONSE.
@@ -253,8 +269,12 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
         info "Créé (privé), avec un projet Godot 4 vide."
     fi
     api PATCH "/repos/$UTILISATEUR/$DEPOT" '{"has_actions": true}' >/dev/null
-    code=$(api PUT "/repos/$UTILISATEUR/$DEPOT/collaborators/$RELECTEUR" '{"permission": "write"}')
-    [ "$code" = 204 ] || attention "le relecteur n'a pas pu être ajouté au dépôt ($code)."
+    for agent in "${AGENTS[@]}"; do
+        compte=${agent%%:*}
+        code=$(api PUT "/repos/$UTILISATEUR/$DEPOT/collaborators/$compte" '{"permission": "write"}')
+        [ "$code" = 204 ] || attention "$compte n'a pas pu être ajouté au dépôt ($code)."
+    done
+    info "Comptes des agents : droit d'écriture sur le dépôt."
 
     etape "Exécuteur de CI"
     mkdir -p "$RUNNER_DIR"
@@ -304,10 +324,13 @@ cat >"$ENV_FILE" <<EOF
 export ORCHESTRATIX_OLLAMA_URL=http://127.0.0.1:11434
 export ORCHESTRATIX_FORGEJO_URL=$FORGEJO_URL
 export ORCHESTRATIX_FORGEJO_TOKEN=$JETON
-export ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR=$JETON_RELECTEUR
 export ORCHESTRATIX_MODELE=$MODELE
 export ORCHESTRATIX_DEPOT=$UTILISATEUR/$DEPOT
 EOF
+for agent in "${AGENTS[@]}"; do
+    suffixe=${agent#*:}
+    printf 'export ORCHESTRATIX_FORGEJO_TOKEN_%s=%s\n' "$suffixe" "${JETONS[$suffixe]:-}" >>"$ENV_FILE"
+done
 umask 022
 ligne="[ -f \"$ENV_FILE\" ] && . \"$ENV_FILE\""
 grep -xF "$ligne" "$HOME/.bashrc" >/dev/null 2>/dev/null || printf '\n# Orchestratix\n%s\n' "$ligne" >>"$HOME/.bashrc"

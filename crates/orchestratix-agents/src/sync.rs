@@ -22,7 +22,7 @@ use orchestratix_store::{NewTicket, Store, StoreError};
 use tracing::info;
 
 /// Marqueur caché placé dans le texte des tickets publiés par Orchestratix.
-const MARKER: &str = "<!-- orchestratix ticket=";
+pub(crate) const MARKER: &str = "<!-- orchestratix ticket=";
 /// Étiquette qui importe un ticket comme tâche directe plutôt que comme objectif.
 pub const TASK_LABEL: &str = "tâche";
 /// Étiquette des objectifs.

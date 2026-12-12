@@ -10,6 +10,7 @@ pub mod developer;
 pub mod godot_ci;
 mod guard;
 pub mod integrator;
+pub mod janitor;
 mod llm;
 pub mod manager;
 pub mod metrics;
