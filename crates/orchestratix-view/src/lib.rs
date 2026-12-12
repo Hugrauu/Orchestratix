@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use orchestratix_agents::manager::{self, Step};
 use orchestratix_core::{Conformity, Role, TicketStatus};
-use orchestratix_store::{Activity, Busy, FeedItem, Order, Store, StoreError};
+use orchestratix_store::{Activity, Busy, CiRecord, FeedItem, Order, Store, StoreError};
 
 pub use machine::{MachineSampler, MachineStats};
 
@@ -136,6 +136,20 @@ pub struct Snapshot {
     pub feed: Vec<FeedItem>,
     /// Ordres d'Hugo en attente ou en cours, du plus ancien au plus récent.
     pub orders: Vec<Order>,
+    /// Dernier état connu de la CI : branches principales puis PR ouvertes
+    /// (relevé par `orchestratix equipe` toutes les 30 secondes).
+    pub ci: Vec<CiRecord>,
+}
+
+/// Nom court d'un relevé de CI : « main » ou « PR 3 #12 Titre ».
+pub fn ci_name(r: &CiRecord) -> String {
+    if r.is_main() {
+        return r.title.clone();
+    }
+    match r.ticket {
+        Some(t) => format!("PR {} {t} {}", r.pull_request, r.title),
+        None => format!("PR {} {}", r.pull_request, r.title),
+    }
 }
 
 /// Entrées gardées dans le fil d'actualité.
@@ -227,6 +241,7 @@ impl Snapshot {
             requirements,
             feed: store.recent_events(FEED_LENGTH)?,
             orders: store.orders(false)?,
+            ci: store.ci_records()?,
         })
     }
 

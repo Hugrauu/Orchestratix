@@ -97,3 +97,34 @@ pub fn add_system_fonts(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 }
+
+/// Couleur d'un verdict de CI.
+pub fn ci_color(state: orchestratix_store::CiVerdict) -> Color32 {
+    use orchestratix_store::CiVerdict;
+    match state {
+        CiVerdict::Success => Color32::from_rgb(0x4a, 0xde, 0x80),
+        CiVerdict::Failure => Color32::from_rgb(0xf8, 0x71, 0x71),
+        CiVerdict::Pending => Color32::from_rgb(0xfb, 0xbf, 0x24),
+        CiVerdict::None => MUTED,
+    }
+}
+
+/// Ligne d'un relevé de CI : pastille, nom, puis le détail en petit.
+pub fn ci_row(ui: &mut egui::Ui, r: &orchestratix_store::CiRecord) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(rect.center(), 5.0, ci_color(r.state));
+        let name = orchestratix_view::ci_name(r);
+        let text = egui::RichText::new(format!("{name} : {}", r.state.label()));
+        if r.url.is_empty() {
+            ui.add(egui::Label::new(text).truncate());
+        } else {
+            ui.add(egui::Hyperlink::from_label_and_url(text, &r.url))
+                .on_hover_text("Ouvrir le journal de la CI dans le navigateur");
+        }
+    });
+    if !r.detail.is_empty() {
+        ui.add(egui::Label::new(egui::RichText::new(&r.detail).small().color(MUTED)).wrap());
+    }
+}
