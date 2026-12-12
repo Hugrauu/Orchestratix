@@ -309,6 +309,9 @@ pub struct Label {
     pub id: u64,
     /// Nom.
     pub name: String,
+    /// Description (affichée dans la liste des étiquettes et en infobulle).
+    #[serde(default)]
+    pub description: String,
 }
 
 /// Client d'une instance Forgejo.
@@ -911,6 +914,73 @@ impl ForgejoClient {
             )
             .await?;
         Ok(raw.html_url)
+    }
+
+    /// Change la description d'une étiquette.
+    pub async fn update_label_description(
+        &self,
+        repo: &RepoRef,
+        id: u64,
+        description: &str,
+    ) -> Result<()> {
+        let req = self
+            .http
+            .patch(self.url(repo, &format!("/labels/{id}")))
+            .json(&serde_json::json!({ "description": description }));
+        self.send_no_content(req).await
+    }
+
+    /// Tickets qui bloquent un ticket (dépendances natives de Forgejo) :
+    /// (numéro, ouvert).
+    pub async fn dependencies(&self, repo: &RepoRef, number: u64) -> Result<Vec<(u64, bool)>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            number: u64,
+            state: String,
+        }
+        let list: Vec<Raw> = self
+            .send(
+                self.http
+                    .get(self.url(repo, &format!("/issues/{number}/dependencies")))
+                    .query(&[("limit", "50")]),
+            )
+            .await?;
+        Ok(list
+            .into_iter()
+            .map(|i| (i.number, i.state == "open"))
+            .collect())
+    }
+
+    /// Le ticket `blocked` dépend de `blocker` : Forgejo l'affiche « bloqué
+    /// par » et refuse de le fermer tant que `blocker` est ouvert.
+    pub async fn add_dependency(&self, repo: &RepoRef, blocked: u64, blocker: u64) -> Result<()> {
+        let req = self
+            .http
+            .post(self.url(repo, &format!("/issues/{blocked}/dependencies")))
+            .json(&serde_json::json!({
+                "owner": repo.owner,
+                "repo": repo.name,
+                "index": blocker,
+            }));
+        self.send_no_content(req).await
+    }
+
+    /// Retire une dépendance posée par [`ForgejoClient::add_dependency`].
+    pub async fn remove_dependency(
+        &self,
+        repo: &RepoRef,
+        blocked: u64,
+        blocker: u64,
+    ) -> Result<()> {
+        let req = self
+            .http
+            .delete(self.url(repo, &format!("/issues/{blocked}/dependencies")))
+            .json(&serde_json::json!({
+                "owner": repo.owner,
+                "repo": repo.name,
+                "index": blocker,
+            }));
+        self.send_no_content(req).await
     }
 
     /// Publie un commentaire sur un ticket ou une pull request.
