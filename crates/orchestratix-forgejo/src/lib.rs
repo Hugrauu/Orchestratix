@@ -607,6 +607,31 @@ impl ForgejoClient {
         self.send_no_content(req).await
     }
 
+    /// Publie un commentaire sur un ticket ou une pull request.
+    pub async fn comment(&self, repo: &RepoRef, number: u64, body: &str) -> Result<()> {
+        let req = self
+            .http
+            .post(self.url(repo, &format!("/issues/{number}/comments")))
+            .json(&serde_json::json!({ "body": body }));
+        self.send_no_content(req).await
+    }
+
+    /// Ferme une pull request sans la fusionner, avec un commentaire qui
+    /// explique pourquoi.
+    pub async fn close_pull_request(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        reason: &str,
+    ) -> Result<()> {
+        self.comment(repo, number, reason).await?;
+        let req = self
+            .http
+            .patch(self.url(repo, &format!("/pulls/{number}")))
+            .json(&serde_json::json!({ "state": "closed" }));
+        self.send_no_content(req).await
+    }
+
     /// Diff unifié d'une pull request.
     pub async fn pull_request_diff(&self, repo: &RepoRef, number: u64) -> Result<String> {
         let resp = self
@@ -939,6 +964,30 @@ mod tests {
         assert_eq!(failed.state, CiState::Failure);
         assert_eq!(failed.checks[1].status, "failure");
         assert_eq!(failed.checks[1].target_url, "http://f/actions/runs/3");
+    }
+
+    #[tokio::test]
+    async fn closes_with_a_comment() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/jeu/issues/4/comments"))
+            .and(body_json(json!({"body": "Relancé"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 1})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/api/v1/repos/hugo/jeu/pulls/4"))
+            .and(body_json(json!({"state": "closed"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 4})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        client
+            .close_pull_request(&repo(), 4, "Relancé")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
