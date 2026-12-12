@@ -18,7 +18,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use orchestratix_core::{ChatMessage, Engine, Priority, Ticket, TicketId, TicketStatus};
+use orchestratix_core::{ChatMessage, Engine, Priority, Role, Ticket, TicketId, TicketStatus};
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
 use orchestratix_scheduler::GpuQueue;
 use orchestratix_store::{NewTicket, Store, StoreError};
@@ -618,6 +618,12 @@ pub fn next_ticket(
     store: &Store,
     skip: &HashSet<TicketId>,
 ) -> Result<Option<TicketId>, StoreError> {
+    Ok(open_tasks(store, skip)?.into_iter().next())
+}
+
+/// Tâches à faire, dans l'ordre où l'équipe les prendra (voir
+/// [`next_ticket`]).
+pub fn open_tasks(store: &Store, skip: &HashSet<TicketId>) -> Result<Vec<TicketId>, StoreError> {
     let all = store.tickets()?;
     let parents: HashMap<TicketId, Option<TicketId>> =
         all.iter().map(|t| (t.id, t.parent)).collect();
@@ -633,7 +639,7 @@ pub fn next_ticket(
         p.reverse();
         p
     };
-    Ok(all
+    let mut open: Vec<&Ticket> = all
         .iter()
         .filter(|t| !t.goal && !skip.contains(&t.id))
         .filter(|t| {
@@ -645,16 +651,17 @@ pub fn next_ticket(
                     | TicketStatus::InReview
             )
         })
-        // Priorité d'abord ; à priorité égale, les anomalies passent avant
-        // les nouvelles tâches (choix du responsable dev).
-        .min_by_key(|t| {
-            (
-                std::cmp::Reverse(t.priority),
-                std::cmp::Reverse(t.anomaly),
-                path(t.id),
-            )
-        })
-        .map(|t| t.id))
+        .collect();
+    // Priorité d'abord ; à priorité égale, les anomalies passent avant
+    // les nouvelles tâches (choix du responsable dev).
+    open.sort_by_cached_key(|t| {
+        (
+            std::cmp::Reverse(t.priority),
+            std::cmp::Reverse(t.anomaly),
+            path(t.id),
+        )
+    });
+    Ok(open.into_iter().map(|t| t.id).collect())
 }
 
 /// Prochaine action décidée par le chef de projet. Après chaque action d'un
@@ -701,6 +708,23 @@ pub enum Step {
 }
 
 impl Step {
+    /// Poste de l'agent qui fait cette étape.
+    pub fn role(&self) -> Role {
+        match self {
+            Step::Unblock(_) | Step::Frame(_) | Step::Plan(_) => Role::ProjectManager,
+            Step::Split(_) => Role::DevLead,
+            Step::Develop(_) => Role::Developer,
+            Step::Review(_) => Role::Reviewer,
+            Step::WriteTests(_) | Step::CheckCi(_) => Role::DevTester,
+            Step::PlanVerification(_) => Role::TestLead,
+            Step::Campaign(_) => Role::Tester,
+            Step::Tidy(_) | Step::Qualify(_) | Step::ReviewVerifications(_) => Role::QualityManager,
+            // La fusion passe par le compte « integrateur », celui du
+            // responsable release.
+            Step::Integrate(_) => Role::ReleaseManager,
+        }
+    }
+
     /// Ticket concerné, s'il y en a un.
     pub fn ticket(&self) -> Option<TicketId> {
         match self {
@@ -799,59 +823,68 @@ pub fn next_step(
     skip: &HashSet<TicketId>,
     untidy: &BTreeSet<String>,
 ) -> Result<Option<Step>, StoreError> {
-    if let Some(repo) = untidy.iter().next() {
-        return Ok(Some(Step::Tidy(repo.clone())));
-    }
-    if let Some(id) = blocked_tickets(store)?
-        .into_iter()
-        .find(|id| !skip.contains(id))
-    {
-        return Ok(Some(Step::Unblock(id)));
-    }
+    Ok(pending_steps(store, skip, untidy)?.into_iter().next())
+}
+
+/// Toutes les étapes qui attendent un agent, dans l'ordre où le chef de
+/// projet les donnera : la première est [`next_step`]. L'interface s'en sert
+/// pour montrer qui a du travail en attente.
+pub fn pending_steps(
+    store: &Store,
+    skip: &HashSet<TicketId>,
+    untidy: &BTreeSet<String>,
+) -> Result<Vec<Step>, StoreError> {
+    let mut steps: Vec<Step> = untidy.iter().cloned().map(Step::Tidy).collect();
+    let keep = |id: &TicketId| !skip.contains(id);
+    steps.extend(
+        blocked_tickets(store)?
+            .into_iter()
+            .filter(keep)
+            .map(Step::Unblock),
+    );
     // Cadrage : seulement ce que le chef de projet peut faire sans Hugo ;
     // l'équipe continue les autres tickets pendant qu'Hugo répond.
-    if let Some((id, phase)) = crate::framing::framed_goals(store)?
-        .into_iter()
-        .find(|(id, phase)| !skip.contains(id) && !phase.waits_for_hugo())
-    {
-        return Ok(Some(if matches!(phase, crate::framing::Phase::Check(_)) {
-            Step::Qualify(id)
-        } else {
-            Step::Frame(id)
-        }));
-    }
-    if let Some(id) = crate::test_team::objectives_to_verify(store)?
-        .into_iter()
-        .find(|id| !skip.contains(id))
-    {
-        return Ok(Some(Step::PlanVerification(id)));
-    }
-    if let Some(id) = crate::quality::verifications_to_review(store)?
-        .into_iter()
-        .find(|id| !skip.contains(id))
-    {
-        return Ok(Some(Step::ReviewVerifications(id)));
-    }
-    if let Some(id) = goals_to_plan(store)?
-        .into_iter()
-        .find(|id| !skip.contains(id))
-    {
-        return Ok(Some(if store.ticket(id)?.parent.is_some() {
+    steps.extend(
+        crate::framing::framed_goals(store)?
+            .into_iter()
+            .filter(|(id, phase)| keep(id) && !phase.waits_for_hugo())
+            .map(|(id, phase)| {
+                if matches!(phase, crate::framing::Phase::Check(_)) {
+                    Step::Qualify(id)
+                } else {
+                    Step::Frame(id)
+                }
+            }),
+    );
+    steps.extend(
+        crate::test_team::objectives_to_verify(store)?
+            .into_iter()
+            .filter(keep)
+            .map(Step::PlanVerification),
+    );
+    steps.extend(
+        crate::quality::verifications_to_review(store)?
+            .into_iter()
+            .filter(keep)
+            .map(Step::ReviewVerifications),
+    );
+    for id in goals_to_plan(store)?.into_iter().filter(keep) {
+        steps.push(if store.ticket(id)?.parent.is_some() {
             Step::Split(id)
         } else {
             Step::Plan(id)
-        }));
+        });
     }
-    if let Some(id) = crate::test_team::globals_to_check(store)?
-        .into_iter()
-        .find(|id| !skip.contains(id))
-    {
-        return Ok(Some(Step::Campaign(id)));
+    steps.extend(
+        crate::test_team::globals_to_check(store)?
+            .into_iter()
+            .filter(keep)
+            .map(Step::Campaign),
+    );
+    for id in open_tasks(store, skip)? {
+        steps.push(step_of(&store.ticket(id)?));
     }
-    Ok(match next_ticket(store, skip)? {
-        Some(id) => Some(step_of(&store.ticket(id)?)),
-        None => None,
-    })
+    Ok(steps)
 }
 
 /// Tickets bloqués que le chef de projet peut encore reprendre (ceux qui
