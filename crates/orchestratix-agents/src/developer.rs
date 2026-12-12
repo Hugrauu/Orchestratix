@@ -214,12 +214,14 @@ async fn develop<E: Engine>(
     let existing_pr = match ticket.pull_request {
         Some(n) => {
             let pr = forge.pull_request(repo, n).await?;
-            if !pr.open {
+            if pr.merged {
                 return Err(DeveloperError::NotReady(format!(
-                    "la pull request n° {n} est fermée ou fusionnée"
+                    "la pull request n° {n} est déjà fusionnée"
                 )));
             }
-            Some(pr)
+            // PR fermée sans fusion (à la main ou par le ménage) : on repart
+            // de la branche principale avec une nouvelle PR.
+            pr.open.then_some(pr)
         }
         None => None,
     };
@@ -279,7 +281,24 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
         llm::AskError::Rejected(e) => DeveloperError::Rejected(e),
     })?;
     let (prompt_tokens, completion_tokens) = (answer.prompt_tokens, answer.completion_tokens);
-    let (summary, changes) = answer.value;
+    let (summary, proposed) = answer.value;
+
+    // Un fichier réécrit à l'identique ne change rien : on l'ignore, et si
+    // plus rien ne reste, le ticket ne peut pas avancer ainsi.
+    let mut changes = Vec::with_capacity(proposed.len());
+    for change in proposed {
+        if let FileChange::Update { path, content, .. } = &change
+            && forge.read_file(repo, path, &tree_ref).await.ok().as_deref() == Some(content)
+        {
+            continue;
+        }
+        changes.push(change);
+    }
+    if changes.is_empty() {
+        return Err(DeveloperError::Rejected(
+            "les fichiers proposés sont identiques à ceux du dépôt : aucun changement".into(),
+        ));
+    }
 
     let changed_files: Vec<String> = changes.iter().map(|c| c.path().to_owned()).collect();
     let message = format!(
