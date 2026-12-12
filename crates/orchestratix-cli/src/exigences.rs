@@ -508,3 +508,52 @@ pub fn audit(store: &Store, depot: &str, version: Option<&str>) -> Result {
     }
     Ok(())
 }
+
+/// Recette d'une version : points bloquants et démonstrations à jouer.
+pub fn acceptance(store: &Store, depot: &str, version: &str) -> Result {
+    use orchestratix_agents::release;
+    check_repo(depot)?;
+    let a = release::acceptance(store, depot, version)?;
+    if let Some(r) = &a.release {
+        println!(
+            "Version {version} déjà livrée le {} : {}",
+            r.released_at, r.url
+        );
+        return Ok(());
+    }
+    if !a.audit.ready_for_acceptance() {
+        println!(
+            "Version {version} pas encore prête : {}.",
+            release::blockers(&a.audit)
+        );
+        println!("L'équipe continue (orchestratix equipe) ; détail avec orchestratix audit.");
+        return Ok(());
+    }
+    let latest = store.latest_results(Some(depot))?;
+    if a.demonstrations.is_empty() {
+        println!("Version {version} prête : aucune démonstration à jouer.");
+    } else {
+        println!("Recette de {version} : démonstrations à jouer vous-même.");
+        for v in &a.demonstrations {
+            let state = match latest.get(&v.id).map(|r| r.passed) {
+                Some(true) => "réussie",
+                Some(false) => "échouée",
+                None => "à jouer",
+            };
+            println!(
+                "\n  {} {} [{state}]\n    Procédure : {}\n    Réussite si : {}",
+                v.id, v.title, v.procedure, v.success_criterion
+            );
+        }
+        println!(
+            "\nNotez chaque résultat : orchestratix verification resultat TST-… ok (ou ko --note \"ce qui ne va pas\")."
+        );
+        println!(
+            "Un échec : ouvrez une anomalie (orchestratix ticket creer --anomalie --exigences EXG-…) pour l'équipe."
+        );
+    }
+    if a.audit.demonstrations.is_empty() {
+        println!("Pour livrer : orchestratix livrer --depot {depot} --version {version}");
+    }
+    Ok(())
+}

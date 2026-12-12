@@ -862,6 +862,57 @@ impl ForgejoClient {
         .await
     }
 
+    /// Adresse de la release d'une étiquette git, ou `None` si elle n'existe
+    /// pas.
+    pub async fn release(&self, repo: &RepoRef, tag: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            html_url: String,
+        }
+        let r: Result<Raw> = self
+            .send(
+                self.http
+                    .get(self.url(repo, &format!("/releases/tags/{tag}"))),
+            )
+            .await;
+        match r {
+            Ok(raw) => Ok(Some(raw.html_url)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Crée une release et son étiquette git sur le commit donné. Renvoie
+    /// l'adresse de la release.
+    pub async fn create_release(
+        &self,
+        repo: &RepoRef,
+        tag: &str,
+        target: &str,
+        name: &str,
+        body: &str,
+    ) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Raw {
+            html_url: String,
+        }
+        let raw: Raw = self
+            .send(
+                self.http
+                    .post(self.url(repo, "/releases"))
+                    .json(&serde_json::json!({
+                        "tag_name": tag,
+                        "target_commitish": target,
+                        "name": name,
+                        "body": body,
+                        "draft": false,
+                        "prerelease": false,
+                    })),
+            )
+            .await?;
+        Ok(raw.html_url)
+    }
+
     /// Publie un commentaire sur un ticket ou une pull request.
     pub async fn comment(&self, repo: &RepoRef, number: u64, body: &str) -> Result<()> {
         let req = self
