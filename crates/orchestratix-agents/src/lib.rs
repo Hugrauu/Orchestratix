@@ -19,6 +19,7 @@ pub mod manager;
 pub mod metrics;
 pub mod reviewer;
 pub mod sync;
+pub mod test_team;
 pub mod tester;
 #[cfg(test)]
 mod testing;

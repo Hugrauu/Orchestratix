@@ -648,6 +648,12 @@ pub enum Step {
     /// Découper un ticket global en tâches liées aux exigences (responsable
     /// dev, avec le modèle).
     Split(TicketId),
+    /// Écrire le plan de vérification des exigences validées d'un objectif
+    /// (chef testeur, avec le modèle).
+    PlanVerification(TicketId),
+    /// Vérifier les exigences d'un ticket global terminé (testeur ; le
+    /// modèle seulement pour les inspections et analyses).
+    Campaign(TicketId),
     /// Écrire les tests du ticket avant le code (testeur).
     WriteTests(TicketId),
     /// Écrire ou corriger le code (développeur).
@@ -669,6 +675,8 @@ impl Step {
             | Step::Frame(id)
             | Step::Plan(id)
             | Step::Split(id)
+            | Step::PlanVerification(id)
+            | Step::Campaign(id)
             | Step::WriteTests(id)
             | Step::Develop(id)
             | Step::CheckCi(id)
@@ -685,6 +693,12 @@ impl fmt::Display for Step {
             Step::Unblock(id) => write!(f, "ticket {id} bloqué, je le reprends"),
             Step::Frame(id) => write!(f, "objectif {id} à cadrer"),
             Step::Plan(id) => write!(f, "objectif {id} à découper"),
+            Step::PlanVerification(id) => {
+                write!(f, "objectif {id} → chef testeur (plan de vérification)")
+            }
+            Step::Campaign(id) => {
+                write!(f, "ticket global {id} → testeur (campagne de vérification)")
+            }
             Step::Split(id) => write!(
                 f,
                 "ticket global {id} → responsable dev (découpage en tâches)"
@@ -756,6 +770,12 @@ pub fn next_step(
     {
         return Ok(Some(Step::Frame(id)));
     }
+    if let Some(id) = crate::test_team::objectives_to_verify(store)?
+        .into_iter()
+        .find(|id| !skip.contains(id))
+    {
+        return Ok(Some(Step::PlanVerification(id)));
+    }
     if let Some(id) = goals_to_plan(store)?
         .into_iter()
         .find(|id| !skip.contains(id))
@@ -765,6 +785,12 @@ pub fn next_step(
         } else {
             Step::Plan(id)
         }));
+    }
+    if let Some(id) = crate::test_team::globals_to_check(store)?
+        .into_iter()
+        .find(|id| !skip.contains(id))
+    {
+        return Ok(Some(Step::Campaign(id)));
     }
     Ok(match next_ticket(store, skip)? {
         Some(id) => Some(step_of(&store.ticket(id)?)),
