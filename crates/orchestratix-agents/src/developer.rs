@@ -229,7 +229,10 @@ async fn develop<E: Engine>(
     // En TDD, le testeur a déjà poussé les tests sur la branche du ticket :
     // le développeur y ajoute le code et ouvre la PR.
     let tests_branch = match (&existing_pr, &ticket.branch) {
-        (None, Some(b)) => forge.branch_head(repo, b).await?.map(|sha| (b.clone(), sha)),
+        (None, Some(b)) => forge
+            .branch_head(repo, b)
+            .await?
+            .map(|sha| (b.clone(), sha)),
         _ => None,
     };
     let info = forge.repository(repo).await?;

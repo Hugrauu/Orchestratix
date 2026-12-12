@@ -195,7 +195,11 @@ pub async fn write_tests<E: Engine>(
             store.add_note(id, &format!("Testeur : tests impossibles ({e})"))?;
             if matches!(e, TesterError::Rejected(_)) && ticket.status() != TicketStatus::New {
                 if ticket.status() == TicketStatus::Planned {
-                    store.transition(&mut ticket, TicketStatus::InProgress, "Testeur au travail")?;
+                    store.transition(
+                        &mut ticket,
+                        TicketStatus::InProgress,
+                        "Testeur au travail",
+                    )?;
                 }
                 store.transition(
                     &mut ticket,
@@ -575,7 +579,9 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/api/v1/repos/hugo/jeu/branches/orchestratix/ticket-1-1"))
+            .and(path(
+                "/api/v1/repos/hugo/jeu/branches/orchestratix/ticket-1-1",
+            ))
             .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "absente"})))
             .mount(&server)
             .await;
