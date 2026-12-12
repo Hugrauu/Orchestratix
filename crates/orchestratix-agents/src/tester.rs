@@ -235,9 +235,14 @@ async fn write<E: Engine>(
         config.max_context_chars,
     )
     .await?;
+    let requirements: Vec<orchestratix_core::Requirement> = store
+        .ticket_requirements(ticket.id)?
+        .into_iter()
+        .map(|r| store.requirement(r))
+        .collect::<Result<_, _>>()?;
     let messages = vec![
         ChatMessage::system(system_prompt(config.max_test_files)),
-        ChatMessage::user(tester_prompt(ticket, &context)),
+        ChatMessage::user(tester_prompt(ticket, &requirements, &context)),
     ];
     let answer = llm::ask(
         queue,
@@ -406,7 +411,11 @@ qui existe déjà dans le dépôt. Garde peu de tests, courts et indépendants.
     )
 }
 
-fn tester_prompt(ticket: &Ticket, context: &str) -> String {
+fn tester_prompt(
+    ticket: &Ticket,
+    requirements: &[orchestratix_core::Requirement],
+    context: &str,
+) -> String {
     let mut s = format!("# Ticket {} : {}\n\n", ticket.id, ticket.title);
     if !ticket.description.is_empty() {
         s.push_str(&ticket.description);
@@ -416,6 +425,21 @@ fn tester_prompt(ticket: &Ticket, context: &str) -> String {
         s.push_str("Critères d'acceptation à tester :\n");
         for c in &ticket.acceptance_criteria {
             s.push_str(&format!("- {c}\n"));
+        }
+        s.push('\n');
+    }
+    if !requirements.is_empty() {
+        // Traçabilité : l'équipe de test retrouve les tests de chaque
+        // exigence par ce commentaire.
+        s.push_str(
+            "Exigences servies : au-dessus de chaque fonction de test, mets un commentaire qui \
+cite l'exigence vérifiée, par exemple « # EXG-001 ».\n",
+        );
+        for r in requirements {
+            s.push_str(&format!(
+                "- {} {} (critère : {})\n",
+                r.id, r.statement, r.criterion
+            ));
         }
         s.push('\n');
     }
