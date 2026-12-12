@@ -46,11 +46,40 @@ Choix de conception :
 - **Cœur indépendant** : `orchestratix-core` ne connaît ni Ollama, ni Forgejo, ni l'interface. Tout le reste s'appuie sur lui.
 - **Identifiants en anglais, textes en français** : le code suit les conventions Rust, les messages et la documentation sont en français.
 
-## Prérequis
+## Installation en une commande
+
+Sur Ubuntu 26.04, depuis la racine du dépôt :
+
+```sh
+./installer.sh
+```
+
+Le script vérifie et installe ce qui manque, puis déploie tout. On peut le relancer sans risque : il saute ce qui est déjà fait.
+
+1. Paquets système (`build-essential`, `git`, `curl`, `python3`, Docker et `docker compose`) ; vous êtes ajouté au groupe `docker`.
+2. Rust avec rustup, si `cargo` est absent, puis compilation et installation de `orchestratix` dans `~/.local/bin`.
+3. Ollama (script officiel), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement de `qwen2.5-coder:7b`.
+4. Forgejo 15 (version à support long) et son exécuteur de CI, dans Docker (`deploy/forgejo/compose.yml`), sur http://127.0.0.1:3000 uniquement.
+5. Deux comptes Forgejo : le vôtre (administrateur) et `relecteur`, avec leurs jetons. Les mots de passe sont dans `~/.config/orchestratix/forgejo-mots-de-passe`.
+6. Un dépôt privé `<vous>/jeu` avec un projet Godot 4 vide et le workflow de tests GUT, prêt pour les agents.
+7. Les variables `ORCHESTRATIX_*` dans `~/.config/orchestratix/env`, chargé par `~/.bashrc`.
+
+Options : `--utilisateur NOM`, `--depot NOM`, `--modele NOM`, `--sans-ollama`, `--sans-modele`, `--sans-forgejo` (voir `./installer.sh --aide`). Ensuite, dans un nouveau terminal :
+
+```sh
+orchestratix objectif "Un pong à deux joueurs avec un score" --depot hugo/jeu
+orchestratix equipe
+```
+
+Pour arrêter ou relancer la forge : `docker compose -f deploy/forgejo/compose.yml stop` (ou `start`). Les données de Forgejo sont dans le volume Docker `orchestratix_forgejo-data`.
+
+L'exécuteur de CI a accès au Docker de la machine pour lancer les conteneurs des tests : c'est l'équivalent d'un accès administrateur, acceptable sur une machine personnelle qui ne fait tourner que vos propres dépôts.
+
+## Prérequis (installation à la main)
 
 - Ubuntu 26.04 (seule cible visée).
 - Rust stable via [rustup](https://rustup.rs) ; la version est fixée par `rust-toolchain.toml` (version minimale : 1.89, édition 2024).
-- [Ollama](https://ollama.com) en local, avec au moins un modèle (par exemple `ollama pull qwen2.5-coder:7b`). 
+- [Ollama](https://ollama.com) en local, avec au moins un modèle (par exemple `ollama pull qwen2.5-coder:7b`).
 - [Forgejo](https://forgejo.org) en local pour faire travailler les agents (voir plus bas).
 
 ```sh
@@ -116,7 +145,7 @@ orchestratix cycle 1
 
 Le testeur n'exécute jamais de code lui-même : il écrit des tests GUT dans `test/` (il ne peut pas toucher au code du jeu), les pousse sur la pull request, et c'est la CI de Forgejo qui lance Godot sans écran, dans un conteneur. Il faut donc, une fois par dépôt :
 
-1. Installer un exécuteur [Forgejo Actions](https://forgejo.org/docs/latest/admin/actions/) (`forgejo-runner`) avec l'étiquette `docker`, et activer Actions sur le dépôt.
+1. Installer un exécuteur [Forgejo Actions](https://forgejo.org/docs/latest/admin/actions/) (`forgejo-runner`) avec l'étiquette `docker`, et activer Actions sur le dépôt (`installer.sh` le fait).
 2. Lancer `orchestratix depot preparer hugo/jeu` : une pull request ajoute `.forgejo/workflows/tests-godot.yml` (Godot 4.7.2 et GUT 9.7.1, versions modifiables en tête du fichier) et un test d'exemple. Fusionnez-la.
 
 Ensuite :
