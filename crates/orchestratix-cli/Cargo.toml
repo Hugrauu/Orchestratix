@@ -21,7 +21,7 @@ orchestratix-forgejo.workspace = true
 orchestratix-agents.workspace = true
 orchestratix-view.workspace = true
 clap.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tracing-subscriber.workspace = true
 
 [lints]

@@ -43,10 +43,12 @@ pub enum StoreError {
 
 mod activity;
 mod links;
+mod orders;
 mod questions;
 mod releases;
 mod requirements;
 pub use activity::{Activity, Busy, FeedItem, TeamStatus};
+pub use orders::{Order, OrderKind, OrderStatus};
 pub use questions::{Framing, Question, QuestionId};
 pub use releases::Release;
 pub use requirements::{NewRequirement, NewVerification};
@@ -89,7 +91,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -325,6 +327,25 @@ impl Store {
                     tokens_per_second REAL
                 );
                 PRAGMA user_version = 12;
+                COMMIT;"
+            ))?;
+        }
+        if version < 13 {
+            conn.execute_batch(&format!(
+                "BEGIN;
+                CREATE TABLE orders (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind       TEXT NOT NULL,
+                    ticket_id  INTEGER,
+                    repository TEXT,
+                    label      TEXT NOT NULL,
+                    status     TEXT NOT NULL,
+                    note       TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT ({NOW})
+                );
+                ALTER TABLE team_status ADD COLUMN energy_wh REAL;
+                ALTER TABLE team_status ADD COLUMN total_energy_wh REAL;
+                PRAGMA user_version = 13;
                 COMMIT;"
             ))?;
         }
