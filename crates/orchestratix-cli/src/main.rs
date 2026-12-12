@@ -269,6 +269,9 @@ enum TicketCommand {
         /// Exigences servies par le ticket, séparées par des virgules (EXG-1,EXG-4).
         #[arg(short, long, value_delimiter = ',')]
         exigences: Vec<orchestratix_core::RequirementId>,
+        /// Anomalie : traitée avant les nouvelles tâches de même priorité.
+        #[arg(long)]
+        anomalie: bool,
     },
     /// Liste les tickets.
     Liste,
@@ -326,6 +329,9 @@ struct TeamArgs {
     /// Modèle du chef de projet (par défaut celui du développeur).
     #[arg(long, env = "ORCHESTRATIX_MODELE_CHEF")]
     modele_chef: Option<String>,
+    /// Modèle du responsable dev (par défaut celui du chef de projet).
+    #[arg(long, env = "ORCHESTRATIX_MODELE_RESPONSABLE_DEV")]
+    modele_responsable_dev: Option<String>,
     /// Fenêtre de contexte, en tokens.
     #[arg(long, default_value_t = 16_384)]
     contexte: u32,
@@ -360,6 +366,14 @@ impl TeamArgs {
             context_tokens: self.contexte,
             ..Default::default()
         }
+    }
+
+    fn dev_lead(&self) -> ManagerConfig {
+        let mut config = self.manager();
+        if let Some(m) = &self.modele_responsable_dev {
+            config.model = m.clone();
+        }
+        config
     }
 
     fn reviewer(&self) -> ReviewerConfig {
@@ -416,6 +430,14 @@ struct ForgeArgs {
     /// tickets (par défaut le jeton principal).
     #[arg(long, env = "ORCHESTRATIX_FORGEJO_TOKEN_CHEF", hide_env_values = true)]
     jeton_chef: Option<String>,
+    /// Jeton du compte Forgejo du responsable dev, qui écrit la note
+    /// d'architecture (par défaut le jeton principal).
+    #[arg(
+        long,
+        env = "ORCHESTRATIX_FORGEJO_TOKEN_RESPONSABLE_DEV",
+        hide_env_values = true
+    )]
+    jeton_responsable_dev: Option<String>,
     /// Jeton du compte Forgejo de l'agent de ménage (par défaut le jeton
     /// principal).
     #[arg(
@@ -433,6 +455,7 @@ struct Accounts {
     tester: ForgejoClient,
     integrator: ForgejoClient,
     manager: ForgejoClient,
+    dev_lead: ForgejoClient,
     janitor: ForgejoClient,
 }
 
@@ -476,6 +499,11 @@ impl ForgeArgs {
     fn show_accounts(&self) {
         let agents = [
             ("chef de projet", &self.jeton_chef, "CHEF"),
+            (
+                "responsable dev",
+                &self.jeton_responsable_dev,
+                "RESPONSABLE_DEV",
+            ),
             ("testeur", &self.jeton_testeur, "TESTEUR"),
             ("développeur", &self.jeton_developpeur, "DEVELOPPEUR"),
             ("relecteur", &self.jeton_relecteur, "RELECTEUR"),
@@ -513,6 +541,7 @@ Ouvrez un nouveau terminal après ./installer.sh, ou « source ~/.config/orchest
             tester: self.agent_client(&self.jeton_testeur)?,
             integrator: self.agent_client(&self.jeton_integrateur)?,
             manager: self.agent_client(&self.jeton_chef)?,
+            dev_lead: self.agent_client(&self.jeton_responsable_dev)?,
             janitor: self.agent_client(&self.jeton_menage)?,
         })
     }
@@ -841,6 +870,7 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
             criteres,
             priorite,
             exigences,
+            anomalie,
         } => {
             if RepoRef::parse(&depot).is_none() {
                 return Err(
@@ -853,6 +883,7 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
                 acceptance_criteria: criteres,
                 priority: priorite.into(),
                 repository: Some(depot.clone()),
+                anomaly: anomalie,
                 ..Default::default()
             })?;
             for r in &exigences {
@@ -875,8 +906,12 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
                     .pull_request
                     .map(|n| format!("PR {n}"))
                     .unwrap_or_default();
-                let kind = if t.goal {
+                let kind = if t.goal && t.parent.is_some() {
+                    "global".to_string()
+                } else if t.goal {
                     "objectif".to_string()
+                } else if t.anomaly {
+                    "anomalie".to_string()
                 } else {
                     t.parent.map(|p| format!("↳ {p}")).unwrap_or_default()
                 };
@@ -1020,6 +1055,7 @@ struct Crew<'a, E: orchestratix_core::Engine> {
     reviewer: ReviewerConfig,
     tester: TesterConfig,
     manager: ManagerConfig,
+    dev_lead: ManagerConfig,
 }
 
 async fn run_agents(
@@ -1043,6 +1079,7 @@ async fn run_agents(
             reviewer: team.reviewer(),
             tester: team.tester(),
             manager: team.manager(),
+            dev_lead: team.dev_lead(),
         };
         let result = match mode {
             Mode::Develop => develop(&crew, store, id).await,
@@ -1124,19 +1161,17 @@ async fn plan<E: orchestratix_core::Engine>(
     store: &mut Store,
     id: TicketId,
 ) -> Result {
-    eprintln!(
-        "Le chef de projet ({}) découpe l'objectif {id}…",
-        crew.manager.model
-    );
-    let plan = orchestratix_agents::manager::plan_goal(
-        crew.queue,
-        &crew.forge.manager,
-        store,
-        id,
-        &crew.manager,
-    )
-    .await?;
-    println!("Chef de projet : {}", plan.summary);
+    // Un ticket global (issu du cadrage) revient au responsable dev.
+    let global = store.ticket(id)?.parent.is_some();
+    let (who, config, forge) = if global {
+        ("Responsable dev", &crew.dev_lead, &crew.forge.dev_lead)
+    } else {
+        ("Chef de projet", &crew.manager, &crew.forge.manager)
+    };
+    eprintln!("{who} ({}) : découpage de {id}…", config.model);
+    let plan =
+        orchestratix_agents::manager::plan_goal(crew.queue, forge, store, id, config).await?;
+    println!("{who} : {}", plan.summary);
     print_tickets(store, &plan.tickets)?;
     eprintln!(
         "  [{} tokens lus, {} générés]",
@@ -1238,7 +1273,10 @@ async fn run_team<E: orchestratix_core::Engine>(
             break;
         };
         if let Some(id) = step.ticket() {
-            let is_task = !matches!(step, Step::Plan(_) | Step::Frame(_) | Step::Unblock(_));
+            let is_task = !matches!(
+                step,
+                Step::Plan(_) | Step::Split(_) | Step::Frame(_) | Step::Unblock(_)
+            );
             if is_task && !started.contains(&id) && limit.is_some_and(|l| started.len() >= l) {
                 println!("Limite de {} ticket(s) atteinte.", started.len());
                 break;
@@ -1273,7 +1311,7 @@ async fn run_team<E: orchestratix_core::Engine>(
                 Ok(())
             }
             Step::Unblock(id) => unblock(crew, store, *id).await.map(|_| ()),
-            Step::Plan(id) => plan(crew, store, *id).await,
+            Step::Plan(id) | Step::Split(id) => plan(crew, store, *id).await,
             Step::Frame(id) => frame(crew, store, *id).await.map(|_| ()),
             Step::WriteTests(id) => write_tests(crew, store, *id).await,
             Step::Develop(id) => develop(crew, store, *id).await,
@@ -1301,7 +1339,7 @@ async fn run_team<E: orchestratix_core::Engine>(
                 failures = 0;
                 // Ticket bloqué qui attend Hugo, ou objectif impossible à
                 // découper : le chef de projet ne le reprend pas en boucle.
-                if matches!(step, Step::Unblock(_) | Step::Plan(_))
+                if matches!(step, Step::Unblock(_) | Step::Plan(_) | Step::Split(_))
                     && matches!(after.status(), TicketStatus::Blocked)
                 {
                     skip.insert(id);
@@ -1311,7 +1349,7 @@ async fn run_team<E: orchestratix_core::Engine>(
             Err(e) if after.status() == TicketStatus::Blocked => {
                 failures = 0;
                 eprintln!("Ticket {id} bloqué : {e}");
-                if matches!(step, Step::Unblock(_) | Step::Plan(_)) {
+                if matches!(step, Step::Unblock(_) | Step::Plan(_) | Step::Split(_)) {
                     skip.insert(id);
                 }
             }

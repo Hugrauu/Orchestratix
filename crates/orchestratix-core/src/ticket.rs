@@ -185,6 +185,9 @@ pub struct Ticket {
     pub goal: bool,
     /// Numéro du ticket miroir dans Forgejo.
     pub issue: Option<u64>,
+    /// Anomalie remontée par les tests : le responsable dev la traite avant
+    /// les nouvelles tâches de même priorité.
+    pub anomaly: bool,
     status: TicketStatus,
     history: Vec<TicketStatus>,
 }
@@ -213,6 +216,7 @@ impl Ticket {
             review_rejections: 0,
             goal: false,
             issue: None,
+            anomaly: false,
             status: TicketStatus::New,
             history: vec![TicketStatus::New],
         }
