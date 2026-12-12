@@ -183,6 +183,8 @@ pub struct Ticket {
     /// Objectif déposé par Hugo : le chef de projet le découpe en tickets, il
     /// n'est jamais confié directement au développeur.
     pub goal: bool,
+    /// Numéro du ticket miroir dans Forgejo.
+    pub issue: Option<u64>,
     status: TicketStatus,
     history: Vec<TicketStatus>,
 }
@@ -210,6 +212,7 @@ impl Ticket {
             tested_commit: None,
             review_rejections: 0,
             goal: false,
+            issue: None,
             status: TicketStatus::New,
             history: vec![TicketStatus::New],
         }

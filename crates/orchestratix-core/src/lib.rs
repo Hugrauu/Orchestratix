@@ -10,5 +10,5 @@ pub mod engine;
 pub mod ticket;
 
 pub use agent::{AgentId, AgentProfile, Role};
-pub use engine::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine};
+pub use engine::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason};
 pub use ticket::{Priority, Ticket, TicketId, TicketStatus, TransitionError};

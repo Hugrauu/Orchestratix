@@ -341,6 +341,10 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
         .await?;
 
     let mut body = format!("{summary}\n\n## Ticket {}\n\n", ticket.id);
+    if let Some(issue) = ticket.issue {
+        // Mot-clé reconnu par Forgejo : la fusion fermera le ticket miroir.
+        body.push_str(&format!("Closes #{issue}\n\n"));
+    }
     if !ticket.description.is_empty() {
         body.push_str(&ticket.description);
         body.push_str("\n\n");
@@ -656,6 +660,7 @@ mod tests {
                 prompt_tokens: 100,
                 completion_tokens: 10,
                 duration: Duration::ZERO,
+                stop: Default::default(),
             })
         }
         async fn unload(&self, _: &str) -> Result<(), Exhausted> {

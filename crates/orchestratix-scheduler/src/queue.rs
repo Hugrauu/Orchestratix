@@ -241,6 +241,7 @@ mod tests {
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 duration: Duration::ZERO,
+                stop: Default::default(),
             })
         }
 

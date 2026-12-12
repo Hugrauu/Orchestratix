@@ -52,6 +52,8 @@ pub struct NewTicket {
 /// Entrée du journal d'un ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketEvent {
+    /// Identifiant, croissant dans le temps.
+    pub id: i64,
     /// Date (UTC, ISO 8601).
     pub at: String,
     /// Nouvel état, si l'entrée est un changement d'état.
@@ -61,7 +63,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -146,6 +148,15 @@ impl Store {
                 COMMIT;",
             )?;
         }
+        if version < 5 {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE tickets ADD COLUMN issue INTEGER;
+                ALTER TABLE tickets ADD COLUMN synced_event INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 5;
+                COMMIT;",
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -207,6 +218,27 @@ impl Store {
         Ok(out)
     }
 
+    /// Dernière entrée du journal déjà publiée dans Forgejo (0 si aucune).
+    pub fn synced_event(&self, id: TicketId) -> Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT synced_event FROM tickets WHERE id = ?1",
+                [id.0 as i64],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound(id))
+    }
+
+    /// Retient la dernière entrée du journal publiée dans Forgejo.
+    pub fn set_synced_event(&mut self, id: TicketId, event: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tickets SET synced_event = ?2 WHERE id = ?1",
+            params![id.0 as i64, event],
+        )?;
+        Ok(())
+    }
+
     /// Sous-tickets directs d'un ticket, dans l'ordre de création.
     pub fn children(&self, id: TicketId) -> Result<Vec<Ticket>> {
         let ids: Vec<i64> = self
@@ -226,7 +258,8 @@ impl Store {
             &format!(
                 "UPDATE tickets SET title = ?2, description = ?3, acceptance_criteria = ?4,
                     priority = ?5, assignee = ?6, parent = ?7, repository = ?8, branch = ?9,
-                    pull_request = ?10, review_feedback = ?11, approved_commit = ?12, tested_commit = ?13, updated_at = {NOW}
+                    pull_request = ?10, review_feedback = ?11, approved_commit = ?12, tested_commit = ?13,
+                    issue = ?14, updated_at = {NOW}
                  WHERE id = ?1"
             ),
             params![
@@ -243,6 +276,7 @@ impl Store {
                 ticket.review_feedback,
                 ticket.approved_commit,
                 ticket.tested_commit,
+                ticket.issue.map(|n| n as i64),
             ],
         )?;
         if changed == 0 {
@@ -302,19 +336,21 @@ impl Store {
     /// Journal d'un ticket, du plus ancien au plus récent.
     pub fn events(&self, id: TicketId) -> Result<Vec<TicketEvent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT at, status, note FROM ticket_events WHERE ticket_id = ?1 ORDER BY id",
+            "SELECT at, status, note, id FROM ticket_events WHERE ticket_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([id.0 as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (at, status, note) = row?;
+            let (at, status, note, id) = row?;
             out.push(TicketEvent {
+                id,
                 at,
                 status: status.as_deref().map(parse_status).transpose()?,
                 note,
@@ -354,6 +390,7 @@ fn read_ticket(r: &Row<'_>) -> rusqlite::Result<Result<Ticket>> {
     t.approved_commit = r.get("approved_commit")?;
     t.tested_commit = r.get("tested_commit")?;
     t.goal = r.get("goal")?;
+    t.issue = r.get::<_, Option<i64>>("issue")?.map(|n| n as u64);
     Ok((|| {
         t.acceptance_criteria = serde_json::from_str(&criteria)
             .map_err(|e| StoreError::Corrupt(format!("critères du ticket {id} : {e}")))?;

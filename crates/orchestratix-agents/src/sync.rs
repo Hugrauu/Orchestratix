@@ -1,0 +1,457 @@
+//! Miroir des tickets dans Forgejo.
+//!
+//! La base d'Orchestratix reste la référence pour l'état fin des tickets, le
+//! journal et les métriques ; Forgejo en montre une copie qu'Hugo peut suivre
+//! et piloter :
+//!
+//! - chaque ticket devient un ticket Forgejo, avec son état en étiquette
+//!   exclusive (`état/En cours`…), ses critères en cases à cocher, les liens
+//!   vers l'objectif, les sous-tickets et la pull request ;
+//! - le journal est publié en commentaires, par lots, au fil des
+//!   synchronisations ;
+//! - un ticket ouvert dans Forgejo par quelqu'un d'autre qu'Orchestratix est
+//!   importé : comme objectif à découper, ou comme tâche directe s'il porte
+//!   l'étiquette `tâche` ;
+//! - fermer à la main un ticket Forgejo abandonne le ticket d'Orchestratix.
+
+use std::collections::{HashMap, HashSet};
+
+use orchestratix_core::{Priority, Ticket, TicketId, TicketStatus};
+use orchestratix_forgejo::{ForgejoClient, ForgejoError, Issue, RepoRef};
+use orchestratix_store::{NewTicket, Store, StoreError};
+use tracing::info;
+
+/// Marqueur caché placé dans le texte des tickets publiés par Orchestratix.
+const MARKER: &str = "<!-- orchestratix ticket=";
+/// Étiquette qui importe un ticket comme tâche directe plutôt que comme objectif.
+pub const TASK_LABEL: &str = "tâche";
+/// Étiquette des objectifs.
+pub const GOAL_LABEL: &str = "objectif";
+
+/// Bilan d'une synchronisation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Tickets publiés pour la première fois (ticket, numéro Forgejo).
+    pub published: Vec<(TicketId, u64)>,
+    /// Tickets importés depuis Forgejo.
+    pub imported: Vec<TicketId>,
+    /// Tickets abandonnés parce que leur ticket Forgejo a été fermé à la main.
+    pub closed_by_hand: Vec<TicketId>,
+    /// Tickets Forgejo mis à jour (état, texte ou journal).
+    pub updated: usize,
+}
+
+/// Échec de la synchronisation.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    /// Nom de dépôt invalide.
+    #[error("dépôt « {0} » invalide : attendu proprietaire/nom")]
+    Repository(String),
+    /// Erreur de stockage.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Erreur de la forge.
+    #[error(transparent)]
+    Forge(#[from] ForgejoError),
+}
+
+/// Synchronise les tickets d'un dépôt dans les deux sens.
+pub async fn sync_repository(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    repository: &str,
+) -> Result<SyncReport, SyncError> {
+    let repo =
+        RepoRef::parse(repository).ok_or_else(|| SyncError::Repository(repository.into()))?;
+    let labels = ensure_labels(forge, &repo).await?;
+    let issues: HashMap<u64, Issue> = forge
+        .issues(&repo, true)
+        .await?
+        .into_iter()
+        .map(|i| (i.number, i))
+        .collect();
+    let mut report = SyncReport::default();
+
+    // 1. Import des tickets ouverts par Hugo (ou un autre compte).
+    let linked: HashSet<u64> = store.tickets()?.iter().filter_map(|t| t.issue).collect();
+    let mut new_issues: Vec<&Issue> = issues
+        .values()
+        .filter(|i| i.open && !i.body.contains(MARKER) && !linked.contains(&i.number))
+        .collect();
+    new_issues.sort_by_key(|i| i.number);
+    for issue in new_issues {
+        let id = import(store, repository, issue)?;
+        forge
+            .comment(
+                &repo,
+                issue.number,
+                &format!(
+                    "Pris en charge par Orchestratix : ticket {id}{}.\n\n---\nAgent chef de projet d'Orchestratix.",
+                    if issue.labels.iter().any(|l| l == TASK_LABEL) {
+                        ""
+                    } else {
+                        ", objectif à découper en tâches"
+                    }
+                ),
+            )
+            .await?;
+        report.imported.push(id);
+    }
+
+    // 2. Publication et mise à jour des tickets d'Orchestratix.
+    let tickets: Vec<Ticket> = store
+        .tickets()?
+        .into_iter()
+        .filter(|t| t.repository.as_deref() == Some(repository))
+        .collect();
+    // Les parents d'abord, pour pouvoir lier les enfants à leur numéro.
+    let mut order: Vec<&Ticket> = tickets.iter().collect();
+    order.sort_by_key(|t| t.id);
+    let mut numbers: HashMap<TicketId, u64> = tickets
+        .iter()
+        .filter_map(|t| t.issue.map(|n| (t.id, n)))
+        .collect();
+    for t in &order {
+        let mut ticket = store.ticket(t.id)?;
+        let number = match ticket.issue {
+            Some(n) => n,
+            None => {
+                let body = render(store, &ticket, &numbers)?;
+                let n = forge
+                    .create_issue(
+                        &repo,
+                        &ticket.title,
+                        &body,
+                        &wanted_labels(&ticket, &labels),
+                    )
+                    .await?;
+                ticket.issue = Some(n);
+                store.update(&ticket)?;
+                numbers.insert(ticket.id, n);
+                report.published.push((ticket.id, n));
+                info!(ticket = %ticket.id, issue = n, "ticket publié dans Forgejo");
+                n
+            }
+        };
+
+        if let Some(issue) = issues.get(&number)
+            && !issue.open
+            && !ticket.status().is_final()
+            && !merged_pull_request(forge, &repo, &ticket).await?
+        {
+            store.transition(
+                &mut ticket,
+                TicketStatus::Abandoned,
+                &format!("Ticket Forgejo n° {number} fermé à la main : ticket abandonné"),
+            )?;
+            report.closed_by_hand.push(ticket.id);
+        }
+
+        let mut changed = false;
+        let body = render(store, &ticket, &numbers)?;
+        let open = !ticket.status().is_final();
+        let wanted = wanted_labels(&ticket, &labels);
+        match issues.get(&number) {
+            Some(issue) => {
+                if issue.title != ticket.title
+                    || issue.body.trim() != body.trim()
+                    || issue.open != open
+                {
+                    forge
+                        .update_issue(&repo, number, &ticket.title, &body, open)
+                        .await?;
+                    changed = true;
+                }
+                let current: HashSet<&str> = issue.labels.iter().map(String::as_str).collect();
+                let expected: HashSet<&str> = labels
+                    .iter()
+                    .filter(|(_, id)| wanted.contains(id))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if current != expected {
+                    forge.set_issue_labels(&repo, number, &wanted).await?;
+                    changed = true;
+                }
+            }
+            None if !report.published.iter().any(|(id, _)| *id == ticket.id) => {
+                // Ticket Forgejo supprimé : on le recrée au prochain passage.
+                ticket.issue = None;
+                store.update(&ticket)?;
+                continue;
+            }
+            None => {
+                if !open {
+                    forge
+                        .update_issue(&repo, number, &ticket.title, &body, open)
+                        .await?;
+                }
+            }
+        }
+
+        // Journal : les nouvelles entrées en un seul commentaire.
+        let since = store.synced_event(ticket.id)?;
+        let events: Vec<_> = store
+            .events(ticket.id)?
+            .into_iter()
+            .filter(|e| e.id > since && !e.note.is_empty())
+            .collect();
+        if let Some(last) = events.last().map(|e| e.id) {
+            let mut text = String::from("Journal :\n\n");
+            for e in &events {
+                let time = e.at.get(11..16).unwrap_or(&e.at);
+                let status = e.status.map(|s| format!("**{s}** — ")).unwrap_or_default();
+                text.push_str(&format!("- `{time}` {status}{}\n", one_line(&e.note)));
+            }
+            forge.comment(&repo, number, &text).await?;
+            store.set_synced_event(ticket.id, last)?;
+            changed = true;
+        }
+        if changed {
+            report.updated += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// Crée le ticket d'Orchestratix correspondant à un ticket Forgejo.
+fn import(store: &mut Store, repository: &str, issue: &Issue) -> Result<TicketId, StoreError> {
+    let task = issue.labels.iter().any(|l| l == TASK_LABEL);
+    let mut criteria = Vec::new();
+    let mut description = Vec::new();
+    for line in issue.body.lines() {
+        let trimmed = line.trim_start();
+        match trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("- [x] "))
+        {
+            Some(c) if !c.trim().is_empty() => criteria.push(c.trim().to_string()),
+            _ => description.push(line),
+        }
+    }
+    let description = description.join("\n").trim().to_string();
+    let priority = if issue
+        .labels
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case("urgent"))
+    {
+        Priority::Urgent
+    } else {
+        Priority::Normal
+    };
+    let mut ticket = store.create_ticket(NewTicket {
+        title: issue.title.trim().to_string(),
+        description: if task || !description.is_empty() {
+            description
+        } else {
+            issue.title.trim().to_string()
+        },
+        acceptance_criteria: criteria,
+        priority,
+        repository: Some(repository.to_string()),
+        parent: None,
+        goal: !task,
+    })?;
+    ticket.issue = Some(issue.number);
+    store.update(&ticket)?;
+    let who = if issue.author.is_empty() {
+        String::new()
+    } else {
+        format!(", ouvert par {}", issue.author)
+    };
+    let what = if task { "tâche" } else { "objectif" };
+    store.transition(
+        &mut ticket,
+        TicketStatus::Planned,
+        &format!(
+            "Importé du ticket Forgejo n° {}{who} ({what})",
+            issue.number
+        ),
+    )?;
+    info!(ticket = %ticket.id, issue = issue.number, "ticket importé de Forgejo");
+    Ok(ticket.id)
+}
+
+/// Vrai si la PR du ticket a été fusionnée (Forgejo ferme alors le ticket
+/// lié : ce n'est pas un abandon).
+async fn merged_pull_request(
+    forge: &ForgejoClient,
+    repo: &RepoRef,
+    ticket: &Ticket,
+) -> Result<bool, ForgejoError> {
+    match ticket.pull_request {
+        Some(n) => Ok(forge.pull_request(repo, n).await?.merged),
+        None => Ok(false),
+    }
+}
+
+/// Texte du ticket Forgejo.
+fn render(
+    store: &Store,
+    ticket: &Ticket,
+    numbers: &HashMap<TicketId, u64>,
+) -> Result<String, StoreError> {
+    let mut s = String::new();
+    if !ticket.description.trim().is_empty() && ticket.description.trim() != ticket.title.trim() {
+        s.push_str(ticket.description.trim());
+        s.push_str("\n\n");
+    }
+    if !ticket.acceptance_criteria.is_empty() {
+        s.push_str("**Critères d'acceptation**\n\n");
+        let done = ticket.status() == TicketStatus::Done;
+        for c in &ticket.acceptance_criteria {
+            s.push_str(&format!("- [{}] {c}\n", if done { "x" } else { " " }));
+        }
+        s.push('\n');
+    }
+    let link = |id: TicketId| match numbers.get(&id) {
+        Some(n) => format!("#{n}"),
+        None => format!("ticket {id}"),
+    };
+    if let Some(p) = ticket.parent {
+        let parent = store.ticket(p)?;
+        let what = if parent.goal {
+            "Objectif"
+        } else {
+            "Issu du redécoupage de"
+        };
+        s.push_str(&format!("**{what}** : {}\n\n", link(p)));
+    }
+    let children = store.children(ticket.id)?;
+    if !children.is_empty() {
+        let list: Vec<String> = children.iter().map(|c| link(c.id)).collect();
+        s.push_str(&format!("**Tickets** : {}\n\n", list.join(", ")));
+    }
+    if let Some(pr) = ticket.pull_request {
+        s.push_str(&format!("**Pull request** : #{pr}\n\n"));
+    }
+    s.push_str(&format!(
+        "---\nTicket {} d'Orchestratix, priorité {}. Le journal est publié en commentaires. \
+Fermez ce ticket pour l'abandonner.\n{MARKER}{} -->",
+        ticket.id, ticket.priority, ticket.id.0
+    ));
+    Ok(s)
+}
+
+fn one_line(note: &str) -> String {
+    let first = note.lines().next().unwrap_or_default();
+    if first.chars().count() > 300 {
+        let mut s: String = first.chars().take(299).collect();
+        s.push('…');
+        s
+    } else {
+        first.to_string()
+    }
+}
+
+/// Étiquettes voulues pour un ticket.
+fn wanted_labels(ticket: &Ticket, labels: &[(String, u64)]) -> Vec<u64> {
+    let status = status_label(ticket.status());
+    labels
+        .iter()
+        .filter(|(name, _)| *name == status || (ticket.goal && name == GOAL_LABEL))
+        .map(|(_, id)| *id)
+        .collect()
+}
+
+fn status_label(status: TicketStatus) -> String {
+    format!("état/{}", status.label())
+}
+
+/// Crée les étiquettes d'Orchestratix qui manquent dans le dépôt.
+async fn ensure_labels(
+    forge: &ForgejoClient,
+    repo: &RepoRef,
+) -> Result<Vec<(String, u64)>, ForgejoError> {
+    let existing = forge.labels(repo).await?;
+    let mut wanted: Vec<(String, &str, &str, bool)> = TicketStatus::ALL
+        .iter()
+        .map(|s| {
+            let color = match s {
+                TicketStatus::New => "#c2e0c6",
+                TicketStatus::Planned => "#bfd4f2",
+                TicketStatus::InProgress => "#fbca04",
+                TicketStatus::Blocked => "#d93f0b",
+                TicketStatus::InReview => "#5319e7",
+                TicketStatus::Done => "#0e8a16",
+                TicketStatus::Abandoned => "#cccccc",
+            };
+            (
+                status_label(*s),
+                color,
+                "État du ticket dans Orchestratix",
+                true,
+            )
+        })
+        .collect();
+    wanted.push((
+        GOAL_LABEL.into(),
+        "#1d76db",
+        "Objectif découpé en tickets par le chef de projet",
+        false,
+    ));
+    wanted.push((
+        TASK_LABEL.into(),
+        "#006b75",
+        "À importer comme tâche directe, sans découpage",
+        false,
+    ));
+    let mut out = Vec::new();
+    for (name, color, description, exclusive) in wanted {
+        let id = match existing.iter().find(|l| l.name == name) {
+            Some(l) => l.id,
+            None => {
+                forge
+                    .create_label(repo, &name, color, description, exclusive)
+                    .await?
+                    .id
+            }
+        };
+        out.push((name, id));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imported_issue_keeps_checklist_as_criteria() {
+        let mut store = Store::open_in_memory().unwrap();
+        let issue = Issue {
+            number: 12,
+            title: "Ajouter un menu".into(),
+            body: "Un menu au lancement.\n\n- [ ] Un bouton Jouer\n- [x] Un bouton Quitter\n"
+                .into(),
+            open: true,
+            labels: vec![TASK_LABEL.into()],
+            author: "hugo".into(),
+        };
+        let id = import(&mut store, "hugo/jeu", &issue).unwrap();
+        let t = store.ticket(id).unwrap();
+        assert!(!t.goal);
+        assert_eq!(t.issue, Some(12));
+        assert_eq!(t.status(), TicketStatus::Planned);
+        assert_eq!(t.description, "Un menu au lancement.");
+        assert_eq!(
+            t.acceptance_criteria,
+            ["Un bouton Jouer", "Un bouton Quitter"]
+        );
+
+        let goal = Issue {
+            number: 13,
+            labels: vec![],
+            body: String::new(),
+            title: "Un pong".into(),
+            ..issue
+        };
+        let id = import(&mut store, "hugo/jeu", &goal).unwrap();
+        let g = store.ticket(id).unwrap();
+        assert!(g.goal);
+        assert_eq!(g.description, "Un pong");
+
+        let numbers = HashMap::from([(g.id, 13)]);
+        let body = render(&store, &g, &numbers).unwrap();
+        assert!(body.contains(MARKER));
+    }
+}

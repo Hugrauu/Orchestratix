@@ -365,8 +365,15 @@ pub async fn resolve_blocked<E: Engine>(
         }
     }
 
+    // Réponses coupées (trop longues ou en boucle) : le même ticket, même
+    // réécrit, échouerait encore ; seul un découpage réduit le travail.
+    let too_long = events
+        .iter()
+        .rev()
+        .take(12)
+        .any(|e| e.note.contains(llm::CUT_ANSWER));
     let mut allowed = Vec::new();
-    if can_restart {
+    if can_restart && !(too_long && !from_split) {
         allowed.push("retry");
     }
     if !from_split {
@@ -402,6 +409,12 @@ pub async fn resolve_blocked<E: Engine>(
             "# Derniers retours au développeur\n\n{}\n\n",
             cut(f, 4_000)
         ));
+    }
+    if too_long {
+        prompt.push_str(
+            "Attention : les réponses du développeur ont été coupées (trop longues ou en boucle). \
+Le travail demandé doit être nettement plus petit : moins de fichiers, des fichiers plus courts.\n\n",
+        );
     }
     prompt.push_str("# Journal du ticket (fin)\n\n");
     let skip = events.len().saturating_sub(15);
@@ -922,6 +935,7 @@ mod tests {
                 prompt_tokens: 100,
                 completion_tokens: 10,
                 duration: Duration::ZERO,
+                stop: Default::default(),
             })
         }
         async fn unload(&self, _: &str) -> Result<(), Exhausted> {
@@ -1214,6 +1228,34 @@ mod tests {
         assert_eq!(next_ticket(&store, &HashSet::new()).unwrap(), Some(into[0]));
         let skip: HashSet<_> = into.iter().copied().collect();
         assert_eq!(next_ticket(&store, &skip).unwrap(), Some(after));
+    }
+
+    #[tokio::test]
+    async fn cut_answers_force_a_split_instead_of_a_retry() {
+        let forge = forge_mock().await;
+        mock_pr(&forge, 4, true).await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = create_goal(&mut store, "Un pong", "hugo/jeu", Priority::Normal).unwrap();
+        let id = blocked_task(&mut store, Some(goal));
+        store
+            .add_note(
+                id,
+                "Essai 2 : réponse du modèle refusée (réponse coupée à la longueur maximale (8192 tokens) : JSON illisible)",
+            )
+            .unwrap();
+        let retry = json!({"decision": "retry", "reason": "Mal posé", "tickets": [task("Tout")]})
+            .to_string();
+        let split = json!({"decision": "split", "reason": "Trop gros", "tickets": [
+            task("Raquettes"), task("Balle")
+        ]})
+        .to_string();
+        let r = with_queue(&[&retry, &split], async |q| {
+            resolve_blocked(q, &client, &mut store, id, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(r, Resolution::Split { .. }), "{r:?}");
     }
 
     #[tokio::test]
