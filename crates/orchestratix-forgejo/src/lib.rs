@@ -285,6 +285,32 @@ pub enum ReviewPosted {
     AsCommentOnOwnPull,
 }
 
+/// Ticket (issue) Forgejo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    /// Numéro dans le dépôt (partagé avec les pull requests).
+    pub number: u64,
+    /// Titre.
+    pub title: String,
+    /// Texte.
+    pub body: String,
+    /// Vrai tant que le ticket est ouvert.
+    pub open: bool,
+    /// Noms des étiquettes.
+    pub labels: Vec<String>,
+    /// Compte qui l'a créé.
+    pub author: String,
+}
+
+/// Étiquette d'un dépôt.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Label {
+    /// Identifiant.
+    pub id: u64,
+    /// Nom.
+    pub name: String,
+}
+
 /// Client d'une instance Forgejo.
 #[derive(Debug, Clone)]
 pub struct ForgejoClient {
@@ -610,6 +636,145 @@ impl ForgejoClient {
             .post(self.url(repo, &format!("/pulls/{number}/update")))
             .query(&[("style", "merge")]);
         self.send_no_content(req).await
+    }
+
+    /// Tickets du dépôt (sans les pull requests), ouverts ou tous.
+    pub async fn issues(&self, repo: &RepoRef, include_closed: bool) -> Result<Vec<Issue>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            number: u64,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            body: String,
+            state: String,
+            #[serde(default)]
+            labels: Vec<Label>,
+            #[serde(default)]
+            user: Option<User>,
+        }
+        #[derive(Deserialize)]
+        struct User {
+            #[serde(default)]
+            login: String,
+        }
+        let state = if include_closed { "all" } else { "open" };
+        let mut out = Vec::new();
+        for page in 1.. {
+            let list: Vec<Raw> = self
+                .send(self.http.get(self.url(repo, "/issues")).query(&[
+                    ("state", state),
+                    ("type", "issues"),
+                    ("limit", "50"),
+                    ("page", &page.to_string()),
+                ]))
+                .await?;
+            let last = list.len() < 50;
+            out.extend(list.into_iter().map(|i| Issue {
+                number: i.number,
+                title: i.title,
+                body: i.body,
+                open: i.state == "open",
+                labels: i.labels.into_iter().map(|l| l.name).collect(),
+                author: i.user.map(|u| u.login).unwrap_or_default(),
+            }));
+            if last || page >= 40 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Crée un ticket et renvoie son numéro.
+    pub async fn create_issue(
+        &self,
+        repo: &RepoRef,
+        title: &str,
+        body: &str,
+        labels: &[u64],
+    ) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Created {
+            number: u64,
+        }
+        let created: Created = self
+            .send(
+                self.http
+                    .post(self.url(repo, "/issues"))
+                    .json(&serde_json::json!({
+                        "title": title,
+                        "body": body,
+                        "labels": labels,
+                    })),
+            )
+            .await?;
+        Ok(created.number)
+    }
+
+    /// Modifie le titre, le texte et l'état (ouvert ou fermé) d'un ticket.
+    pub async fn update_issue(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        title: &str,
+        body: &str,
+        open: bool,
+    ) -> Result<()> {
+        let req = self
+            .http
+            .patch(self.url(repo, &format!("/issues/{number}")))
+            .json(&serde_json::json!({
+                "title": title,
+                "body": body,
+                "state": if open { "open" } else { "closed" },
+            }));
+        self.send_no_content(req).await
+    }
+
+    /// Remplace les étiquettes d'un ticket.
+    pub async fn set_issue_labels(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        labels: &[u64],
+    ) -> Result<()> {
+        let req = self
+            .http
+            .put(self.url(repo, &format!("/issues/{number}/labels")))
+            .json(&serde_json::json!({ "labels": labels }));
+        self.send_no_content(req).await
+    }
+
+    /// Étiquettes du dépôt.
+    pub async fn labels(&self, repo: &RepoRef) -> Result<Vec<Label>> {
+        self.send(
+            self.http
+                .get(self.url(repo, "/labels"))
+                .query(&[("limit", "100")]),
+        )
+        .await
+    }
+
+    /// Crée une étiquette (couleur au format `#rrggbb`).
+    pub async fn create_label(
+        &self,
+        repo: &RepoRef,
+        name: &str,
+        color: &str,
+        description: &str,
+        exclusive: bool,
+    ) -> Result<Label> {
+        self.send(
+            self.http
+                .post(self.url(repo, "/labels"))
+                .json(&serde_json::json!({
+                    "name": name,
+                    "color": color,
+                    "description": description,
+                    "exclusive": exclusive,
+                })),
+        )
+        .await
     }
 
     /// Publie un commentaire sur un ticket ou une pull request.

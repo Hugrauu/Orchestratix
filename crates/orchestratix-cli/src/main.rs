@@ -139,6 +139,10 @@ enum Command {
         /// Nombre maximal de tickets à traiter (sans limite par défaut).
         #[arg(long)]
         limite: Option<usize>,
+        /// Dépôts dont importer les tickets Forgejo (en plus de ceux déjà
+        /// connus), séparés par des virgules.
+        #[arg(long = "depot", env = "ORCHESTRATIX_DEPOT", value_delimiter = ',')]
+        depots: Vec<String>,
         #[command(flatten)]
         equipe: TeamArgs,
         #[command(flatten)]
@@ -146,6 +150,17 @@ enum Command {
     },
     /// Affiche les métriques du projet.
     Metriques,
+    /// Synchronise les tickets avec Forgejo : publie ceux d'Orchestratix
+    /// (état, journal), importe ceux ouverts à la main, abandonne ceux fermés
+    /// à la main.
+    Synchroniser {
+        /// Dépôts à synchroniser en plus de ceux déjà connus, séparés par des
+        /// virgules.
+        #[arg(long = "depot", env = "ORCHESTRATIX_DEPOT", value_delimiter = ',')]
+        depots: Vec<String>,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
     /// Enchaîne développeur, relecteur, testeur et intégrateur jusqu'au ticket
     /// terminé, au blocage ou à l'escalade au chef de projet.
     Cycle {
@@ -460,6 +475,7 @@ fn main() -> ExitCode {
         ),
         Command::Equipe {
             limite,
+            depots,
             equipe,
             forge,
         } => agents(
@@ -468,8 +484,20 @@ fn main() -> ExitCode {
             &forge,
             &equipe,
             0,
-            Mode::Team { limit: limite },
+            Mode::Team {
+                limit: limite,
+                depots,
+            },
         ),
+        Command::Synchroniser { depots, forge } => open_store(cli.base).and_then(|mut store| {
+            let client = forge.client()?;
+            runtime().block_on(async {
+                if !synchronize(&client, &mut store, &depots, true).await {
+                    return Err("synchronisation incomplète".into());
+                }
+                Ok(())
+            })
+        }),
         Command::Metriques => open_store(cli.base).and_then(|store| metriques(&store)),
         Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
             let client = forge.client()?;
@@ -679,15 +707,20 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Mode {
     Develop,
     Review,
     Test,
-    Cycle { merge: bool },
+    Cycle {
+        merge: bool,
+    },
     Plan,
     Unblock,
-    Team { limit: Option<usize> },
+    Team {
+        limit: Option<usize>,
+        depots: Vec<String>,
+    },
 }
 
 fn agents(
@@ -748,7 +781,7 @@ async fn run_agents(
             Mode::Cycle { merge } => cycle(&crew, store, id, merge).await,
             Mode::Plan => plan(&crew, store, id).await,
             Mode::Unblock => unblock(&crew, store, id).await.map(|_| ()),
-            Mode::Team { limit } => run_team(&crew, store, limit).await,
+            Mode::Team { limit, depots } => run_team(&crew, store, limit, &depots).await,
         };
         // La file se ferme quand plus personne ne la tient : le travailleur
         // GPU s'arrête alors.
@@ -833,6 +866,7 @@ async fn plan<E: orchestratix_core::Engine>(
         "  [{} tokens lus, {} générés]",
         plan.prompt_tokens, plan.completion_tokens
     );
+    synchronize(&crew.forge, store, &[], false).await;
     println!("Lancez « orchestratix equipe » pour faire travailler l'équipe.");
     Ok(())
 }
@@ -897,6 +931,7 @@ async fn run_team<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
     store: &mut Store,
     limit: Option<usize>,
+    depots: &[String],
 ) -> Result {
     use orchestratix_agents::manager;
     // Un ticket qui revient trop souvent pendant une même séance est mis de
@@ -906,6 +941,8 @@ async fn run_team<E: orchestratix_core::Engine>(
     let mut skip: HashSet<TicketId> = HashSet::new();
     let mut handled = 0;
     loop {
+        // Forgejo d'abord : tickets ouverts ou fermés à la main par Hugo.
+        synchronize(&crew.forge, store, depots, false).await;
         for goal in manager::close_finished_goals(store)? {
             println!("Chef de projet : objectif {goal} atteint.");
         }
@@ -966,6 +1003,7 @@ async fn run_team<E: orchestratix_core::Engine>(
             eprintln!("Ticket {id} bloqué : {e}");
         }
     }
+    synchronize(&crew.forge, store, depots, false).await;
     let waiting: Vec<Ticket> = store
         .tickets()?
         .into_iter()
@@ -980,6 +1018,56 @@ async fn run_team<E: orchestratix_core::Engine>(
         }
     }
     Ok(())
+}
+
+/// Synchronise avec Forgejo les dépôts connus et ceux de `extra`. Une erreur
+/// est affichée sans arrêter l'équipe. Renvoie faux si un dépôt a échoué.
+async fn synchronize(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    extra: &[String],
+    verbose: bool,
+) -> bool {
+    let mut repos: Vec<String> = extra
+        .iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    match store.tickets() {
+        Ok(tickets) => repos.extend(tickets.into_iter().filter_map(|t| t.repository)),
+        Err(e) => {
+            eprintln!("Synchronisation impossible : {e}");
+            return false;
+        }
+    }
+    repos.sort();
+    repos.dedup();
+    let mut ok = true;
+    for repo in repos {
+        match orchestratix_agents::sync::sync_repository(forge, store, &repo).await {
+            Ok(r) => {
+                for id in &r.imported {
+                    println!("Forgejo ({repo}) : ticket {id} importé.");
+                }
+                for id in &r.closed_by_hand {
+                    println!("Forgejo ({repo}) : ticket {id} fermé à la main, abandonné.");
+                }
+                if verbose {
+                    println!(
+                        "Forgejo ({repo}) : {} ticket(s) publié(s), {} mis à jour, {} importé(s).",
+                        r.published.len(),
+                        r.updated,
+                        r.imported.len()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("Synchronisation de {repo} avec Forgejo impossible : {e}");
+                ok = false;
+            }
+        }
+    }
+    ok
 }
 
 /// Objectifs déposés mais pas encore découpés.

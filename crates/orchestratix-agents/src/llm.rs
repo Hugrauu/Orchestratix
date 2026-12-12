@@ -2,7 +2,7 @@
 //! vérifiée, et nouvel essai avec l'erreur si elle est refusée.
 
 use orchestratix_core::{
-    ChatMessage, ChatRequest, Engine, Priority, Ticket, TicketId, TicketStatus,
+    ChatMessage, ChatRequest, Engine, Priority, StopReason, Ticket, TicketId, TicketStatus,
 };
 use orchestratix_scheduler::GpuQueue;
 use orchestratix_store::{Store, StoreError};
@@ -42,6 +42,21 @@ pub enum AskError {
     Rejected(String),
 }
 
+/// Début de la raison d'un refus pour réponse coupée (trop longue ou en
+/// boucle), repéré dans le journal par le chef de projet.
+pub const CUT_ANSWER: &str = "réponse coupée";
+
+/// Taille maximale d'une réponse refusée renvoyée au modèle pour qu'il la
+/// corrige ; au-delà, seule l'explication du refus lui est donnée.
+const MAX_ECHOED_ANSWER: usize = 4000;
+
+/// Température d'un essai : un peu plus haute à chaque nouvel essai, pour
+/// sortir le modèle de la réponse qui vient d'échouer.
+fn retry_temperature(base: f32, attempt: u32) -> f32 {
+    let bump = 0.15 * attempt.saturating_sub(1) as f32;
+    (base + bump).min(1.0)
+}
+
 /// Pose la question et renvoie la première réponse que `parse` accepte.
 pub async fn ask<E: Engine, T>(
     queue: &GpuQueue<E>,
@@ -54,7 +69,7 @@ pub async fn ask<E: Engine, T>(
     let mut last_error = String::new();
     for attempt in 1..=ask.attempts.max(1) {
         let mut request = ChatRequest::new(ask.model, messages.clone());
-        request.temperature = Some(ask.temperature);
+        request.temperature = Some(retry_temperature(ask.temperature, attempt));
         request.context_tokens = Some(ask.context_tokens);
         request.max_tokens = Some(ask.max_tokens);
         request.json_schema = Some(ask.schema.into());
@@ -65,7 +80,23 @@ pub async fn ask<E: Engine, T>(
         prompt_tokens += response.prompt_tokens;
         completion_tokens += response.completion_tokens;
 
-        match parse(&response.message.content) {
+        let verdict = match response.stop {
+            StopReason::Repetition => Err(format!(
+                "{CUT_ANSWER} après {} tokens : le modèle répétait le même texte en boucle",
+                response.completion_tokens
+            )),
+            _ => parse(&response.message.content).map_err(|reason| {
+                if response.stop == StopReason::Length {
+                    format!(
+                        "{CUT_ANSWER} à la longueur maximale ({} tokens) : {reason}",
+                        ask.max_tokens
+                    )
+                } else {
+                    reason
+                }
+            }),
+        };
+        match verdict {
             Ok(value) => {
                 return Ok(Answer {
                     value,
@@ -81,9 +112,25 @@ pub async fn ask<E: Engine, T>(
                         &format!("Essai {attempt} : réponse du modèle refusée ({reason})"),
                     )
                     .map_err(AskError::Store)?;
-                messages.push(response.message);
+                let advice = match response.stop {
+                    StopReason::Repetition => {
+                        "Tu t'es mis à répéter le même texte en boucle. Recommence depuis le début, sans jamais recopier deux fois la même ligne, et termine le JSON dès que le travail est fait."
+                    }
+                    StopReason::Length => {
+                        "Ta réponse était beaucoup trop longue. Recommence avec moins de fichiers, des fichiers plus courts et sans commentaires inutiles, et termine le JSON."
+                    }
+                    StopReason::Done => {
+                        "Recommence en respectant exactement le format JSON demandé et les règles."
+                    }
+                };
+                // Une réponse cassée et longue remplirait le contexte et
+                // inciterait le modèle à la recopier : on ne la renvoie pas.
+                let content = &response.message.content;
+                if response.stop == StopReason::Done && content.len() <= MAX_ECHOED_ANSWER {
+                    messages.push(response.message);
+                }
                 messages.push(ChatMessage::user(format!(
-                    "Ta réponse est refusée : {reason}. Recommence en respectant exactement le format JSON demandé et les règles."
+                    "Ta réponse précédente est refusée : {reason}. {advice}"
                 )));
                 last_error = reason;
             }
