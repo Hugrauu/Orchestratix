@@ -425,6 +425,7 @@ mod tests {
                 prompt_tokens: 50,
                 completion_tokens: 5,
                 duration: Duration::ZERO,
+                stop: Default::default(),
             })
         }
         async fn unload(&self, _: &str) -> Result<(), Exhausted> {

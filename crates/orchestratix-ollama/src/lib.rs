@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use orchestratix_core::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine};
+use orchestratix_core::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason};
 use serde::{Deserialize, Serialize};
 
 /// Adresse par défaut du serveur Ollama.
@@ -209,6 +209,7 @@ impl OllamaClient {
         let mut parts = 0u32;
         let mut last_data = Instant::now();
         let mut last_progress = Instant::now();
+        let mut checked_at = 0u32;
         let done = loop {
             let limit = if parts == 0 {
                 t.first_token
@@ -225,14 +226,17 @@ impl OllamaClient {
             }
             let wait = (limit - silent).min(t.progress_every);
             // Délai écoulé sans données : on boucle pour noter la progression.
+            let mut ended = false;
             if let Ok(chunk) = tokio::time::timeout(wait, resp.chunk()).await {
-                let Some(bytes) = chunk? else {
-                    return Err(OllamaError::Stream(format!(
-                        "flux interrompu après {parts} tokens"
-                    )));
-                };
+                match chunk? {
+                    Some(bytes) => buffer.extend_from_slice(&bytes),
+                    // Fin du flux : la dernière ligne peut manquer de « \n ».
+                    None => {
+                        buffer.push(b'\n');
+                        ended = true;
+                    }
+                }
                 last_data = Instant::now();
-                buffer.extend_from_slice(&bytes);
             }
             let mut finished = None;
             while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
@@ -260,6 +264,31 @@ impl OllamaClient {
             if let Some(part) = finished {
                 break part;
             }
+            if parts >= checked_at + LOOP_CHECK_EVERY {
+                checked_at = parts;
+                if is_looping(&content) {
+                    // Couper la connexion arrête la génération chez Ollama.
+                    drop(resp);
+                    tracing::warn!(
+                        "{model} : la réponse tourne en boucle après {parts} tokens, coupée"
+                    );
+                    return Ok(ChatResponse {
+                        message: ChatMessage {
+                            role: ChatRole::Assistant,
+                            content,
+                        },
+                        prompt_tokens: 0,
+                        completion_tokens: parts,
+                        duration: started.elapsed(),
+                        stop: StopReason::Repetition,
+                    });
+                }
+            }
+            if ended {
+                return Err(OllamaError::Stream(format!(
+                    "flux interrompu après {parts} tokens"
+                )));
+            }
             if last_progress.elapsed() >= t.progress_every {
                 last_progress = Instant::now();
                 let elapsed = started.elapsed();
@@ -277,9 +306,12 @@ impl OllamaClient {
                 }
             }
         };
-        if done.done_reason.as_deref() == Some("length") {
+        let stop = if done.done_reason.as_deref() == Some("length") {
             tracing::warn!("{model} : réponse coupée à la longueur maximale ({parts} tokens)");
-        }
+            StopReason::Length
+        } else {
+            StopReason::Done
+        };
         Ok(ChatResponse {
             message: ChatMessage {
                 role: ChatRole::Assistant,
@@ -288,6 +320,7 @@ impl OllamaClient {
             prompt_tokens: done.prompt_eval_count,
             completion_tokens: done.eval_count,
             duration: Duration::from_nanos(done.total_duration),
+            stop,
         })
     }
 
@@ -307,6 +340,45 @@ impl OllamaClient {
             message,
         })
     }
+}
+
+/// Nombre de tokens entre deux recherches de boucle dans la réponse.
+const LOOP_CHECK_EVERY: u32 = 64;
+
+/// Vrai si la fin du texte montre un modèle qui répète la même chose :
+/// les 120 derniers octets reviennent au moins 6 fois dans les 4 000
+/// derniers, ou les 400 derniers ne sont que des blancs.
+fn is_looping(text: &str) -> bool {
+    const TAIL: usize = 120;
+    const WINDOW: usize = 4000;
+    const BLANKS: usize = 400;
+    let bytes = text.as_bytes();
+    if bytes.len() >= BLANKS
+        && bytes[bytes.len() - BLANKS..]
+            .iter()
+            .all(u8::is_ascii_whitespace)
+    {
+        return true;
+    }
+    if bytes.len() < TAIL * 6 {
+        return false;
+    }
+    let window = &bytes[bytes.len().saturating_sub(WINDOW)..];
+    let tail = &bytes[bytes.len() - TAIL..];
+    let mut count = 0;
+    let mut i = 0;
+    while i + TAIL <= window.len() {
+        if &window[i..i + TAIL] == tail {
+            count += 1;
+            if count >= 6 {
+                return true;
+            }
+            i += TAIL;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 impl Engine for OllamaClient {
@@ -492,7 +564,10 @@ mod tests {
 
     /// Réponse en flux, une ligne JSON par morceau, comme Ollama.
     fn ndjson(parts: &[serde_json::Value]) -> String {
-        parts.iter().map(|p| format!("{p}\n")).collect()
+        let mut s: String = parts.iter().map(|p| format!("{p}\n")).collect();
+        // La dernière ligne peut arriver sans retour à la ligne.
+        s.pop();
+        s
     }
 
     #[tokio::test]
@@ -545,6 +620,39 @@ mod tests {
         assert_eq!(resp.prompt_tokens, 12);
         assert_eq!(resp.completion_tokens, 3);
         assert_eq!(resp.duration, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn loops_are_detected_but_not_ordinary_code() {
+        let code: String = (0..200)
+            .map(|i| format!("func f{i}(x):\n\treturn x * {i}\n"))
+            .collect();
+        assert!(!is_looping(&code));
+        let looping = format!("{code}{}", "var score = 0 # point marqué\n".repeat(40));
+        assert!(is_looping(&looping));
+        assert!(is_looping(&format!("{code}{}", " ".repeat(500))));
+        assert!(!is_looping("court"));
+    }
+
+    #[tokio::test]
+    async fn looping_answer_is_cut_early() {
+        let server = MockServer::start().await;
+        let mut parts: Vec<_> = (0..400)
+            .map(|_| json!({"message": {"role": "assistant", "content": "encore et encore, "}, "done": false}))
+            .collect();
+        parts.push(
+            json!({"done": true, "eval_count": 401, "prompt_eval_count": 1, "total_duration": 1}),
+        );
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ndjson(&parts)))
+            .mount(&server)
+            .await;
+        let client = OllamaClient::new(server.uri());
+        let req = ChatRequest::new("m", vec![ChatMessage::user("?")]);
+        let resp = client.chat(&req).await.unwrap();
+        assert_eq!(resp.stop, StopReason::Repetition);
+        assert!(resp.completion_tokens < 400);
     }
 
     #[tokio::test]

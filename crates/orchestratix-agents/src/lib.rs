@@ -14,6 +14,7 @@ mod llm;
 pub mod manager;
 pub mod metrics;
 pub mod reviewer;
+pub mod sync;
 pub mod tester;
 
 pub use developer::{DeveloperConfig, DeveloperError, DeveloperOutcome, work_on_ticket};
