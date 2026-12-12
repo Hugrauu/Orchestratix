@@ -7,7 +7,8 @@
 #   ./installer.sh --aide           options
 #
 # Étapes : paquets système et Docker, Rust, compilation d'Orchestratix,
-# Ollama et le modèle, Forgejo et son exécuteur de CI (Docker), comptes,
+# l'interface graphique et son entrée dans le menu d'Ubuntu, Ollama et le
+# modèle, Forgejo et son exécuteur de CI (Docker), comptes,
 # jetons, dépôt de jeu prêt pour les agents, variables d'environnement.
 
 # Lancé avec « sh installer.sh » (dash sous Ubuntu) : on se relance sous bash.
@@ -36,6 +37,7 @@ MODELE=qwen2.5-coder:7b
 AVEC_OLLAMA=1
 AVEC_MODELE=1
 AVEC_FORGEJO=1
+AVEC_INTERFACE=1
 
 aide() {
     cat <<EOF
@@ -47,6 +49,7 @@ Usage : ./installer.sh [options]
   --sans-ollama       ne pas installer ni configurer Ollama
   --sans-modele       ne pas télécharger le modèle
   --sans-forgejo      ne pas déployer Forgejo ni l'exécuteur de CI
+  --sans-interface    ne pas installer la fenêtre orchestratix-bureau
   --aide              afficher cette aide
 EOF
 }
@@ -59,6 +62,7 @@ while [ $# -gt 0 ]; do
         --sans-ollama) AVEC_OLLAMA=0 ;;
         --sans-modele) AVEC_MODELE=0 ;;
         --sans-forgejo) AVEC_FORGEJO=0 ;;
+        --sans-interface) AVEC_INTERFACE=0 ;;
         --aide|-h|--help) aide; exit 0 ;;
         *) echo "Option inconnue : $1" >&2; aide >&2; exit 2 ;;
     esac
@@ -103,6 +107,8 @@ etape "Paquets système"
 paquets=(curl ca-certificates git build-essential pkg-config openssl python3)
 command -v docker >/dev/null || paquets+=(docker.io)
 docker compose version >/dev/null 2>&1 || paquets+=(docker-compose-v2)
+# La fenêtre : OpenGL (Mesa, dont llvmpipe pour le rendu CPU) et le clavier X11.
+[ "$AVEC_INTERFACE" = 0 ] || paquets+=(libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0)
 manquants=()
 for p in "${paquets[@]}"; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep "install ok installed" >/dev/null || manquants+=("$p")
@@ -147,8 +153,23 @@ etape "Compilation d'Orchestratix"
 (cd "$ROOT" && cargo install --quiet --locked --path crates/orchestratix-cli --root "$HOME/.local")
 info "Installé : $ORCH"
 # L'interface graphique (egui) : une fenêtre légère, à lancer quand on veut.
-(cd "$ROOT" && cargo install --quiet --locked --path crates/orchestratix-bureau --root "$HOME/.local")
-info "Installé : $BIN_DIR/orchestratix-bureau"
+if [ "$AVEC_INTERFACE" = 1 ]; then
+    (cd "$ROOT" && cargo install --quiet --locked --path crates/orchestratix-bureau --root "$HOME/.local")
+    info "Installé : $BIN_DIR/orchestratix-bureau"
+    DATA_DIR=${XDG_DATA_HOME:-$HOME/.local/share}
+    install -Dm644 "$ROOT/deploy/bureau/orchestratix.svg" \
+        "$DATA_DIR/icons/hicolor/scalable/apps/orchestratix.svg"
+    mkdir -p "$DATA_DIR/applications"
+    sed "s#@BIN_DIR@#$BIN_DIR#g" "$ROOT/deploy/bureau/orchestratix-bureau.desktop" \
+        >"$DATA_DIR/applications/orchestratix-bureau.desktop"
+    if command -v update-desktop-database >/dev/null; then
+        update-desktop-database -q "$DATA_DIR/applications" 2>/dev/null || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null; then
+        gtk-update-icon-cache -q -t "$DATA_DIR/icons/hicolor" 2>/dev/null || true
+    fi
+    info "Entrée « Orchestratix » ajoutée au menu des applications."
+fi
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) export PATH="$BIN_DIR:$PATH" ;;
@@ -360,6 +381,7 @@ cat <<EOF
     Forgejo      $FORGEJO_URL  (comptes et mots de passe : $PASSWORD_FILE)
     Dépôt        $FORGEJO_URL/$UTILISATEUR/$DEPOT
     Commande     $ORCH
+    Interface    menu des applications › Orchestratix (ou orchestratix-bureau)
 
     Ouvrez un nouveau terminal, puis par exemple :
       orchestratix modeles
