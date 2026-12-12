@@ -61,6 +61,12 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     /// Température ; `None` laisse la valeur du moteur.
     pub temperature: Option<f32>,
+    /// Taille de la fenêtre de contexte, en tokens ; `None` laisse la valeur
+    /// du moteur (souvent trop petite pour du code).
+    pub context_tokens: Option<u32>,
+    /// Schéma JSON que la réponse doit respecter (sorties structurées), sous
+    /// forme de texte JSON.
+    pub json_schema: Option<String>,
 }
 
 impl ChatRequest {
@@ -70,6 +76,8 @@ impl ChatRequest {
             model: model.into(),
             messages,
             temperature: None,
+            context_tokens: None,
+            json_schema: None,
         }
     }
 }

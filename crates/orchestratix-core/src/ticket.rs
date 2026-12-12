@@ -28,6 +28,32 @@ pub enum Priority {
     Urgent,
 }
 
+impl Priority {
+    /// Toutes les priorités, de la plus basse à la plus haute.
+    pub const ALL: [Priority; 4] = [
+        Priority::Low,
+        Priority::Normal,
+        Priority::High,
+        Priority::Urgent,
+    ];
+
+    /// Libellé en français.
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::Low => "basse",
+            Priority::Normal => "normale",
+            Priority::High => "haute",
+            Priority::Urgent => "urgente",
+        }
+    }
+}
+
+impl fmt::Display for Priority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// État d'un ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TicketStatus {
@@ -49,6 +75,17 @@ pub enum TicketStatus {
 }
 
 impl TicketStatus {
+    /// Tous les états.
+    pub const ALL: [TicketStatus; 7] = [
+        TicketStatus::New,
+        TicketStatus::Planned,
+        TicketStatus::InProgress,
+        TicketStatus::Blocked,
+        TicketStatus::InReview,
+        TicketStatus::Done,
+        TicketStatus::Abandoned,
+    ];
+
     /// Libellé en français.
     pub fn label(self) -> &'static str {
         match self {
@@ -127,6 +164,12 @@ pub struct Ticket {
     pub assignee: Option<AgentId>,
     /// Ticket parent, pour les sous-tâches.
     pub parent: Option<TicketId>,
+    /// Dépôt de la forge où le travail se fait (`proprietaire/nom`).
+    pub repository: Option<String>,
+    /// Branche de travail créée pour ce ticket.
+    pub branch: Option<String>,
+    /// Numéro de la pull request ouverte pour ce ticket.
+    pub pull_request: Option<u64>,
     /// Nombre de renvois en revue, pour l'escalade après trois retours.
     pub review_rejections: u32,
     status: TicketStatus,
@@ -148,6 +191,9 @@ impl Ticket {
             priority: Priority::default(),
             assignee: None,
             parent: None,
+            repository: None,
+            branch: None,
+            pull_request: None,
             review_rejections: 0,
             status: TicketStatus::New,
             history: vec![TicketStatus::New],
@@ -157,6 +203,15 @@ impl Ticket {
     /// État actuel.
     pub fn status(&self) -> TicketStatus {
         self.status
+    }
+
+    /// Recharge un ticket enregistré avec son état et son historique.
+    ///
+    /// Réservé au stockage : les règles de transition ne sont pas vérifiées.
+    pub fn restore(mut self, status: TicketStatus, history: Vec<TicketStatus>) -> Self {
+        self.status = status;
+        self.history = history;
+        self
     }
 
     /// États successifs du ticket, du premier au dernier.
@@ -204,7 +259,7 @@ mod tests {
 
     #[test]
     fn final_states_are_frozen() {
-        for s in ALL_STATES {
+        for s in TicketStatus::ALL {
             assert!(!Done.can_transition_to(s));
             assert!(!Abandoned.can_transition_to(s));
         }
@@ -241,11 +296,8 @@ mod tests {
 
     #[test]
     fn any_open_state_can_be_abandoned() {
-        for s in ALL_STATES.into_iter().filter(|s| !s.is_final()) {
+        for s in TicketStatus::ALL.into_iter().filter(|s| !s.is_final()) {
             assert!(s.can_transition_to(Abandoned));
         }
     }
-
-    const ALL_STATES: [TicketStatus; 7] =
-        [New, Planned, InProgress, Blocked, InReview, Done, Abandoned];
 }
