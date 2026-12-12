@@ -146,6 +146,9 @@ info "$(cd "$ROOT" && cargo --version)"
 etape "Compilation d'Orchestratix"
 (cd "$ROOT" && cargo install --quiet --locked --path crates/orchestratix-cli --root "$HOME/.local")
 info "Installé : $ORCH"
+# L'interface graphique (egui) : une fenêtre légère, à lancer quand on veut.
+(cd "$ROOT" && cargo install --quiet --locked --path crates/orchestratix-bureau --root "$HOME/.local")
+info "Installé : $BIN_DIR/orchestratix-bureau"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) export PATH="$BIN_DIR:$PATH" ;;

@@ -50,6 +50,18 @@ Choix de conception :
 - **Cœur indépendant** : `orchestratix-core` ne connaît ni Ollama, ni Forgejo, ni l'interface. Tout le reste s'appuie sur lui.
 - **Identifiants en anglais, textes en français** : le code suit les conventions Rust, les messages et la documentation sont en français.
 
+## Interface graphique
+
+`orchestratix-bureau` ouvre la fenêtre d'Orchestratix (première version : les agents sont présentés par équipe ; l'open space vu de dessus arrive ensuite) :
+
+- en haut : modèle chargé, débit, file GPU, tickets, exigences conformes, électricité, questions du chef de projet et bouton pour lancer ou arrêter l'équipe (`orchestratix equipe` tourne alors en fond, sa sortie va dans `equipe.log` à côté de la base) ;
+- à gauche : l'état de la machine (CPU, RAM, GPU, VRAM, température, disque, consommation) ;
+- au centre : chaque agent, au bureau, à la machine à café ou libre ; un clic ouvre sa fiche à droite, avec le journal de son ticket et le fil d'actualité ;
+- en bas : la ligne de commande, avec les commandes disponibles à côté. Tout ce qui y est tapé est passé tel quel au programme `orchestratix` (mêmes options, mêmes règles : une commande d'agent devient un ordre si l'équipe travaille) ;
+- le bouton des questions ouvre les questions du chef de projet ; chaque réponse passe par `orchestratix repondre`.
+
+La fenêtre ne fait que lire la base et lancer `orchestratix` : aucune règle n'y est recopiée. Elle se redessine une fois par seconde, et plus du tout quand elle est cachée. `orchestratix-bureau --rendu-cpu` la dessine sur le processeur (Mesa llvmpipe), sans prendre de mémoire vidéo aux modèles ; mesuré dans un conteneur sans carte graphique : environ 120 Mo de RAM et 2 % d'un cœur.
+
 ## Installation en une commande
 
 Sur Ubuntu 26.04, depuis la racine du dépôt :
