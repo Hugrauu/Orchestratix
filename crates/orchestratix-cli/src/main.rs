@@ -1097,16 +1097,11 @@ fn open_store(path: Option<PathBuf>) -> Result<Store> {
 
 /// Emplacement de la base : `--base`, sinon ~/.local/share/orchestratix.
 fn db_path(path: Option<PathBuf>) -> Result<PathBuf> {
-    Ok(match path {
-        Some(p) => p,
-        None => {
-            let data = std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-                .ok_or("impossible de trouver le dossier personnel : utilisez --base")?;
-            data.join("orchestratix").join("orchestratix.db")
-        }
-    })
+    match path {
+        Some(p) => Ok(p),
+        None => orchestratix_store::default_path()
+            .ok_or_else(|| "impossible de trouver le dossier personnel : utilisez --base".into()),
+    }
 }
 
 fn ordre(store: &mut Store, cmd: OrderCommand) -> Result {
@@ -1162,11 +1157,7 @@ fn etat(path: &std::path::Path, follow: bool) -> Result {
 }
 
 fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::MachineStats) -> String {
-    use orchestratix_store::Busy;
-    use orchestratix_view::{
-        AgentState,
-        machine::{gigabytes, megabytes},
-    };
+    use orchestratix_view::machine::{gigabytes, megabytes};
     use std::fmt::Write;
     let mut o = String::new();
     let t = &snap.team;
@@ -1221,27 +1212,9 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
     }
     let _ = write!(line, " · disque {}", pair(m.disk_used, m.disk_total));
     let _ = writeln!(o, "{line}");
-    let kwh = |wh: f64| {
-        if wh < 1000.0 {
-            format!("{wh:.0} Wh")
-        } else {
-            format!("{:.2} kWh", wh / 1000.0).replace('.', ",")
-        }
-    };
+    let kwh = orchestratix_view::machine::energy_label;
     let mut energy = match &m.power {
-        Some(p) => {
-            let gpu = p
-                .gpu_watts
-                .map(|w| format!("GPU {w:.0} W mesuré, "))
-                .unwrap_or_else(|| "GPU non mesuré, ".into());
-            let cpu = if p.cpu_measured { "mesuré" } else { "estimé" };
-            format!(
-                "Électricité : ≈ {:.0} W ({gpu}CPU {:.0} W {cpu}, reste du PC {:.0} W estimé)",
-                p.total_watts,
-                p.cpu_watts,
-                orchestratix_view::machine::REST_WATTS
-            )
-        }
+        Some(p) => format!("Électricité : {}", p.summary()),
         None => "Électricité : ?".into(),
     };
     if let Some(wh) = t.energy_wh {
@@ -1252,39 +1225,7 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
     }
     let _ = writeln!(o, "{energy}\n\nAgents :");
     for a in &snap.agents {
-        let what = match &a.state {
-            AgentState::Busy(act) => {
-                let verb = match act.busy {
-                    Busy::Working => "au bureau",
-                    Busy::Generating => "au bureau, le modèle génère",
-                };
-                let tokens = if act.tokens > 0 {
-                    format!(", {} tokens", act.tokens)
-                } else {
-                    String::new()
-                };
-                format!(
-                    "{verb} : {} (depuis {}{tokens})",
-                    act.step,
-                    orchestratix_agents::metrics::human_duration(act.seconds as f64)
-                )
-            }
-            AgentState::Waiting(steps) => {
-                let ids: Vec<String> = steps
-                    .iter()
-                    .map(|s| match s.ticket() {
-                        Some(id) => id.to_string(),
-                        None => "ménage".into(),
-                    })
-                    .collect();
-                format!(
-                    "à la machine à café, {} étape(s) en attente ({})",
-                    steps.len(),
-                    ids.join(", ")
-                )
-            }
-            AgentState::Free => "rien à faire".into(),
-        };
+        let what = a.state.summary();
         let _ = writeln!(o, "  {:<20} {what}", a.role.title());
     }
     let c = &snap.tickets;

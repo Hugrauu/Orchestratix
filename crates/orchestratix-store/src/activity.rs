@@ -251,6 +251,15 @@ impl Store {
             .unwrap_or_default())
     }
 
+    /// Heure locale (HH:MM) d'une date du journal (UTC, ISO 8601).
+    pub fn local_time(&self, at: &str) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT coalesce(strftime('%H:%M', ?1, 'localtime'), '')",
+            [at],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Dernières entrées du journal, toutes tickets confondus, de la plus
     /// récente à la plus ancienne.
     pub fn recent_events(&self, limit: usize) -> Result<Vec<FeedItem>> {
@@ -344,5 +353,8 @@ mod tests {
         assert_eq!(feed[0].note, "seconde");
         assert_eq!(feed[0].title, "Balle");
         assert_eq!(feed[0].time.len(), 5);
+        let at = s.events(t.id).unwrap()[0].at.clone();
+        assert_eq!(s.local_time(&at).unwrap().len(), 5);
+        assert_eq!(s.local_time("n'importe quoi").unwrap(), "");
     }
 }

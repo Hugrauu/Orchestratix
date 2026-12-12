@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use orchestratix_agents::manager::{self, Step};
 use orchestratix_core::{Conformity, Role, TicketStatus};
-use orchestratix_store::{Activity, FeedItem, Order, Store, StoreError};
+use orchestratix_store::{Activity, Busy, FeedItem, Order, Store, StoreError};
 
 pub use machine::{MachineSampler, MachineStats};
 
@@ -25,6 +25,45 @@ pub enum AgentState {
     Waiting(Vec<Step>),
     /// Rien à faire pour lui.
     Free,
+}
+
+impl AgentState {
+    /// Où il est et ce qu'il fait, en une ligne.
+    pub fn summary(&self) -> String {
+        match self {
+            AgentState::Busy(act) => {
+                let verb = match act.busy {
+                    Busy::Working => "au bureau",
+                    Busy::Generating => "au bureau, le modèle génère",
+                };
+                let tokens = if act.tokens > 0 {
+                    format!(", {} tokens", act.tokens)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{verb} : {} (depuis {}{tokens})",
+                    act.step,
+                    orchestratix_agents::metrics::human_duration(act.seconds as f64)
+                )
+            }
+            AgentState::Waiting(steps) => {
+                let ids: Vec<String> = steps
+                    .iter()
+                    .map(|s| match s.ticket() {
+                        Some(id) => id.to_string(),
+                        None => "ménage".into(),
+                    })
+                    .collect();
+                format!(
+                    "à la machine à café, {} étape(s) en attente ({})",
+                    steps.len(),
+                    ids.join(", ")
+                )
+            }
+            AgentState::Free => "rien à faire".into(),
+        }
+    }
 }
 
 /// Un agent de l'équipe.
@@ -204,7 +243,7 @@ impl Snapshot {
 mod tests {
     use super::*;
     use orchestratix_core::TicketId;
-    use orchestratix_store::{Busy, NewTicket};
+    use orchestratix_store::NewTicket;
 
     #[test]
     fn waiting_agents_are_those_with_pending_steps() {
