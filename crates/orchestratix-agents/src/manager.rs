@@ -842,8 +842,11 @@ const TASK_RULES: &str = "\
 - Chaque ticket est réalisable par un seul développeur en une pull request qui touche peu de \
 fichiers (idéalement 1 à 3).
 - title : court, à l'infinitif (« Afficher le score »). description : ce qu'il faut faire et où, \
-en quelques phrases. acceptance_criteria : 1 à 6 critères concrets, vérifiables en lisant le code \
-ou par un test automatique.
+en quelques phrases. acceptance_criteria : 1 à 4 critères concrets, chacun vérifiable par un test \
+automatique (l'équipe travaille en TDD : le testeur écrit un test par critère avant le code). \
+Nomme les scripts, fonctions et valeurs attendues (« score.gd : add_point() ajoute 1 à score »).
+- Petits incréments : chaque ticket apporte une seule chose qui fonctionne et sera fusionnée seule, \
+dans l'ordre ; un ticket peut s'appuyer sur ce que les précédents ont fusionné.
 - Pas de ticket pour écrire des tests, relire, configurer la CI ou fusionner : l'équipe le fait \
 déjà pour chaque ticket. Pas d'action manuelle dans un éditeur : tout se fait par des fichiers texte.
 - Tout est écrit en français.";
