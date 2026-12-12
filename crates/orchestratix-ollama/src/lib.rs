@@ -392,6 +392,11 @@ impl Engine for OllamaClient {
             model: &request.model,
             messages: request.messages.iter().map(wire::Message::from).collect(),
             stream: true,
+            // Les modèles qui réfléchissent avant de répondre (Qwen3.6…)
+            // dépenseraient en réflexion le budget de tokens de la réponse
+            // et des minutes de calcul : les agents veulent la réponse seule.
+            // Sans effet sur les modèles qui ne réfléchissent pas.
+            think: Some(false),
             keep_alive: wire::KeepAlive::Text(&self.keep_alive),
             options: has_options.then_some(wire::Options {
                 temperature: request.temperature,
@@ -415,6 +420,7 @@ impl Engine for OllamaClient {
             model,
             messages: Vec::new(),
             stream: false,
+            think: None,
             keep_alive: wire::KeepAlive::Seconds(0),
             options: None,
             format: None,
@@ -442,6 +448,8 @@ mod wire {
         pub model: &'a str,
         pub messages: Vec<Message<'a>>,
         pub stream: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub think: Option<bool>,
         pub keep_alive: KeepAlive<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub options: Option<Options>,
@@ -582,6 +590,7 @@ mod tests {
                     {"role": "user", "content": "Bonjour"}
                 ],
                 "stream": true,
+                "think": false,
                 "keep_alive": "10m",
                 "options": {"temperature": 0.5, "num_ctx": 8192, "num_predict": 100},
                 "format": {"type": "object"}

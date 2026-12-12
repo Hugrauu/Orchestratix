@@ -56,7 +56,7 @@ pub struct DeveloperConfig {
 impl Default for DeveloperConfig {
     fn default() -> Self {
         Self {
-            model: "qwen2.5-coder:7b".into(),
+            model: orchestratix_core::DEFAULT_MODEL.into(),
             context_tokens: 16_384,
             max_answer_tokens: 8_192,
             temperature: 0.2,

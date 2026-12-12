@@ -11,6 +11,12 @@ pub mod engine;
 pub mod requirement;
 pub mod ticket;
 
+/// Modèle utilisé par défaut par tous les agents : Qwen3.6 35B-A3B, un
+/// mélange d'experts (35 milliards de paramètres, 3 milliards actifs par
+/// token). Sur une carte de 8 Go, Ollama place les couches communes sur la
+/// carte et les experts en mémoire vive.
+pub const DEFAULT_MODEL: &str = "qwen3.6:35b-a3b";
+
 pub use agent::{AgentId, AgentProfile, Role, Team};
 pub use engine::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason};
 pub use requirement::{

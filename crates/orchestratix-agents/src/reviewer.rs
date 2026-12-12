@@ -46,7 +46,7 @@ pub struct ReviewerConfig {
 impl Default for ReviewerConfig {
     fn default() -> Self {
         Self {
-            model: "qwen2.5-coder:7b".into(),
+            model: orchestratix_core::DEFAULT_MODEL.into(),
             context_tokens: 16_384,
             max_answer_tokens: 2_048,
             temperature: 0.0,
