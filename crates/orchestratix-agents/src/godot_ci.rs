@@ -29,6 +29,30 @@ pub enum Prepared {
     Pending(String),
 }
 
+/// Fichiers de départ d'un dépôt neuf : un projet Godot 4 vide, le workflow
+/// de tests et un test d'exemple, à écrire directement sur la branche
+/// principale.
+pub fn starter_files(project: &str) -> Vec<FileChange> {
+    let name = project.replace('"', "");
+    vec![
+        FileChange::Create {
+            path: "project.godot".into(),
+            content: format!(
+                "; Projet Godot créé par Orchestratix.\nconfig_version=5\n\n[application]\n\n\
+config/name=\"{name}\"\nconfig/features=PackedStringArray(\"4.7\")\n"
+            ),
+        },
+        FileChange::Create {
+            path: WORKFLOW_PATH.into(),
+            content: WORKFLOW.into(),
+        },
+        FileChange::Create {
+            path: EXAMPLE_TEST_PATH.into(),
+            content: EXAMPLE_TEST.into(),
+        },
+    ]
+}
+
 /// Propose, par une pull request, le workflow de tests et un test d'exemple.
 pub async fn prepare_repository(
     forge: &ForgejoClient,

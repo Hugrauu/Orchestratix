@@ -114,10 +114,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let settings = command::settings_file()
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|text| command::read_settings(&text))
-        .unwrap_or_default();
+    let settings = command::load_settings();
     let launcher = command::Launcher::new(args.program.unwrap_or_else(default_program), args.base)
         .with_settings(settings);
     let options = eframe::NativeOptions {
