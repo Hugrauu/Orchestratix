@@ -27,6 +27,8 @@ pub(crate) const MARKER: &str = "<!-- orchestratix ticket=";
 pub const TASK_LABEL: &str = "tâche";
 /// Étiquette des objectifs.
 pub const GOAL_LABEL: &str = "objectif";
+/// Étiquette des anomalies : importées comme tâches directes, prioritaires.
+pub const ANOMALY_LABEL: &str = "anomalie";
 
 /// Bilan d'une synchronisation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -225,7 +227,8 @@ pub async fn sync_repository(
 
 /// Crée le ticket d'Orchestratix correspondant à un ticket Forgejo.
 fn import(store: &mut Store, repository: &str, issue: &Issue) -> Result<TicketId, StoreError> {
-    let task = issue.labels.iter().any(|l| l == TASK_LABEL);
+    let anomaly = issue.labels.iter().any(|l| l == ANOMALY_LABEL);
+    let task = anomaly || issue.labels.iter().any(|l| l == TASK_LABEL);
     let mut criteria = Vec::new();
     let mut description = Vec::new();
     for line in issue.body.lines() {
@@ -245,6 +248,8 @@ fn import(store: &mut Store, repository: &str, issue: &Issue) -> Result<TicketId
         .any(|l| l.eq_ignore_ascii_case("urgent"))
     {
         Priority::Urgent
+    } else if anomaly {
+        Priority::High
     } else {
         Priority::Normal
     };
@@ -260,15 +265,26 @@ fn import(store: &mut Store, repository: &str, issue: &Issue) -> Result<TicketId
         repository: Some(repository.to_string()),
         parent: None,
         goal: !task,
+        anomaly,
     })?;
     ticket.issue = Some(issue.number);
     store.update(&ticket)?;
+    if !task {
+        // Un objectif écrit dans Forgejo passe aussi par le cadrage.
+        store.set_framing(ticket.id, orchestratix_store::Framing::Interview)?;
+    }
     let who = if issue.author.is_empty() {
         String::new()
     } else {
         format!(", ouvert par {}", issue.author)
     };
-    let what = if task { "tâche" } else { "objectif" };
+    let what = if anomaly {
+        "anomalie"
+    } else if task {
+        "tâche"
+    } else {
+        "objectif"
+    };
     store.transition(
         &mut ticket,
         TicketStatus::Planned,
@@ -359,7 +375,11 @@ fn wanted_labels(ticket: &Ticket, labels: &[(String, u64)]) -> Vec<u64> {
     let status = status_label(ticket.status());
     labels
         .iter()
-        .filter(|(name, _)| *name == status || (ticket.goal && name == GOAL_LABEL))
+        .filter(|(name, _)| {
+            *name == status
+                || (ticket.goal && name == GOAL_LABEL)
+                || (ticket.anomaly && name == ANOMALY_LABEL)
+        })
         .map(|(_, id)| *id)
         .collect()
 }
@@ -394,6 +414,12 @@ async fn ensure_labels(
             )
         })
         .collect();
+    wanted.push((
+        ANOMALY_LABEL.into(),
+        "#b60205",
+        "Anomalie remontée par les tests, traitée en priorité par le responsable dev",
+        false,
+    ));
     wanted.push((
         GOAL_LABEL.into(),
         "#1d76db",

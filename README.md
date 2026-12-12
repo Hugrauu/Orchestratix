@@ -186,6 +186,7 @@ orchestratix metriques
 3. **Contrôle de forme**, sans modèle : énoncé en « doit », critère présent et sans mot vague (rapide, facile, intuitif…), version vX.Y. Une exigence refusée est réécrite par le chef de projet avec le motif. La revue SMART complète viendra avec le responsable qualité.
 4. **Validation** : vous relisez (`orchestratix exigence liste`) et validez la référence (`orchestratix exigence valider --depot …`), ou demandez une réécriture (`exigence etat EXG-4 a-reprendre --note "motif"`).
 5. **Versions** : le chef de projet range les exigences validées en tickets globaux (« [v0.1] Raquette et commandes »), reliés à leurs exigences, puis chacun est découpé en tâches (au plus 8) avec leurs critères d'acceptation.
+6. **Découpage par le responsable dev** : chaque ticket global est découpé en tâches (au plus 8), chacune reliée aux exigences qu'elle sert ; toutes les exigences du ticket global doivent être servies. Avant le premier découpage d'un dépôt, le responsable dev écrit la note d'architecture `docs/architecture.md` (structure, conventions, choix techniques) sur la branche principale ; elle guide ensuite chaque découpage et le développeur la lit avec le reste du dépôt.
 
 Le cahier des charges est publié dans `docs/` du dépôt à chaque étape. Pendant qu'il attend vos réponses, l'équipe continue les autres tickets. `--sans-cadrage` garde l'ancien fonctionnement : l'objectif est découpé directement en tâches.
 
@@ -237,7 +238,7 @@ orchestratix documents --depot hugo/casse-briques
 
 Une exigence passe par brouillon → relue (SMART) → validée par Hugo ; une réécriture la remet en brouillon. Méthodes de vérification : **I** inspection, **A** analyse, **D** démonstration (jouée par Hugo), **T** test automatique. Une exigence est conforme quand toutes ses vérifications ont réussi à leur dernière exécution.
 
-`orchestratix documents` écrit `docs/cahier-des-charges.md`, `docs/plan-de-verification.md` et `docs/matrice-de-conformite.md` sur la branche principale du dépôt, en un commit et seulement s'ils ont changé : l'historique git garde chaque version du cahier des charges. `ticket creer --exigences EXG-1,EXG-2` relie un ticket aux exigences qu'il sert.
+`orchestratix documents` écrit `docs/cahier-des-charges.md`, `docs/plan-de-verification.md` et `docs/matrice-de-conformite.md` sur la branche principale du dépôt, en un commit et seulement s'ils ont changé : l'historique git garde chaque version du cahier des charges. `ticket creer --exigences EXG-1,EXG-2` relie un ticket aux exigences qu'il sert. Une **anomalie** (`ticket creer --anomalie`, ou un ticket Forgejo avec l'étiquette `anomalie`, importé en priorité haute) passe avant les nouvelles tâches de même priorité.
 
 ### Tickets dans Forgejo
 
@@ -247,7 +248,7 @@ Vous pouvez aussi écrire vos propres tickets dans Forgejo : un ticket ouvert à
 
 Les dépôts déjà connus d'Orchestratix sont synchronisés d'office ; pour qu'un dépôt sans aucun ticket soit surveillé, passez-le à `equipe --depot hugo/pong` ou dans `ORCHESTRATIX_DEPOT` (l'installateur le règle).
 
-`metriques` affiche les objectifs atteints, les tickets par état, le délai moyen d'un ticket, le taux d'approbation en première relecture, le taux d'échec de la CI et les interventions du chef de projet. `--modele-chef` (ou `ORCHESTRATIX_MODELE_CHEF`) lui donne un autre modèle que le développeur.
+`metriques` affiche les objectifs atteints, les tickets par état, le délai moyen d'un ticket, le taux d'approbation en première relecture, le taux d'échec de la CI et les interventions du chef de projet. `--modele-chef` (ou `ORCHESTRATIX_MODELE_CHEF`) lui donne un autre modèle que le développeur. `--modele-responsable-dev` (ou `ORCHESTRATIX_MODELE_RESPONSABLE_DEV`) fait de même pour le responsable dev, qui prend par défaut le modèle du chef de projet.
 
 Chaque agent agit sous son propre compte Forgejo si son jeton est fourni : `ORCHESTRATIX_FORGEJO_TOKEN_DEVELOPPEUR`, `_RELECTEUR`, `_TESTEUR`, `_INTEGRATEUR`, `_CHEF` (qui publie aussi les tickets) et `_MENAGE` ; sans jeton, il utilise le jeton principal. Forgejo interdit à un compte d'approuver sa propre pull request : si développeur et relecteur partagent un compte, l'avis du relecteur est publié comme commentaire avec le verdict en tête. Le relecteur travaille à température nulle ; `--modele-relecteur` (ou `ORCHESTRATIX_MODELE_RELECTEUR`) lui donne un autre modèle que le développeur.
 
