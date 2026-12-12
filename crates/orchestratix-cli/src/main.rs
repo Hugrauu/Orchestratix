@@ -98,6 +98,28 @@ enum Command {
         #[arg(long)]
         version: Option<String>,
     },
+    /// Recette d'une version : ce qui bloque encore, et les démonstrations à
+    /// jouer avant de livrer.
+    Recette {
+        /// Dépôt du projet (proprietaire/nom).
+        #[arg(long, env = "ORCHESTRATIX_DEPOT")]
+        depot: String,
+        /// Version, par exemple v0.1.
+        #[arg(long)]
+        version: String,
+    },
+    /// Valide la recette et livre une version : journal des versions dans
+    /// docs/, étiquette git et release dans Forgejo.
+    Livrer {
+        /// Dépôt du projet (proprietaire/nom).
+        #[arg(long, env = "ORCHESTRATIX_DEPOT")]
+        depot: String,
+        /// Version, par exemple v0.1.
+        #[arg(long)]
+        version: String,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
     /// Publie le cahier des charges, le plan de vérification et la matrice de
     /// conformité dans docs/ du dépôt (un commit, seulement s'ils ont changé).
     Documents {
@@ -787,6 +809,27 @@ fn main() -> ExitCode {
         }),
         Command::Audit { depot, version } => open_store(cli.base)
             .and_then(|store| exigences::audit(&store, &depot, version.as_deref())),
+        Command::Recette { depot, version } => {
+            open_store(cli.base).and_then(|store| exigences::acceptance(&store, &depot, &version))
+        }
+        Command::Livrer {
+            depot,
+            version,
+            forge,
+        } => open_store(cli.base).and_then(|mut store| {
+            let client = forge.accounts()?.integrator;
+            runtime().block_on(async {
+                let r = orchestratix_agents::release::release(&client, &mut store, &depot, &version)
+                    .await?;
+                println!(
+                    "Responsable release : version {version} livrée (commit {}).\n  {}\nJournal des versions : {}",
+                    &r.commit[..r.commit.len().min(8)],
+                    r.url,
+                    orchestratix_agents::release::CHANGELOG_PATH
+                );
+                Ok(())
+            })
+        }),
         Command::Metriques => open_store(cli.base).and_then(|store| metriques(&store)),
         Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
             let client = forge.accounts()?.integrator;
@@ -1461,6 +1504,14 @@ async fn run_team<E: orchestratix_core::Engine>(
                 r.len()
             ),
             _ => {}
+        }
+    }
+    for repo in known_repositories(store, depots).unwrap_or_default() {
+        for a in orchestratix_agents::release::ready_versions(store, &repo).unwrap_or_default() {
+            println!(
+                "\nVersion {} de {repo} prête pour la recette : orchestratix recette --depot {repo} --version {}.",
+                a.version, a.version
+            );
         }
     }
     if waiting.is_empty() && framing.iter().all(|(_, p)| !p.waits_for_hugo()) {
