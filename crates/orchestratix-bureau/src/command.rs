@@ -93,13 +93,27 @@ impl Run {
 pub struct Launcher {
     program: PathBuf,
     base: Option<PathBuf>,
+    /// Réglages lus dans le fichier d'environnement d'Orchestratix.
+    settings: Vec<(String, String)>,
 }
 
 impl Launcher {
     /// `program` : le programme `orchestratix` ; `base` : la base à passer
     /// avec `--base`, si l'interface en a reçu une.
     pub fn new(program: PathBuf, base: Option<PathBuf>) -> Self {
-        Self { program, base }
+        Self {
+            program,
+            base,
+            settings: Vec::new(),
+        }
+    }
+
+    /// Réglages à passer aux commandes lancées (jetons Forgejo, adresse
+    /// d'Ollama…). Une variable déjà définie dans l'environnement de la
+    /// fenêtre l'emporte.
+    pub fn with_settings(mut self, settings: Vec<(String, String)>) -> Self {
+        self.settings = settings;
+        self
     }
 
     fn command(&self, words: &[String]) -> Command {
@@ -108,6 +122,11 @@ impl Launcher {
             cmd.arg("--base").arg(base);
         }
         cmd.args(words);
+        for (key, value) in &self.settings {
+            if std::env::var_os(key).is_none() {
+                cmd.env(key, value);
+            }
+        }
         // Pas de couleurs dans la sortie affichée par l'interface.
         cmd.env("NO_COLOR", "1");
         cmd
@@ -254,6 +273,42 @@ pub fn interrupt(pid: u32) -> Result<(), String> {
     rustix::process::kill_process(pid, rustix::process::Signal::INT).map_err(|e| e.to_string())
 }
 
+/// Fichier d'environnement écrit par `installer.sh`
+/// (`~/.config/orchestratix/env`). Lancée depuis le menu d'Ubuntu, la
+/// fenêtre ne passe pas par `~/.bashrc` : elle le lit elle-même.
+pub fn settings_file() -> Option<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(config.join("orchestratix").join("env"))
+}
+
+/// Lit les lignes `export NOM=valeur` (ou `NOM=valeur`) d'un fichier
+/// d'environnement ; le reste est ignoré. Rien n'est interprété : ni
+/// variable, ni commande.
+pub fn read_settings(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+            let (key, value) = line.split_once('=')?;
+            let valid = !key.is_empty()
+                && !key.starts_with(|c: char| c.is_ascii_digit())
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid {
+                return None;
+            }
+            let value = value.trim();
+            let value = ['"', '\'']
+                .iter()
+                .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q))
+                .unwrap_or(value);
+            Some((key.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +361,20 @@ mod tests {
         }
         assert_eq!(missing.outcome(), Some(false));
         assert!(launcher.run("equipe", || {}).is_err());
+    }
+
+    #[test]
+    fn settings_file_lines_are_read_without_interpretation() {
+        let text = "# Réglages\nexport ORCHESTRATIX_FORGEJO_TOKEN=abc\n\
+                    ORCHESTRATIX_MODELE=\"qwen2.5-coder:7b\"\n\
+                    export A_B='x y'\n[ -f x ] && . x\n1X=2\nexport =3\n";
+        assert_eq!(
+            read_settings(text),
+            vec![
+                ("ORCHESTRATIX_FORGEJO_TOKEN".into(), "abc".into()),
+                ("ORCHESTRATIX_MODELE".into(), "qwen2.5-coder:7b".into()),
+                ("A_B".into(), "x y".into()),
+            ]
+        );
     }
 }

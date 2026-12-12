@@ -52,13 +52,15 @@ Choix de conception :
 
 ## Interface graphique
 
-`orchestratix-bureau` ouvre la fenêtre d'Orchestratix :
+`orchestratix-bureau`, ou l'entrée « Orchestratix » du menu des applications d'Ubuntu (posée par `installer.sh`), ouvre la fenêtre d'Orchestratix :
 
 - en haut : l'équipe (au travail ou arrêtée), les questions du chef de projet et le bouton pour lancer ou arrêter l'équipe (`orchestratix equipe` tourne alors en fond, sa sortie va dans `equipe.log` à côté de la base), puis le modèle chargé, le débit, la file GPU, les tickets, les exigences conformes, l'électricité et la CI ;
 - à gauche : l'état de la machine (CPU, RAM, GPU, VRAM, température, disque, consommation) et la CI de chaque dépôt : branche principale et PR ouvertes, verte, rouge ou en cours, avec les vérifications en échec et un lien vers leur journal ;
 - au centre : l'open space vu de dessus, dessiné en formes simples. Chaque agent est à son bureau, dans la zone de son équipe ; une bulle dit sur quel ticket il travaille, un câble le relie à la salle GPU quand le modèle génère pour lui, et ceux qui attendent la file GPU font la queue à la machine à café. Le gyrophare du serveur de CI prend la couleur de la CI (rouge si une vérification échoue). Un clic sur un agent ouvre sa fiche à droite : son ticket, la CI de sa PR, le journal du ticket et le fil d'actualité ;
 - en bas : la ligne de commande, avec les commandes disponibles à côté. Tout ce qui y est tapé est passé tel quel au programme `orchestratix` (mêmes options, mêmes règles : une commande d'agent devient un ordre si l'équipe travaille) ;
 - le bouton des questions ouvre les questions du chef de projet ; chaque réponse passe par `orchestratix repondre`.
+
+Lancée depuis le menu, la fenêtre ne passe pas par `~/.bashrc` : elle lit elle-même `~/.config/orchestratix/env` (jetons Forgejo, adresse d'Ollama…) et le passe aux commandes qu'elle lance ; une variable déjà définie dans l'environnement l'emporte. Un clic droit sur l'icône propose « Ouvrir en rendu CPU ».
 
 La CI est relevée par `orchestratix equipe` toutes les 30 secondes (lecture seule dans Forgejo) et visible aussi dans `orchestratix etat`.
 
@@ -75,16 +77,16 @@ Sur Ubuntu 26.04, depuis la racine du dépôt :
 Le script vérifie et installe ce qui manque, puis déploie tout. On peut le relancer sans risque : il saute ce qui est déjà fait.
 
 1. Paquets système (`build-essential`, `git`, `curl`, `python3`, Docker et `docker compose`) ; vous êtes ajouté au groupe `docker`.
-2. Rust avec rustup, si `cargo` est absent, puis compilation et installation de `orchestratix` dans `~/.local/bin`.
+2. Rust avec rustup, si `cargo` est absent, puis compilation et installation de `orchestratix` et de la fenêtre `orchestratix-bureau` dans `~/.local/bin`, avec l'entrée « Orchestratix » dans le menu des applications (icône et lanceur dans `~/.local/share`) et les bibliothèques OpenGL de Mesa dont elle a besoin.
 3. Ollama (script officiel), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement de `qwen2.5-coder:7b`.
 4. Forgejo 15 (version à support long) et son exécuteur de CI, dans Docker (`deploy/forgejo/compose.yml`), sur http://127.0.0.1:3000 uniquement.
 5. Un compte Forgejo par agent, en plus du vôtre (administrateur) : `developpeur`, `relecteur`, `testeur`, `integrateur`, `chef-de-projet` et `menage`, chacun avec son jeton et le droit d'écriture sur le dépôt. Dans Forgejo, on voit ainsi qui a fait quoi, et le relecteur peut vraiment approuver la PR du développeur. Les mots de passe sont dans `~/.config/orchestratix/forgejo-mots-de-passe`.
 6. Un dépôt privé `<vous>/jeu` avec un projet Godot 4 vide et le workflow de tests GUT, prêt pour les agents.
 7. Les variables `ORCHESTRATIX_*` dans `~/.config/orchestratix/env`, chargé par `~/.bashrc`.
 
-Pour mettre à jour Orchestratix après un `git pull`, relancez `./installer.sh`, ou seulement `cargo install --locked --path crates/orchestratix-cli --root ~/.local` : la commande `orchestratix` est la copie de `~/.local/bin`, que `cargo build` ne remplace pas.
+Pour mettre à jour Orchestratix après un `git pull`, relancez `./installer.sh`, ou seulement `cargo install --locked --path crates/orchestratix-cli --root ~/.local` (et `--path crates/orchestratix-bureau` pour la fenêtre) : les commandes sont les copies de `~/.local/bin`, que `cargo build` ne remplace pas.
 
-Options : `--utilisateur NOM`, `--depot NOM`, `--modele NOM`, `--sans-ollama`, `--sans-modele`, `--sans-forgejo` (voir `./installer.sh --aide`). Ensuite, dans un nouveau terminal :
+Options : `--utilisateur NOM`, `--depot NOM`, `--modele NOM`, `--sans-ollama`, `--sans-modele`, `--sans-forgejo`, `--sans-interface` (voir `./installer.sh --aide`). Ensuite, dans un nouveau terminal :
 
 ```sh
 orchestratix objectif "Un pong à deux joueurs avec un score" --depot hugo/jeu
