@@ -1,0 +1,689 @@
+//! La fenêtre : bandeaux, open space, fiche de l'agent, console.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Child;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+use orchestratix_core::{Role, Team};
+use orchestratix_store::{Question, Store, TicketEvent};
+use orchestratix_view::machine::{energy_label, gigabytes, megabytes};
+use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot};
+
+use crate::command::{COMMANDS, Launcher, Run, interrupt};
+use crate::style::{self, BORDER, CARD, MUTED, QUESTION};
+
+/// Intervalle entre deux lectures de la base et de la machine.
+const REFRESH: Duration = Duration::from_secs(1);
+
+/// L'application.
+pub struct App {
+    store: Store,
+    base: PathBuf,
+    launcher: Launcher,
+    cpu_rendering: bool,
+    sampler: MachineSampler,
+    snap: Snapshot,
+    machine: MachineStats,
+    last_refresh: Option<Instant>,
+    error: Option<String>,
+    selected: Role,
+    journal: Vec<(String, String)>,
+    command: String,
+    run: Option<Run>,
+    show_output: bool,
+    questions: Option<Vec<(Question, String)>>,
+    team: Option<Child>,
+    confirm_stop: bool,
+}
+
+impl App {
+    /// Prépare la fenêtre.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        store: Store,
+        base: PathBuf,
+        launcher: Launcher,
+        cpu_rendering: bool,
+    ) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        style::add_system_fonts(&cc.egui_ctx);
+        let disk = base.parent().unwrap_or(&base).to_path_buf();
+        Self {
+            store,
+            base,
+            launcher,
+            cpu_rendering,
+            sampler: MachineSampler::new(disk),
+            snap: Snapshot::default(),
+            machine: MachineStats::default(),
+            last_refresh: None,
+            error: None,
+            selected: Role::Developer,
+            journal: Vec::new(),
+            command: String::new(),
+            run: None,
+            show_output: false,
+            questions: None,
+            team: None,
+            confirm_stop: false,
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.machine = self.sampler.sample();
+        match Snapshot::load(&self.store) {
+            Ok(s) => {
+                self.snap = s;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        self.journal = match self.selected_ticket() {
+            Some(id) => self
+                .store
+                .events(id)
+                .unwrap_or_default()
+                .into_iter()
+                .rev()
+                .take(8)
+                .map(|e: TicketEvent| {
+                    let time = self.store.local_time(&e.at).unwrap_or_default();
+                    (time, e.note.lines().next().unwrap_or("").to_string())
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        // Équipe lancée d'ici puis terminée : on relève sa fin.
+        if let Some(child) = &mut self.team
+            && child.try_wait().ok().flatten().is_some()
+        {
+            self.team = None;
+        }
+        self.last_refresh = Some(Instant::now());
+    }
+
+    fn selected_ticket(&self) -> Option<orchestratix_core::TicketId> {
+        match &self
+            .snap
+            .agents
+            .iter()
+            .find(|a| a.role == self.selected)?
+            .state
+        {
+            AgentState::Busy(a) => a.ticket,
+            AgentState::Waiting(steps) => steps.first().and_then(|s| s.ticket()),
+            AgentState::Free => None,
+        }
+    }
+
+    fn launch(&mut self, ctx: &egui::Context, line: String) {
+        let wake = {
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        };
+        match self.launcher.run(&line, wake) {
+            Ok(run) => {
+                self.run = Some(run);
+                self.show_output = true;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Orchestratix").strong());
+            let t = &self.snap.team;
+            let team = match (&t.running, &t.since) {
+                (true, Some(since)) => format!("équipe au travail depuis {since}"),
+                (true, None) => "équipe au travail".into(),
+                (false, _) => "équipe arrêtée".into(),
+            };
+            ui.label(RichText::new(team).color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let rendering = if self.cpu_rendering {
+                    "Rendu CPU"
+                } else {
+                    "Rendu GPU (OpenGL)"
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{rendering} · 1 image/s · en pause si la fenêtre est cachée"
+                    ))
+                    .color(MUTED),
+                );
+            });
+        });
+    }
+
+    fn stats_bar(&mut self, ui: &mut egui::Ui) {
+        let t = self.snap.team.clone();
+        ui.horizontal_wrapped(|ui| {
+            style::stat(
+                ui,
+                "Modèle",
+                t.model.as_deref().unwrap_or("aucun pour l'instant"),
+            );
+            style::stat(
+                ui,
+                "Débit",
+                &t.tokens_per_second
+                    .map(|s| format!("{s:.0} tokens/s"))
+                    .unwrap_or_else(|| "—".into()),
+            );
+            let gpu = if t.gpu_busy { "génère" } else { "libre" };
+            style::stat(
+                ui,
+                "File GPU",
+                &format!("{gpu} · {} en attente", t.gpu_waiting),
+            );
+            let c = &self.snap.tickets;
+            let blocked = if c.blocked > 0 {
+                format!(" · {} bloqués", c.blocked)
+            } else {
+                String::new()
+            };
+            style::stat(
+                ui,
+                "Tickets",
+                &format!(
+                    "{} à faire · {} en cours{blocked} · {} terminés",
+                    c.todo, c.in_progress, c.done
+                ),
+            );
+            let r = &self.snap.requirements;
+            style::stat(
+                ui,
+                "Exigences conformes",
+                &format!("{} / {}", r.compliant, r.total),
+            );
+            let power = self
+                .machine
+                .power
+                .map(|p| format!("≈ {:.0} W", p.total_watts))
+                .unwrap_or_else(|| "—".into());
+            let session = t
+                .energy_wh
+                .map(|wh| format!(" · séance {}", energy_label(wh)))
+                .unwrap_or_default();
+            style::stat(ui, "Électricité", &format!("{power}{session}"));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if t.running {
+                    if ui.button("Arrêter l'équipe").clicked() {
+                        self.confirm_stop = true;
+                    }
+                } else if ui.button("Lancer l'équipe").clicked() {
+                    let log = self.base.with_file_name("equipe.log");
+                    match self.launcher.start_team(&log) {
+                        Ok(child) => self.team = Some(child),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                let n = self.snap.open_questions;
+                if n > 0 {
+                    let text = RichText::new(format!("{n} question(s) pour vous"))
+                        .strong()
+                        .color(Color32::from_rgb(0xe9, 0xd5, 0xff));
+                    if ui
+                        .add(egui::Button::new(text).fill(Color32::from_rgb(0x2e, 0x1f, 0x4d)))
+                        .clicked()
+                    {
+                        self.open_questions();
+                    }
+                }
+            });
+        });
+    }
+
+    fn open_questions(&mut self) {
+        match self.store.questions(None) {
+            Ok(qs) => {
+                self.questions = Some(
+                    qs.into_iter()
+                        .filter(|q| q.answer.is_none())
+                        .map(|q| (q, String::new()))
+                        .collect(),
+                );
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn left_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.label(RichText::new("Équipes").strong());
+        for team in Team::ALL {
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(rect.center(), 5.0, style::team_color(team));
+                ui.label(style::team_legend(team));
+            });
+        }
+        ui.add_space(10.0);
+        ui.label(RichText::new("Machine").strong());
+        let m = &self.machine;
+        let frac = |u: Option<u64>, t: Option<u64>| match (u, t) {
+            (Some(u), Some(t)) if t > 0 => Some(u as f32 / t as f32),
+            _ => None,
+        };
+        let pair = |u: Option<u64>, t: Option<u64>| match (u, t) {
+            (Some(u), Some(t)) => format!(
+                "{} / {}",
+                gigabytes(u).trim_end_matches(" Go"),
+                gigabytes(t)
+            ),
+            _ => "?".into(),
+        };
+        let pct = |p: Option<f32>| p.map(|p| format!("{p:.0} %")).unwrap_or_else(|| "?".into());
+        style::gauge(
+            ui,
+            "CPU",
+            &pct(m.cpu_percent),
+            m.cpu_percent.map(|p| p / 100.0),
+            false,
+        );
+        style::gauge(
+            ui,
+            "RAM",
+            &pair(m.ram_used, m.ram_total),
+            frac(m.ram_used, m.ram_total),
+            false,
+        );
+        match &m.gpu {
+            Some(g) => {
+                style::gauge(
+                    ui,
+                    "GPU",
+                    &pct(g.busy_percent),
+                    g.busy_percent.map(|p| p / 100.0),
+                    true,
+                );
+                style::gauge(
+                    ui,
+                    "VRAM",
+                    &pair(g.vram_used, g.vram_total),
+                    frac(g.vram_used, g.vram_total),
+                    true,
+                );
+                if let Some(c) = g.temperature {
+                    style::gauge(
+                        ui,
+                        "Température GPU",
+                        &format!("{c:.0} °C"),
+                        Some(c / 100.0),
+                        true,
+                    );
+                }
+            }
+            None => {
+                ui.label(RichText::new("Carte graphique AMD non trouvée").color(MUTED));
+            }
+        }
+        style::gauge(
+            ui,
+            "Disque",
+            &pair(m.disk_used, m.disk_total),
+            frac(m.disk_used, m.disk_total),
+            false,
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new("Électricité").strong());
+        match &m.power {
+            Some(p) => {
+                ui.label(p.summary());
+            }
+            None => {
+                ui.label(RichText::new("mesure au prochain relevé").color(MUTED));
+            }
+        }
+        let t = &self.snap.team;
+        if let Some(wh) = t.energy_wh {
+            ui.label(format!("Séance : {}", energy_label(wh)));
+        }
+        if let Some(wh) = t.total_energy_wh {
+            ui.label(format!("Total : {}", energy_label(wh)));
+        }
+        if let Some(rss) = m.self_rss {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Cette fenêtre : {} de RAM", megabytes(rss)))
+                    .small()
+                    .color(MUTED),
+            );
+        }
+    }
+
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.label(RichText::new("FICHE DE L'AGENT").small().color(MUTED));
+        let role = self.selected;
+        ui.label(RichText::new(role.title()).heading().strong());
+        ui.label(RichText::new(role.summary()).color(MUTED));
+        ui.add_space(6.0);
+        if let Some(agent) = self.snap.agents.iter().find(|a| a.role == role) {
+            egui::Frame::new()
+                .fill(CARD)
+                .stroke(egui::Stroke::new(1.0, BORDER))
+                .corner_radius(8)
+                .inner_margin(8)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(agent.state.summary());
+                });
+        }
+        if !self.journal.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Journal du ticket").strong());
+            for (time, note) in &self.journal {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(time).color(MUTED));
+                    ui.label(note);
+                });
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Fil d'actualité").strong());
+        egui::ScrollArea::vertical().id_salt("fil").show(ui, |ui| {
+            for f in &self.snap.feed {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&f.time).color(MUTED));
+                    ui.label(format!(
+                        "{} {}",
+                        f.ticket,
+                        f.note.lines().next().unwrap_or("")
+                    ));
+                });
+            }
+        });
+    }
+
+    fn bottom_bar(&mut self, ui: &mut egui::Ui) {
+        if self.show_output
+            && let Some(run) = &self.run
+        {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let state = match run.outcome() {
+                    None => "en cours…",
+                    Some(true) => "terminée",
+                    Some(false) => "en erreur",
+                };
+                ui.label(RichText::new(format!("orchestratix {} : {state}", run.line)).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Masquer").clicked() {
+                        self.show_output = false;
+                    }
+                });
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("sortie")
+                .max_height(160.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    let lines = run
+                        .output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for l in lines.iter() {
+                        ui.label(RichText::new(l).monospace());
+                    }
+                });
+            ui.separator();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Commande");
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.command)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("menage --essai")
+                    .desired_width(260.0),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (enter || ui.button("Lancer").clicked()) && !self.command.trim().is_empty() {
+                let line = std::mem::take(&mut self.command);
+                self.launch(ui.ctx(), line);
+            }
+            for (cmd, help) in COMMANDS {
+                let name = cmd.split_whitespace().next().unwrap_or(cmd);
+                let shown = if cmd.starts_with("ticket ") || cmd.starts_with("ordre ") {
+                    cmd.trim()
+                } else {
+                    name
+                };
+                if ui
+                    .add(egui::Button::new(RichText::new(shown).monospace().small()))
+                    .on_hover_text(help)
+                    .clicked()
+                {
+                    self.command = cmd.to_string();
+                    edit.request_focus();
+                }
+            }
+            let orders = self.snap.orders.len();
+            if orders > 0 {
+                ui.label(RichText::new(format!("Ordres en attente : {orders}")).color(MUTED));
+            }
+        });
+    }
+
+    fn office(&mut self, ui: &mut egui::Ui) {
+        // Vue provisoire par équipe ; l'open space isométrique la remplace.
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for team in Team::ALL {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(team.title())
+                        .strong()
+                        .color(style::team_color(team)),
+                );
+                let agents: Vec<_> = self
+                    .snap
+                    .agents
+                    .iter()
+                    .filter(|a| a.role.team() == team)
+                    .cloned()
+                    .collect();
+                // Cartes de 196 points : autant par ligne que la place permet.
+                let per_row = ((ui.available_width() + 8.0) / 204.0).floor().max(1.0) as usize;
+                for row in agents.chunks(per_row) {
+                    ui.horizontal(|ui| {
+                        for agent in row {
+                            self.agent_card(ui, agent);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn agent_card(&mut self, ui: &mut egui::Ui, agent: &orchestratix_view::AgentView) {
+        let selected = agent.role == self.selected;
+        let (place, color) = match &agent.state {
+            AgentState::Busy(_) => ("au bureau", style::role_color(agent.role)),
+            AgentState::Waiting(_) => ("à la machine à café", MUTED),
+            AgentState::Free => ("libre", MUTED),
+        };
+        let response = egui::Frame::new()
+            .fill(CARD)
+            .stroke(egui::Stroke::new(
+                if selected { 2.0 } else { 1.0 },
+                if selected {
+                    style::role_color(agent.role)
+                } else {
+                    BORDER
+                },
+            ))
+            .corner_radius(8)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(180.0);
+                    ui.label(RichText::new(agent.role.title()).strong());
+                    ui.label(RichText::new(place).color(color));
+                });
+            })
+            .response
+            .interact(egui::Sense::click());
+        if response.clicked() {
+            self.selected = agent.role;
+            self.last_refresh = None;
+        }
+    }
+
+    fn questions_modal(&mut self, ctx: &egui::Context) {
+        let Some(questions) = &mut self.questions else {
+            return;
+        };
+        let mut close = false;
+        let mut send = false;
+        egui::Modal::new(egui::Id::unique("questions")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(RichText::new("Questions du chef de projet").heading().strong());
+            ui.label(
+                RichText::new(
+                    "Aussi visibles en commentaire du ticket Forgejo. Une réponse vide reste en attente.",
+                )
+                .small()
+                .color(MUTED),
+            );
+            ui.add_space(6.0);
+            let mut by_goal: BTreeMap<u64, Vec<&mut (Question, String)>> = BTreeMap::new();
+            for q in questions.iter_mut() {
+                by_goal.entry(q.0.ticket.0).or_default().push(q);
+            }
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                for (goal, qs) in by_goal {
+                    ui.label(RichText::new(format!("Objectif #{goal}")).color(MUTED));
+                    for (q, answer) in qs {
+                        ui.label(
+                            RichText::new(format!("{} · {}", q.id, q.text)).color(Color32::WHITE),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(answer)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Votre réponse"),
+                        );
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Envoyer les réponses").strong())
+                            .fill(QUESTION),
+                    )
+                    .clicked()
+                {
+                    send = true;
+                }
+                if ui.button("Plus tard").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if send {
+            // Chaque réponse passe par « orchestratix repondre », comme dans
+            // le terminal ; une seule commande à la fois.
+            let answers: Vec<String> = questions
+                .iter()
+                .filter(|(_, a)| !a.trim().is_empty())
+                .map(|(q, a)| format!("repondre {} {}", q.id.0, quote(a.trim())))
+                .collect();
+            if !answers.is_empty() {
+                let label = format!("repondre ({} réponse(s))", answers.len());
+                let wake = {
+                    let ctx = ctx.clone();
+                    move || ctx.request_repaint()
+                };
+                match self.launcher.run_all(&label, &answers, wake) {
+                    Ok(run) => {
+                        self.run = Some(run);
+                        self.show_output = true;
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            close = true;
+        }
+        if close {
+            self.questions = None;
+            self.last_refresh = None;
+        }
+    }
+
+    fn stop_modal(&mut self, ctx: &egui::Context) {
+        if !self.confirm_stop {
+            return;
+        }
+        egui::Modal::new(egui::Id::unique("arret")).show(ctx, |ui| {
+            ui.label(RichText::new("Arrêter l'équipe ?").heading().strong());
+            ui.label(
+                "L'étape en cours est interrompue, comme un Ctrl+C dans le terminal. Elle sera reprise à la prochaine séance.",
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Arrêter").clicked() {
+                    if let Some(pid) = self.store.team_status().ok().and_then(|s| s.pid)
+                        && let Err(e) = interrupt(pid)
+                    {
+                        self.error = Some(format!("arrêt impossible : {e}"));
+                    }
+                    self.confirm_stop = false;
+                    self.last_refresh = None;
+                }
+                if ui.button("Annuler").clicked() {
+                    self.confirm_stop = false;
+                }
+            });
+        });
+    }
+}
+
+/// Met un texte entre guillemets pour `split_words`.
+fn quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Rafraîchi une fois par seconde, seulement quand la fenêtre est
+        // dessinée : cachée, elle ne demande plus rien et ne coûte rien.
+        if self.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH) {
+            self.refresh();
+        }
+        let ctx = ui.ctx().clone();
+        ctx.request_repaint_after(REFRESH);
+
+        egui::Panel::top("titre").show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("chiffres").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.stats_bar(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("commande").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.bottom_bar(ui);
+            if let Some(e) = &self.error {
+                ui.colored_label(Color32::from_rgb(0xf8, 0x71, 0x71), e);
+            }
+            ui.add_space(4.0);
+        });
+        egui::Panel::left("machine")
+            .default_size(230.0)
+            .show(ui, |ui| self.left_panel(ui));
+        egui::Panel::right("fiche")
+            .default_size(300.0)
+            .show(ui, |ui| self.right_panel(ui));
+        egui::CentralPanel::default_margins().show(ui, |ui| self.office(ui));
+
+        self.questions_modal(&ctx);
+        self.stop_modal(&ctx);
+    }
+}

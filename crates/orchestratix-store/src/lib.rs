@@ -95,6 +95,18 @@ const SCHEMA_VERSION: i64 = 13;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
+/// Emplacement par défaut de la base :
+/// `$XDG_DATA_HOME/orchestratix/orchestratix.db`, sinon
+/// `~/.local/share/orchestratix/orchestratix.db`.
+pub fn default_path() -> Option<std::path::PathBuf> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })?;
+    Some(data.join("orchestratix").join("orchestratix.db"))
+}
+
 /// Accès à la base.
 pub struct Store {
     conn: Connection,
