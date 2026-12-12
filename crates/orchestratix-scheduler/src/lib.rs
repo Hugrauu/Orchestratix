@@ -17,4 +17,4 @@
 pub mod policy;
 mod queue;
 
-pub use queue::{GpuQueue, QueueConfig, QueueError, Worker};
+pub use queue::{GpuQueue, QueueConfig, QueueError, QueueEvent, Worker};

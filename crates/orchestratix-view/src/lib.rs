@@ -1,0 +1,247 @@
+//! Ce que montre l'interface d'Orchestratix.
+//!
+//! Un [`Snapshot`] est construit à partir de la base, en lecture seule, avec
+//! les mêmes fonctions que celles qu'utilise le chef de projet pour décider
+//! (par exemple [`manager::pending_steps`]) : l'interface ne refait aucune
+//! règle de son côté. S'y ajoute le relevé de la machine ([`machine`]).
+
+pub mod machine;
+
+use std::collections::{BTreeSet, HashSet};
+
+use orchestratix_agents::manager::{self, Step};
+use orchestratix_core::{Conformity, Role, TicketStatus};
+use orchestratix_store::{Activity, FeedItem, Store, StoreError};
+
+pub use machine::{MachineSampler, MachineStats};
+
+/// Ce que fait un agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentState {
+    /// À son bureau : il travaille (ou son modèle génère).
+    Busy(Activity),
+    /// Du travail l'attend, mais ce n'est pas son tour : il patiente à la
+    /// machine à café. Les étapes sont dans l'ordre où elles viendront.
+    Waiting(Vec<Step>),
+    /// Rien à faire pour lui.
+    Free,
+}
+
+/// Un agent de l'équipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentView {
+    /// Son poste.
+    pub role: Role,
+    /// Ce qu'il fait.
+    pub state: AgentState,
+}
+
+/// Séance de travail et carte graphique.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TeamView {
+    /// Vrai si `orchestratix equipe` tourne.
+    pub running: bool,
+    /// Heure locale de début de la séance.
+    pub since: Option<String>,
+    /// Dernier modèle utilisé.
+    pub model: Option<String>,
+    /// Vrai pendant qu'un modèle génère.
+    pub gpu_busy: bool,
+    /// Appels en attente dans la file GPU.
+    pub gpu_waiting: u32,
+    /// Débit du dernier appel.
+    pub tokens_per_second: Option<f64>,
+}
+
+/// Nombre de tâches par état (objectifs exclus).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TicketCounts {
+    /// Nouvelles ou planifiées.
+    pub todo: usize,
+    /// En cours ou en revue.
+    pub in_progress: usize,
+    /// Bloquées.
+    pub blocked: usize,
+    /// Terminées.
+    pub done: usize,
+}
+
+/// Exigences du cahier des charges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequirementCounts {
+    /// Exigences dans la matrice de conformité.
+    pub total: usize,
+    /// Exigences conformes (toutes leurs vérifications réussies).
+    pub compliant: usize,
+}
+
+/// Tout ce que l'interface affiche, à un instant donné.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    /// Séance et carte graphique.
+    pub team: TeamView,
+    /// Un agent par poste, dans l'ordre de l'organigramme.
+    pub agents: Vec<AgentView>,
+    /// Tâches.
+    pub tickets: TicketCounts,
+    /// Questions du chef de projet qui attendent la réponse d'Hugo.
+    pub open_questions: usize,
+    /// Exigences.
+    pub requirements: RequirementCounts,
+    /// Dernières entrées du journal, de la plus récente à la plus ancienne.
+    pub feed: Vec<FeedItem>,
+}
+
+/// Entrées gardées dans le fil d'actualité.
+pub const FEED_LENGTH: usize = 20;
+
+impl Snapshot {
+    /// Lit l'état courant dans la base, sans rien y écrire.
+    pub fn load(store: &Store) -> Result<Self, StoreError> {
+        let status = store.team_status()?;
+        let running = status.pid.is_some_and(machine::process_alive);
+        // Une séance arrêtée brutalement laisse des lignes : on les ignore.
+        let activities = if running {
+            store.activities()?
+        } else {
+            Vec::new()
+        };
+        let pending = manager::pending_steps(store, &HashSet::new(), &BTreeSet::new())?;
+        let agents = Role::ALL
+            .into_iter()
+            .map(|role| {
+                let state = if let Some(a) = activities.iter().find(|a| a.role == role) {
+                    AgentState::Busy(a.clone())
+                } else {
+                    let mine: Vec<Step> = pending
+                        .iter()
+                        .filter(|s| s.role() == role)
+                        // L'étape en cours n'attend plus.
+                        .filter(|s| {
+                            !activities
+                                .iter()
+                                .any(|a| a.role == role && a.ticket == s.ticket())
+                        })
+                        .cloned()
+                        .collect();
+                    if mine.is_empty() {
+                        AgentState::Free
+                    } else {
+                        AgentState::Waiting(mine)
+                    }
+                };
+                AgentView { role, state }
+            })
+            .collect();
+
+        let mut tickets = TicketCounts::default();
+        for t in store.tickets()?.iter().filter(|t| !t.goal) {
+            match t.status() {
+                TicketStatus::New | TicketStatus::Planned => tickets.todo += 1,
+                TicketStatus::InProgress | TicketStatus::InReview => tickets.in_progress += 1,
+                TicketStatus::Blocked => tickets.blocked += 1,
+                TicketStatus::Done => tickets.done += 1,
+                TicketStatus::Abandoned => {}
+            }
+        }
+
+        let mut requirements = RequirementCounts::default();
+        let repos: BTreeSet<String> = store
+            .requirements(None)?
+            .into_iter()
+            .map(|r| r.repository)
+            .collect();
+        for repo in repos {
+            for row in store.conformity(&repo)? {
+                requirements.total += 1;
+                if row.conformity == Conformity::Compliant {
+                    requirements.compliant += 1;
+                }
+            }
+        }
+
+        Ok(Snapshot {
+            team: TeamView {
+                running,
+                since: running.then_some(status.started_at).flatten(),
+                model: status.model,
+                gpu_busy: running && status.gpu_busy,
+                gpu_waiting: if running { status.gpu_waiting } else { 0 },
+                tokens_per_second: status.tokens_per_second,
+            },
+            agents,
+            tickets,
+            open_questions: store
+                .questions(None)?
+                .iter()
+                .filter(|q| q.answer.is_none())
+                .count(),
+            requirements,
+            feed: store.recent_events(FEED_LENGTH)?,
+        })
+    }
+
+    /// L'agent de ce poste.
+    pub fn agent(&self, role: Role) -> &AgentView {
+        self.agents
+            .iter()
+            .find(|a| a.role == role)
+            .expect("un agent par poste")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orchestratix_core::TicketId;
+    use orchestratix_store::{Busy, NewTicket};
+
+    #[test]
+    fn waiting_agents_are_those_with_pending_steps() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s
+            .create_ticket(NewTicket {
+                title: "Balle".into(),
+                acceptance_criteria: vec!["rebondit".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let snap = Snapshot::load(&s).unwrap();
+        assert!(!snap.team.running);
+        assert_eq!(snap.tickets.todo, 1);
+        // Un ticket neuf : les tests d'abord (TDD), donc le testeur dev.
+        let first = manager::step_of(&s.ticket(a.id).unwrap());
+        let role = first.role();
+        assert_eq!(
+            snap.agent(role).state,
+            AgentState::Waiting(vec![first.clone()])
+        );
+        assert_eq!(snap.agent(Role::Reviewer).state, AgentState::Free);
+        assert_eq!(snap.feed[0].note, "Ticket créé");
+
+        // Séance en cours (ce processus) : l'agent passe à son bureau.
+        s.start_team(std::process::id()).unwrap();
+        s.begin_step(role, Some(a.id), &first.to_string()).unwrap();
+        s.gpu_started("qwen", 0).unwrap();
+        let snap = Snapshot::load(&s).unwrap();
+        assert!(snap.team.running && snap.team.gpu_busy);
+        match &snap.agent(role).state {
+            AgentState::Busy(act) => {
+                assert_eq!(act.busy, Busy::Generating);
+                assert_eq!(act.ticket, Some(TicketId(a.id.0)));
+            }
+            other => panic!("attendu au bureau : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dead_team_process_shows_nobody_at_work() {
+        let mut s = Store::open_in_memory().unwrap();
+        // Aucun processus n'a ce numéro (au-delà de pid_max).
+        s.start_team(u32::MAX - 1).unwrap();
+        s.begin_step(Role::Developer, None, "code").unwrap();
+        let snap = Snapshot::load(&s).unwrap();
+        assert!(!snap.team.running);
+        assert_eq!(snap.agent(Role::Developer).state, AgentState::Free);
+    }
+}
