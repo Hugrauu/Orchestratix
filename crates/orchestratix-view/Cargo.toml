@@ -1,0 +1,18 @@
+[package]
+name = "orchestratix-view"
+description = "Ce que montre l'interface : état de l'équipe, des tickets et de la machine, lu sans rien modifier."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+orchestratix-core.workspace = true
+orchestratix-store.workspace = true
+orchestratix-agents.workspace = true
+rustix.workspace = true
+
+[lints]
+workspace = true

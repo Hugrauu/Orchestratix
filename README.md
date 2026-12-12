@@ -22,7 +22,8 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - l'agent chef de projet : il découpe un objectif en tickets ordonnés, reprend les tickets bloqués (relance depuis la branche principale ou redécoupage) et calcule les métriques du projet ;
 - l'agent intégrateur, sans modèle : il fusionne (squash) la pull request approuvée et testée, met d'abord la branche à jour si `main` a avancé, puis ferme le ticket ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `questions`, `repondre`, `exigence`, `verification`, `matrice`, `documents`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `menage`, `audit`, `recette`, `livrer`, `metriques`.
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `questions`, `repondre`, `exigence`, `verification`, `matrice`, `documents`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `menage`, `audit`, `recette`, `livrer`, `metriques`, `etat` ;
+- `orchestratix etat` (ou `etat --suivre`) : qui travaille et sur quel ticket, qui attend son tour, la file GPU (modèle, débit), les tickets, les questions en attente et l'état de la machine (CPU, RAM, GPU, VRAM, température, disque). `orchestratix equipe` note son activité dans la base au fil de l'eau ; c'est ce que lira l'interface graphique.
 
 ## Organisation du code
 
@@ -34,6 +35,7 @@ crates/
   orchestratix-scheduler/     file d'attente GPU
   orchestratix-store/         stockage SQLite (tickets et journal)
   orchestratix-forgejo/       client de l'API Forgejo
+  orchestratix-view/          ce que montre l'interface : état de l'équipe et de la machine, en lecture seule
   orchestratix-agents/        comportement des agents (chef de projet, développeur, relecteur, testeur, intégrateur) synchronisation des tickets avec Forgejo et ménage
   orchestratix-daemon/        binaire orchestratixd (service de fond)
   orchestratix-cli/           binaire orchestratix (ligne de commande)

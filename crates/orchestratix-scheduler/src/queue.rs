@@ -2,6 +2,7 @@
 //! envoyés par autant de [`GpuQueue`] que nécessaire.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use orchestratix_core::{ChatRequest, ChatResponse, Engine, Priority};
 use tokio::sync::{mpsc, oneshot};
@@ -48,6 +49,35 @@ struct Job<E: Engine> {
     reply: oneshot::Sender<Result<ChatResponse, E::Error>>,
 }
 
+/// Ce qui se passe dans la file, pour qui veut l'afficher (l'interface lit
+/// ces événements, recopiés dans la base, sans toucher à l'ordre des appels).
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueueEvent {
+    /// Un appel démarre sur la carte.
+    Started {
+        /// Modèle utilisé.
+        model: String,
+        /// Appels encore en attente derrière lui.
+        waiting: usize,
+    },
+    /// L'appel en cours est terminé (réussi ou non).
+    Finished {
+        /// Modèle utilisé.
+        model: String,
+        /// Appels encore en attente.
+        waiting: usize,
+        /// Tokens générés (0 en cas d'échec).
+        completion_tokens: u32,
+        /// Durée de l'appel, chargement compris.
+        duration: Duration,
+        /// Faux si le moteur a renvoyé une erreur.
+        ok: bool,
+    },
+}
+
+/// Fonction appelée à chaque [`QueueEvent`].
+type Observer = Box<dyn FnMut(&QueueEvent) + Send>;
+
 /// Poignée pour soumettre des appels. Se clone librement.
 pub struct GpuQueue<E: Engine> {
     tx: mpsc::UnboundedSender<Submission<E>>,
@@ -74,6 +104,7 @@ impl<E: Engine> GpuQueue<E> {
             next_seq: 0,
             loaded: None,
             streak: 0,
+            observer: None,
         };
         (Self { tx }, worker)
     }
@@ -119,9 +150,23 @@ pub struct Worker<E: Engine> {
     next_seq: u64,
     loaded: Option<String>,
     streak: u32,
+    observer: Option<Observer>,
 }
 
 impl<E: Engine> Worker<E> {
+    /// Fait appeler `observer` à chaque début et fin d'appel. L'observateur
+    /// doit être rapide : il tourne sur le fil de la file.
+    pub fn observe(mut self, observer: impl FnMut(&QueueEvent) + Send + 'static) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
+
+    fn notify(&mut self, event: QueueEvent) {
+        if let Some(observer) = &mut self.observer {
+            observer(&event);
+        }
+    }
+
     /// Traite les appels jusqu'à ce que toutes les poignées soient fermées
     /// et la file vide.
     pub async fn run(mut self) {
@@ -200,7 +245,23 @@ impl<E: Engine> Worker<E> {
             self.streak = 0;
         }
         debug!(seq = job.seq, %model, waiting = self.waiting.len(), "appel démarré");
+        self.notify(QueueEvent::Started {
+            model: model.clone(),
+            waiting: self.waiting.len(),
+        });
+        let started = std::time::Instant::now();
         let result = self.engine.chat(&job.request).await;
+        let (completion_tokens, ok) = match &result {
+            Ok(r) => (r.completion_tokens, true),
+            Err(_) => (0, false),
+        };
+        self.notify(QueueEvent::Finished {
+            model: model.clone(),
+            waiting: self.waiting.len(),
+            completion_tokens,
+            duration: started.elapsed(),
+            ok,
+        });
         // Même en cas d'échec, le modèle a pu être chargé : on le considère
         // comme présent pour le décharger au prochain changement.
         self.loaded = Some(model);
@@ -307,6 +368,39 @@ mod tests {
         let (kept, ()) = tokio::join!(kept, worker.run());
         assert!(kept.is_ok());
         assert_eq!(*engine.0.lock().unwrap(), ["chat a gardé"]);
+    }
+
+    #[tokio::test]
+    async fn observer_sees_each_call_start_and_end() {
+        let engine = Recorder::default();
+        let (queue, worker) = GpuQueue::new(engine, QueueConfig::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let worker = worker.observe(move |e| {
+            log.lock().unwrap().push(match e {
+                QueueEvent::Started { model, waiting } => format!("début {model} {waiting}"),
+                QueueEvent::Finished {
+                    model,
+                    waiting,
+                    completion_tokens,
+                    ok,
+                    ..
+                } => format!("fin {model} {waiting} {completion_tokens} {ok}"),
+            });
+        });
+        let a = queue.submit(req("a", "1"), Priority::Normal);
+        let b = queue.submit(req("a", "échec"), Priority::Normal);
+        drop(queue);
+        let (_, _, ()) = tokio::join!(a, b, worker.run());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "début a 1",
+                "fin a 1 1 true",
+                "début a 0",
+                "fin a 0 0 false"
+            ]
+        );
     }
 
     #[tokio::test]

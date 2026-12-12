@@ -41,10 +41,12 @@ pub enum StoreError {
     Corrupt(String),
 }
 
+mod activity;
 mod links;
 mod questions;
 mod releases;
 mod requirements;
+pub use activity::{Activity, Busy, FeedItem, TeamStatus};
 pub use questions::{Framing, Question, QuestionId};
 pub use releases::Release;
 pub use requirements::{NewRequirement, NewVerification};
@@ -87,7 +89,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -110,6 +112,9 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // L'équipe, sa file GPU et l'interface ouvrent chacune la base : on
+        // attend un peu plutôt que d'échouer quand une autre écrit.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
@@ -296,6 +301,32 @@ impl Store {
                 PRAGMA user_version = 11;
                 COMMIT;",
             )?;
+        }
+        if version < 12 {
+            // Activité en direct, lue par l'interface (aucune décision n'en
+            // dépend).
+            conn.execute_batch(&format!(
+                "BEGIN;
+                CREATE TABLE activity (
+                    role      TEXT PRIMARY KEY,
+                    busy      TEXT NOT NULL,
+                    ticket_id INTEGER,
+                    step      TEXT NOT NULL DEFAULT '',
+                    since     TEXT NOT NULL DEFAULT ({NOW}),
+                    tokens    INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE team_status (
+                    id                INTEGER PRIMARY KEY CHECK (id = 1),
+                    pid               INTEGER,
+                    started_at        TEXT,
+                    model             TEXT,
+                    gpu_busy          INTEGER NOT NULL DEFAULT 0,
+                    gpu_waiting       INTEGER NOT NULL DEFAULT 0,
+                    tokens_per_second REAL
+                );
+                PRAGMA user_version = 12;
+                COMMIT;"
+            ))?;
         }
         Ok(Self { conn })
     }
