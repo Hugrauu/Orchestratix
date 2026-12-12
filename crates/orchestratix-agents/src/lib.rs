@@ -6,6 +6,7 @@
 //! journal du ticket.
 
 mod ci;
+pub mod dev_lead;
 pub mod developer;
 pub mod documents;
 pub mod framing;
