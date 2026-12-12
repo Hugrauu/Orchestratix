@@ -60,7 +60,7 @@ pub struct TesterConfig {
 impl Default for TesterConfig {
     fn default() -> Self {
         Self {
-            model: "qwen2.5-coder:7b".into(),
+            model: orchestratix_core::DEFAULT_MODEL.into(),
             context_tokens: 16_384,
             max_answer_tokens: 6_144,
             temperature: 0.1,

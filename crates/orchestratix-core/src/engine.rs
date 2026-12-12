@@ -55,7 +55,7 @@ impl ChatMessage {
 /// Demande de réponse à un modèle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatRequest {
-    /// Nom du modèle, tel que le connaît le moteur (par exemple `qwen2.5-coder:7b`).
+    /// Nom du modèle, tel que le connaît le moteur (par exemple `qwen3.6:35b-a3b`).
     pub model: String,
     /// Conversation, du plus ancien au plus récent message.
     pub messages: Vec<ChatMessage>,

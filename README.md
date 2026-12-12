@@ -78,7 +78,7 @@ Le script vérifie et installe ce qui manque, puis déploie tout. On peut le rel
 
 1. Paquets système (`build-essential`, `git`, `curl`, `python3`, Docker et `docker compose`) ; vous êtes ajouté au groupe `docker`.
 2. Rust avec rustup, si `cargo` est absent, puis compilation et installation de `orchestratix` et de la fenêtre `orchestratix-bureau` dans `~/.local/bin`, avec l'entrée « Orchestratix » dans le menu des applications (icône et lanceur dans `~/.local/share`) et les bibliothèques OpenGL de Mesa dont elle a besoin.
-3. Ollama (script officiel), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement de `qwen2.5-coder:7b`.
+3. Ollama (script officiel, mis à jour s'il est plus ancien que la 0.30), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement de `qwen3.6:35b-a3b` (environ 24 Go, voir « Le modèle » plus bas).
 4. Forgejo 15 (version à support long) et son exécuteur de CI, dans Docker (`deploy/forgejo/compose.yml`), sur http://127.0.0.1:3000 uniquement.
 5. Un compte Forgejo par agent, en plus du vôtre (administrateur) : `developpeur`, `relecteur`, `testeur`, `integrateur`, `chef-de-projet` et `menage`, chacun avec son jeton et le droit d'écriture sur le dépôt. Dans Forgejo, on voit ainsi qui a fait quoi, et le relecteur peut vraiment approuver la PR du développeur. Les mots de passe sont dans `~/.config/orchestratix/forgejo-mots-de-passe`.
 6. Un dépôt privé `<vous>/jeu` avec un projet Godot 4 vide et le workflow de tests GUT, prêt pour les agents.
@@ -97,11 +97,20 @@ Pour arrêter ou relancer la forge : `docker compose -f deploy/forgejo/compose.y
 
 L'exécuteur de CI a accès au Docker de la machine pour lancer les conteneurs des tests : c'est l'équivalent d'un accès administrateur, acceptable sur une machine personnelle qui ne fait tourner que vos propres dépôts.
 
+## Le modèle
+
+Tous les agents partagent par défaut **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`, licence Apache 2.0), un mélange d'experts : 35 milliards de paramètres, dont 3 milliards seulement servent à chaque token. Il est trop gros pour une carte de 8 Go (environ 24 Go), mais ce n'est pas un problème : depuis la 0.30, Ollama met sur la carte les couches communes (attention, cache) et laisse les experts en mémoire vive, que le processeur lit vite puisque peu d'entre eux travaillent à la fois.
+
+- Il faut 32 Go de mémoire vive et environ 28 Go libres sur le disque.
+- `orchestratix modeles` (ou `ollama ps`) montre la part en VRAM et la part en mémoire vive une fois le modèle chargé.
+- Orchestratix désactive la réflexion du modèle (`think: false`) : elle consommerait le budget de tokens de la réponse et des minutes de calcul.
+- Pour revenir à l'ancien modèle, ou en essayer un autre : `ORCHESTRATIX_MODELE=qwen2.5-coder:7b` dans `~/.config/orchestratix/env`, ou `./installer.sh --modele NOM`. Les variables `ORCHESTRATIX_MODELE_RELECTEUR`, `_TESTEUR`, `_CHEF`, `_RESPONSABLE_DEV` et `_QUALITE` changent le modèle d'un seul rôle.
+
 ## Prérequis (installation à la main)
 
 - Ubuntu 26.04 (seule cible visée).
 - Rust stable via [rustup](https://rustup.rs) ; la version est fixée par `rust-toolchain.toml` (version minimale : 1.89, édition 2024).
-- [Ollama](https://ollama.com) en local, avec au moins un modèle (par exemple `ollama pull qwen2.5-coder:7b`).
+- [Ollama](https://ollama.com) en local, avec au moins un modèle (par exemple `ollama pull qwen3.6:35b-a3b`).
 - [Forgejo](https://forgejo.org) en local pour faire travailler les agents (voir plus bas).
 
 ```sh
@@ -115,7 +124,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 cargo build --release
 ./target/release/orchestratix postes
 ./target/release/orchestratix modeles
-./target/release/orchestratix demander -m qwen2.5-coder:7b -s "Tu es développeur Godot." "Écris un script GDScript qui fait clignoter un Label."
+./target/release/orchestratix demander -m qwen3.6:35b-a3b -s "Tu es développeur Godot." "Écris un script GDScript qui fait clignoter un Label."
 ./target/release/orchestratixd          # Ctrl+C pour arrêter
 ```
 
@@ -145,7 +154,7 @@ L'adresse d'Ollama se règle avec `--ollama` ou `ORCHESTRATIX_OLLAMA_URL` (par d
    orchestratix ticket creer "Afficher le score" --depot hugo/jeu \
        -d "Le joueur doit voir son score en haut à gauche." \
        -c "Un Label montre le score" -c "Le score augmente de 1 à chaque point"
-   orchestratix travailler 1 --modele qwen2.5-coder:7b
+   orchestratix travailler 1 --modele qwen3.6:35b-a3b
    orchestratix ticket voir 1
    ```
 

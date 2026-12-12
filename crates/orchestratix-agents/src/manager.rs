@@ -72,7 +72,7 @@ pub struct ManagerConfig {
 impl Default for ManagerConfig {
     fn default() -> Self {
         Self {
-            model: "qwen2.5-coder:7b".into(),
+            model: orchestratix_core::DEFAULT_MODEL.into(),
             context_tokens: 16_384,
             max_answer_tokens: 4_096,
             temperature: 0.2,
