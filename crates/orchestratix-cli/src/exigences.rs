@@ -454,3 +454,57 @@ pub fn matrix(store: &Store, depot: &str) -> Result {
     println!("\n{ok}/{} exigence(s) conforme(s).", rows.len());
     Ok(())
 }
+
+/// Audit du responsable qualité : ce qui empêche encore la recette.
+pub fn audit(store: &Store, depot: &str, version: Option<&str>) -> Result {
+    check_repo(depot)?;
+    let a = orchestratix_agents::quality::audit(store, depot, version)?;
+    let scope = version.map_or_else(|| depot.to_string(), |v| format!("{depot} {v}"));
+    let list = |ids: Vec<String>| ids.join(", ");
+    let lines: [(&str, Vec<String>); 8] = [
+        (
+            "Exigences pas encore validées par Hugo",
+            a.not_baselined.iter().map(ToString::to_string).collect(),
+        ),
+        (
+            "Exigences sans vérification",
+            a.not_covered.iter().map(ToString::to_string).collect(),
+        ),
+        (
+            "Vérifications pas encore relues par la qualité",
+            a.unreviewed.iter().map(ToString::to_string).collect(),
+        ),
+        (
+            "Exigences non conformes",
+            a.non_compliant.iter().map(ToString::to_string).collect(),
+        ),
+        (
+            "Exigences pas encore vérifiées",
+            a.not_verified.iter().map(ToString::to_string).collect(),
+        ),
+        (
+            "Anomalies ouvertes",
+            a.open_anomalies.iter().map(ToString::to_string).collect(),
+        ),
+        (
+            "Tâches pas terminées",
+            a.open_tasks.iter().map(ToString::to_string).collect(),
+        ),
+        (
+            "Démonstrations à jouer à la recette",
+            a.demonstrations.iter().map(ToString::to_string).collect(),
+        ),
+    ];
+    println!("Audit qualité de {scope}");
+    for (label, ids) in lines {
+        if !ids.is_empty() {
+            println!("  {label} : {}", list(ids));
+        }
+    }
+    if a.ready_for_acceptance() {
+        println!("Prêt pour la recette.");
+    } else {
+        println!("Pas encore prêt pour la recette.");
+    }
+    Ok(())
+}
