@@ -7,6 +7,7 @@
 
 mod app;
 mod command;
+mod office;
 mod style;
 
 use std::path::PathBuf;
