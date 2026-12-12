@@ -1267,6 +1267,9 @@ async fn synchronize(
                     );
                 }
             }
+            Err(orchestratix_agents::sync::SyncError::Forge(e)) if e.is_not_found() => {
+                forget_missing_repository(&repo);
+            }
             Err(e) => {
                 eprintln!("Synchronisation de {repo} avec Forgejo impossible : {e}");
                 ok = false;
@@ -1274,6 +1277,23 @@ async fn synchronize(
         }
     }
     ok
+}
+
+/// Dépôts introuvables dans Forgejo pendant cette séance (supprimés ou mal
+/// nommés) : signalés une fois, puis ignorés.
+static MISSING_REPOSITORIES: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+fn forget_missing_repository(repo: &str) {
+    let mut missing = MISSING_REPOSITORIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if missing.insert(repo.to_string()) {
+        eprintln!(
+            "Dépôt {repo} introuvable dans Forgejo (supprimé ou mal nommé) : ignoré. \
+Vérifiez ORCHESTRATIX_DEPOT (nouveau terminal après ./installer.sh)."
+        );
+    }
 }
 
 /// Dépôts connus de la base, plus ceux passés en option.
@@ -1292,6 +1312,10 @@ fn known_repositories(store: &Store, extra: &[String]) -> Option<Vec<String>> {
     }
     repos.sort();
     repos.dedup();
+    let missing = MISSING_REPOSITORIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    repos.retain(|r| !missing.contains(r));
     Some(repos)
 }
 
@@ -1324,6 +1348,9 @@ async fn tidy(
                 if verbose && r.is_empty() {
                     println!("Ménage ({repo}) : rien à ranger.");
                 }
+            }
+            Err(orchestratix_agents::janitor::TidyError::Forge(e)) if e.is_not_found() => {
+                forget_missing_repository(&repo);
             }
             Err(e) => {
                 eprintln!("Ménage de {repo} impossible : {e}");
