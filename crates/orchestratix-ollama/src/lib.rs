@@ -5,6 +5,8 @@
 //! de maintien en mémoire d'un modèle (`keep_alive`) et de le décharger : le
 //! planificateur GPU d'Orchestratix garde ainsi la main sur la VRAM.
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orchestratix_core::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason};
@@ -98,6 +100,9 @@ pub struct OllamaClient {
     base_url: String,
     keep_alive: String,
     timeouts: Timeouts,
+    thinking_budget: u32,
+    /// Modèles qui ont refusé de réfléchir : on ne le leur redemande plus.
+    no_thinking: Arc<Mutex<HashSet<String>>>,
 }
 
 impl OllamaClient {
@@ -111,7 +116,18 @@ impl OllamaClient {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             keep_alive: "10m".to_owned(),
             timeouts: Timeouts::default(),
+            thinking_budget: 0,
+            no_thinking: Arc::default(),
         }
+    }
+
+    /// Laisse les modèles qui savent le faire réfléchir avant de répondre,
+    /// avec `budget` tokens de réflexion en plus de la réponse (0 : pas de
+    /// réflexion). La réflexion rend les réponses plus sûres mais plus
+    /// lentes ; un modèle qui ne réfléchit pas répond simplement sans.
+    pub fn with_thinking(mut self, budget: u32) -> Self {
+        self.thinking_budget = budget;
+        self
     }
 
     /// Change les délais des appels au modèle.
@@ -207,6 +223,7 @@ impl OllamaClient {
         let mut buffer = Vec::new();
         let mut content = String::new();
         let mut parts = 0u32;
+        let mut thinking_parts = 0u32;
         let mut last_data = Instant::now();
         let mut last_progress = Instant::now();
         let mut checked_at = 0u32;
@@ -254,6 +271,9 @@ impl OllamaClient {
                 }
                 if let Some(m) = &part.message {
                     content.push_str(&m.content);
+                    if !m.thinking.is_empty() {
+                        thinking_parts += 1;
+                    }
                 }
                 if part.done {
                     finished = Some(part);
@@ -299,9 +319,14 @@ impl OllamaClient {
                     );
                 } else {
                     tracing::info!(
-                        "{model} : {parts} tokens écrits en {} ({:.1} tokens/s)",
+                        "{model} : {parts} tokens écrits en {} ({:.1} tokens/s){}",
                         human(elapsed),
-                        f64::from(parts) / elapsed.as_secs_f64().max(0.001)
+                        f64::from(parts) / elapsed.as_secs_f64().max(0.001),
+                        if thinking_parts > 0 {
+                            format!(", dont {thinking_parts} de réflexion")
+                        } else {
+                            String::new()
+                        }
                     );
                 }
             }
@@ -322,6 +347,42 @@ impl OllamaClient {
             duration: Duration::from_nanos(done.total_duration),
             stop,
         })
+    }
+
+    /// Un appel à `/api/chat`, avec ou sans réflexion.
+    async fn chat_with(
+        &self,
+        request: &ChatRequest,
+        think: bool,
+    ) -> Result<ChatResponse, OllamaError> {
+        // La réflexion compte dans num_predict et occupe le contexte : on
+        // lui ajoute son budget pour garder intact celui de la réponse.
+        let extra = if think { self.thinking_budget } else { 0 };
+        let has_options = request.temperature.is_some()
+            || request.context_tokens.is_some()
+            || request.max_tokens.is_some();
+        let body = wire::ChatBody {
+            model: &request.model,
+            messages: request.messages.iter().map(wire::Message::from).collect(),
+            stream: true,
+            // Toujours explicite : un modèle qui réfléchit par défaut
+            // (Qwen3.6…) dépenserait sinon en réflexion le budget de la
+            // réponse. Ollama ignore `false` pour les autres modèles.
+            think: Some(think),
+            keep_alive: wire::KeepAlive::Text(&self.keep_alive),
+            options: has_options.then_some(wire::Options {
+                temperature: request.temperature,
+                num_ctx: request.context_tokens.map(|n| n + extra),
+                num_predict: request.max_tokens.map(|n| n + extra),
+            }),
+            format: request
+                .json_schema
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(OllamaError::Schema)?,
+        };
+        self.stream_chat(&request.model, &body).await
     }
 
     async fn decode<T: for<'de> Deserialize<'de>>(
@@ -385,32 +446,24 @@ impl Engine for OllamaClient {
     type Error = OllamaError;
 
     async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, OllamaError> {
-        let has_options = request.temperature.is_some()
-            || request.context_tokens.is_some()
-            || request.max_tokens.is_some();
-        let body = wire::ChatBody {
-            model: &request.model,
-            messages: request.messages.iter().map(wire::Message::from).collect(),
-            stream: true,
-            // Les modèles qui réfléchissent avant de répondre (Qwen3.6…)
-            // dépenseraient en réflexion le budget de tokens de la réponse
-            // et des minutes de calcul : les agents veulent la réponse seule.
-            // Sans effet sur les modèles qui ne réfléchissent pas.
-            think: Some(false),
-            keep_alive: wire::KeepAlive::Text(&self.keep_alive),
-            options: has_options.then_some(wire::Options {
-                temperature: request.temperature,
-                num_ctx: request.context_tokens,
-                num_predict: request.max_tokens,
-            }),
-            format: request
-                .json_schema
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(OllamaError::Schema)?,
-        };
-        self.stream_chat(&request.model, &body).await
+        let think = self.thinking_budget > 0
+            && !self
+                .no_thinking
+                .lock()
+                .is_ok_and(|m| m.contains(&request.model));
+        match self.chat_with(request, think).await {
+            Err(OllamaError::Api {
+                status: 400,
+                message,
+            }) if think && message.contains("does not support thinking") => {
+                tracing::info!("{} ne sait pas réfléchir : réponse directe", request.model);
+                if let Ok(mut m) = self.no_thinking.lock() {
+                    m.insert(request.model.clone());
+                }
+                self.chat_with(request, false).await
+            }
+            other => other,
+        }
     }
 
     async fn unload(&self, model: &str) -> Result<(), OllamaError> {
@@ -517,6 +570,8 @@ mod wire {
     pub struct ReplyMessage {
         #[serde(default)]
         pub content: String,
+        #[serde(default)]
+        pub thinking: String,
     }
 
     #[derive(Deserialize)]
@@ -567,7 +622,7 @@ mod wire {
 mod tests {
     use super::*;
     use serde_json::json;
-    use wiremock::matchers::{body_json, method, path};
+    use wiremock::matchers::{body_json, body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Réponse en flux, une ligne JSON par morceau, comme Ollama.
@@ -629,6 +684,68 @@ mod tests {
         assert_eq!(resp.prompt_tokens, 12);
         assert_eq!(resp.completion_tokens, 3);
         assert_eq!(resp.duration, Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn thinking_adds_its_budget_and_keeps_only_the_answer() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(body_json(json!({
+                "model": "qwen3.6:35b-a3b",
+                "messages": [{"role": "user", "content": "2+2 ?"}],
+                "stream": true,
+                "think": true,
+                "keep_alive": "10m",
+                "options": {"num_ctx": 9096, "num_predict": 1100}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ndjson(&[
+                json!({"message": {"role": "assistant", "content": "", "thinking": "Deux et deux…"}, "done": false}),
+                json!({"message": {"role": "assistant", "content": "4"}, "done": false}),
+                json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop"}),
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = OllamaClient::new(server.uri()).with_thinking(1000);
+        let mut req = ChatRequest::new("qwen3.6:35b-a3b", vec![ChatMessage::user("2+2 ?")]);
+        req.context_tokens = Some(8096);
+        req.max_tokens = Some(100);
+        let resp = client.chat(&req).await.unwrap();
+        assert_eq!(resp.message, ChatMessage::assistant("4"));
+    }
+
+    #[tokio::test]
+    async fn model_without_thinking_is_asked_again_without_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(body_partial_json(json!({"think": true})))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(
+                    json!({"error": "\"qwen2.5-coder:7b\" does not support thinking"}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(body_partial_json(json!({"think": false})))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ndjson(&[
+                json!({"message": {"role": "assistant", "content": "ok"}, "done": false}),
+                json!({"message": {"role": "assistant", "content": ""}, "done": true}),
+            ])))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = OllamaClient::new(server.uri()).with_thinking(1000);
+        let req = ChatRequest::new("qwen2.5-coder:7b", vec![ChatMessage::user("Bonjour")]);
+        assert_eq!(client.chat(&req).await.unwrap().message.content, "ok");
+        // Le refus est retenu : le deuxième appel ne redemande pas.
+        assert_eq!(client.chat(&req).await.unwrap().message.content, "ok");
     }
 
     #[test]
