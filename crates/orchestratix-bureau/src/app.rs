@@ -37,6 +37,15 @@ pub struct App {
     team: Option<Child>,
     confirm_stop: bool,
     office: crate::office::Office,
+    /// Dépôts Forgejo accessibles, pour le choix du dépôt courant.
+    repos: Vec<String>,
+    /// Liste des dépôts en cours de lecture (`orchestratix depot liste`).
+    repo_list: Option<Run>,
+    /// Fenêtre « Nouveau dépôt » : nom et instructions de départ.
+    new_repo: Option<(String, String)>,
+    /// Relire les réglages quand la commande en cours sera finie.
+    reload_after_run: bool,
+    ctx: egui::Context,
 }
 
 impl App {
@@ -70,7 +79,33 @@ impl App {
             team: None,
             confirm_stop: false,
             office: crate::office::Office::default(),
+            repos: Vec::new(),
+            repo_list: None,
+            new_repo: None,
+            reload_after_run: false,
+            ctx: cc.egui_ctx.clone(),
         }
+        .with_repository_list(&cc.egui_ctx)
+    }
+
+    /// Lit la liste des dépôts en fond, sans l'afficher dans la console.
+    fn with_repository_list(mut self, ctx: &egui::Context) -> Self {
+        self.list_repositories(ctx);
+        self
+    }
+
+    fn list_repositories(&mut self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.repo_list = self
+            .launcher
+            .run("depot liste", move || ctx.request_repaint())
+            .ok();
+    }
+
+    /// Lance une commande qui change le dépôt courant.
+    fn launch_repository_command(&mut self, ctx: &egui::Context, line: String) {
+        self.launch(ctx, line);
+        self.reload_after_run = self.run.is_some();
     }
 
     fn refresh(&mut self) {
@@ -97,6 +132,30 @@ impl App {
                 .collect(),
             None => Vec::new(),
         };
+        if let Some(list) = &self.repo_list
+            && let Some(ok) = list.outcome()
+        {
+            if ok {
+                let lines = list
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                self.repos = lines
+                    .into_iter()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| orchestratix_forgejo_name(l))
+                    .collect();
+            }
+            self.repo_list = None;
+        }
+        if self.reload_after_run && self.run.as_ref().is_some_and(|r| r.outcome().is_some()) {
+            self.reload_after_run = false;
+            self.launcher.reload_settings();
+            // Un dépôt vient peut-être d'être créé.
+            let ctx = self.ctx.clone();
+            self.list_repositories(&ctx);
+        }
         // Équipe lancée d'ici puis terminée : on relève sa fin.
         if let Some(child) = &mut self.team
             && child.try_wait().ok().flatten().is_some()
@@ -144,6 +203,8 @@ impl App {
                 (false, _) => "équipe arrêtée".into(),
             };
             ui.label(RichText::new(team).color(MUTED));
+            ui.separator();
+            self.repository_picker(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.snap.team.running {
                     if ui.button("Arrêter l'équipe").clicked() {
@@ -179,6 +240,59 @@ impl App {
                     );
             });
         });
+    }
+
+    /// Choix du dépôt courant et création d'un dépôt.
+    fn repository_picker(&mut self, ui: &mut egui::Ui) {
+        let current = self.launcher.current_repository();
+        ui.label(RichText::new("Dépôt").color(MUTED));
+        let mut choices = self.repos.clone();
+        if let Some(c) = &current
+            && !choices.contains(c)
+        {
+            choices.insert(0, c.clone());
+        }
+        let mut picked = None;
+        egui::ComboBox::from_id_salt("depot")
+            .selected_text(current.as_deref().unwrap_or("aucun"))
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                if choices.is_empty() {
+                    ui.label(
+                        RichText::new(if self.repo_list.is_some() {
+                            "lecture de Forgejo…"
+                        } else {
+                            "aucun dépôt trouvé dans Forgejo"
+                        })
+                        .color(MUTED),
+                    );
+                }
+                for name in &choices {
+                    if ui
+                        .selectable_label(current.as_ref() == Some(name), name)
+                        .clicked()
+                        && current.as_ref() != Some(name)
+                    {
+                        picked = Some(name.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "Dépôt sur lequel travaillent les agents (objectifs, ménage, matrice…). \
+Une équipe déjà lancée le prend en compte à son redémarrage.",
+            );
+        if let Some(name) = picked {
+            let ctx = ui.ctx().clone();
+            self.launch_repository_command(&ctx, format!("depot choisir {}", quote(&name)));
+        }
+        if ui
+            .button("Nouveau dépôt…")
+            .on_hover_text("Crée un dépôt prêt pour les agents, avec des instructions de départ")
+            .clicked()
+        {
+            self.new_repo = Some((String::new(), String::new()));
+        }
     }
 
     fn stats_bar(&mut self, ui: &mut egui::Ui) {
@@ -587,6 +701,78 @@ impl App {
         }
     }
 
+    fn new_repository_modal(&mut self, ctx: &egui::Context) {
+        let Some((name, instructions)) = &mut self.new_repo else {
+            return;
+        };
+        let mut close = false;
+        let mut create = None;
+        egui::Modal::new(egui::Id::unique("nouveau-depot")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(RichText::new("Nouveau dépôt").heading().strong());
+            ui.label(
+                RichText::new(
+                    "Dépôt privé dans Forgejo, avec un projet Godot 4 vide, les tests GUT en CI \
+et les comptes des agents. Il devient le dépôt courant.",
+                )
+                .small()
+                .color(MUTED),
+            );
+            ui.add_space(6.0);
+            ui.label("Nom");
+            ui.add(
+                egui::TextEdit::singleline(name)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("casse-briques"),
+            );
+            ui.add_space(4.0);
+            ui.label("Instructions de départ");
+            ui.add(
+                egui::TextEdit::multiline(instructions)
+                    .desired_rows(6)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(
+                        "Ce que l'équipe doit construire. Le chef de projet en fait un objectif, \
+vous pose ses questions puis écrit le cahier des charges.",
+                    ),
+            );
+            let valid = !name.trim().is_empty()
+                && name
+                    .trim()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if !name.trim().is_empty() && !valid {
+                ui.colored_label(
+                    Color32::from_rgb(0xf8, 0x71, 0x71),
+                    "Lettres sans accent, chiffres, - _ . seulement",
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(valid, egui::Button::new(RichText::new("Créer").strong()))
+                    .clicked()
+                {
+                    let mut line = format!("depot creer {}", quote(name.trim()));
+                    if !instructions.trim().is_empty() {
+                        line.push_str(&format!(" --objectif {}", quote(instructions.trim())));
+                    }
+                    create = Some(line);
+                }
+                if ui.button("Annuler").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if let Some(line) = create {
+            self.launch_repository_command(ctx, line);
+            close = true;
+        }
+        if close {
+            self.new_repo = None;
+        }
+    }
+
     fn stop_modal(&mut self, ctx: &egui::Context) {
         if !self.confirm_stop {
             return;
@@ -645,6 +831,12 @@ fn ci_overview(records: &[orchestratix_store::CiRecord]) -> String {
     parts.join(" · ")
 }
 
+/// Vrai pour un nom de dépôt `proprietaire/nom`.
+fn orchestratix_forgejo_name(line: &str) -> bool {
+    matches!(line.split_once('/'), Some((o, n)) if !o.is_empty() && !n.is_empty() && !n.contains('/'))
+        && !line.contains(char::is_whitespace)
+}
+
 fn quote(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -693,6 +885,7 @@ impl eframe::App for App {
         });
 
         self.questions_modal(&ctx);
+        self.new_repository_modal(&ctx);
         self.stop_modal(&ctx);
     }
 }

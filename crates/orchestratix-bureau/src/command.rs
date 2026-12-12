@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Commandes proposées à côté du champ, avec ce qu'elles font.
-pub const COMMANDS: [(&str, &str); 16] = [
+pub const COMMANDS: [(&str, &str); 17] = [
     ("travailler ", "Développeur sur un ticket"),
     ("relire ", "Relecteur sur la PR d'un ticket"),
     ("tester ", "Testeur dev : tests d'abord ou verdict de la CI"),
@@ -16,15 +16,16 @@ pub const COMMANDS: [(&str, &str); 16] = [
     ("cycle ", "Fait avancer un ticket d'une étape"),
     ("debloquer ", "Chef de projet : reprend un ticket bloqué"),
     ("menage", "Responsable qualité : ménage et failles"),
-    ("objectif \"\" --depot ", "Nouvel objectif à cadrer"),
+    ("objectif \"\"", "Nouvel objectif à cadrer (dépôt courant)"),
     ("ticket liste", "Liste des tickets"),
     ("ticket voir ", "Un ticket et son journal"),
     ("ticket abandonner ", "Abandonne un ticket"),
     ("ordre liste", "Ordres en attente"),
     ("synchroniser", "Tickets ↔ Forgejo"),
-    ("matrice --depot ", "Matrice de conformité"),
+    ("matrice", "Matrice de conformité du dépôt courant"),
     ("metriques", "Métriques du projet"),
-    ("audit --depot ", "Audit qualité"),
+    ("audit", "Audit qualité du dépôt courant"),
+    ("depot liste", "Dépôts Forgejo accessibles"),
 ];
 
 /// Découpe une ligne de commande en mots, comme un terminal : les
@@ -123,13 +124,31 @@ impl Launcher {
         }
         cmd.args(words);
         for (key, value) in &self.settings {
-            if std::env::var_os(key).is_none() {
+            // Le dépôt courant est celui du fichier : `depot choisir` l'y écrit.
+            if key == REPOSITORY_KEY || std::env::var_os(key).is_none() {
                 cmd.env(key, value);
             }
         }
         // Pas de couleurs dans la sortie affichée par l'interface.
         cmd.env("NO_COLOR", "1");
         cmd
+    }
+
+    /// Relit le fichier des réglages (après `depot choisir` ou `creer`).
+    pub fn reload_settings(&mut self) {
+        self.settings = load_settings();
+    }
+
+    /// Dépôt courant : celui du fichier des réglages, sinon celui de
+    /// l'environnement.
+    pub fn current_repository(&self) -> Option<String> {
+        self.settings
+            .iter()
+            .rev()
+            .find(|(k, _)| k == REPOSITORY_KEY)
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var(REPOSITORY_KEY).ok())
+            .filter(|v| !v.is_empty())
     }
 
     /// Lance une commande tapée par Hugo.
@@ -271,6 +290,17 @@ fn strip_ansi(line: &str) -> String {
 pub fn interrupt(pid: u32) -> Result<(), String> {
     let pid = rustix::process::Pid::from_raw(pid as i32).ok_or("numéro de processus invalide")?;
     rustix::process::kill_process(pid, rustix::process::Signal::INT).map_err(|e| e.to_string())
+}
+
+/// Variable du dépôt courant.
+pub const REPOSITORY_KEY: &str = "ORCHESTRATIX_DEPOT";
+
+/// Réglages du fichier d'environnement, s'il existe.
+pub fn load_settings() -> Vec<(String, String)> {
+    settings_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|text| read_settings(&text))
+        .unwrap_or_default()
 }
 
 /// Fichier d'environnement écrit par `installer.sh`
