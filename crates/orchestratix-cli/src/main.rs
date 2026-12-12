@@ -61,7 +61,7 @@ enum Command {
     Modeles,
     /// Pose une question à un modèle, en passant par la file d'attente GPU.
     Demander {
-        /// Modèle à utiliser (par exemple qwen2.5-coder:7b).
+        /// Modèle à utiliser (par exemple qwen3.6:35b-a3b).
         #[arg(short, long)]
         modele: String,
         /// Consignes données au modèle (prompt de rôle).
@@ -382,7 +382,7 @@ struct TeamArgs {
         short,
         long,
         env = "ORCHESTRATIX_MODELE",
-        default_value = "qwen2.5-coder:7b"
+        default_value = orchestratix_core::DEFAULT_MODEL
     )]
     modele: String,
     /// Modèle du relecteur (par défaut celui du développeur).
@@ -1049,10 +1049,20 @@ async fn modeles(url: &str) -> Result {
     let client = OllamaClient::new(url);
     let (installed, loaded) = tokio::try_join!(client.installed_models(), client.loaded_models())?;
     if installed.is_empty() {
-        println!("Aucun modèle installé. Exemple : ollama pull qwen2.5-coder:7b");
+        println!(
+            "Aucun modèle installé. Exemple : ollama pull {}",
+            orchestratix_core::DEFAULT_MODEL
+        );
     }
     for m in &installed {
         let state = match loaded.iter().find(|l| l.name == m.name) {
+            // Un mélange d'experts trop gros pour la carte garde ses experts
+            // en mémoire vive : c'est voulu, on l'affiche.
+            Some(l) if l.size_vram < l.size => format!(
+                "chargé, {} en VRAM et {} en mémoire vive",
+                gib(l.size_vram),
+                gib(l.size - l.size_vram)
+            ),
             Some(l) => format!("chargé, {} en VRAM", gib(l.size_vram)),
             None => String::new(),
         };
