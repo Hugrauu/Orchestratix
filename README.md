@@ -11,20 +11,24 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 Étape 1 de la feuille de route (socle), en cours. Ce qui existe :
 
 - le modèle métier : postes, fiches d'agents, tickets et leur cycle de vie (Nouveau, Planifié, En cours, Bloqué, En revue, Terminé, Abandonné) ;
+- l'interface commune des moteurs d'inférence et un adaptateur Ollama (réponse, liste des modèles installés et chargés, déchargement) ;
+- la file d'attente GPU : un seul appel de modèle à la fois, ordonné par priorité, qui regroupe les appels sur le modèle déjà chargé et décharge l'ancien avant d'en charger un autre ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` (pour l'instant : `orchestratix postes`).
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`.
 
 ## Organisation du code
 
 ```
 Cargo.toml                    workspace Cargo
 crates/
-  orchestratix-core/          modèle métier, sans dépendance externe
+  orchestratix-core/          modèle métier et interface des moteurs, sans dépendance externe
+  orchestratix-ollama/        adaptateur Ollama (API native)
+  orchestratix-scheduler/     file d'attente GPU
   orchestratix-daemon/        binaire orchestratixd (service de fond)
   orchestratix-cli/           binaire orchestratix (ligne de commande)
 ```
 
-Crates prévus aux étapes suivantes : adaptateur Ollama (puis llama.cpp), client Forgejo, planificateur GPU, stockage SQLite, API locale, et interface egui avec la vue open space.
+Crates prévus aux étapes suivantes : adaptateur llama.cpp, client Forgejo, stockage SQLite, API locale, et interface egui avec la vue open space.
 
 Choix de conception :
 
@@ -35,8 +39,8 @@ Choix de conception :
 ## Prérequis
 
 - Ubuntu 26.04 (seule cible visée).
-- Rust stable via [rustup](https://rustup.rs) ; la version est fixée par `rust-toolchain.toml` (version minimale : 1.85, édition 2024).
-- Plus tard : Ollama et Forgejo en local.
+- Rust stable via [rustup](https://rustup.rs) ; la version est fixée par `rust-toolchain.toml` (version minimale : 1.88, édition 2024).
+- [Ollama](https://ollama.com) en local, avec au moins un modèle (par exemple `ollama pull qwen2.5-coder:7b`). Forgejo viendra plus tard.
 
 ```sh
 sudo apt install build-essential
@@ -48,10 +52,16 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```sh
 cargo build --release
 ./target/release/orchestratix postes
+./target/release/orchestratix modeles
+./target/release/orchestratix demander -m qwen2.5-coder:7b -s "Tu es développeur Godot." "Écris un script GDScript qui fait clignoter un Label."
 ./target/release/orchestratixd          # Ctrl+C pour arrêter
 ```
 
-Le niveau de journal se règle avec `ORCHESTRATIX_LOG` (par exemple `ORCHESTRATIX_LOG=debug`).
+L'adresse d'Ollama se règle avec `--ollama` ou `ORCHESTRATIX_OLLAMA_URL` (par défaut `http://127.0.0.1:11434`). Le niveau de journal se règle avec `ORCHESTRATIX_LOG` (par exemple `ORCHESTRATIX_LOG=debug`).
+
+### Ollama et la VRAM
+
+Orchestratix utilise l'API native d'Ollama, qui seule permet de décharger un modèle. La file d'attente GPU décharge le modèle précédent avant d'en appeler un autre, et un modèle inutilisé est libéré au bout de 10 minutes. Pour qu'Ollama lui-même ne garde jamais deux modèles en mémoire, on peut aussi régler `OLLAMA_MAX_LOADED_MODELS=1` dans son service.
 
 ## Vérifier avant une PR
 
