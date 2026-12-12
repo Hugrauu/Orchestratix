@@ -36,10 +36,6 @@ use crate::developer::repository_context;
 use crate::llm;
 use crate::manager::{ManagerConfig, ManagerError, repo_of};
 
-/// Nombre d'anomalies ouvertes pour une même vérification avant de laisser
-/// la décision à Hugo.
-pub const MAX_ANOMALIES: usize = 3;
-
 /// Préfixe du titre d'une anomalie ouverte par le testeur.
 fn anomaly_prefix(v: VerificationId) -> String {
     format!("[{v}]")
@@ -65,17 +61,16 @@ pub fn uncovered(store: &Store, objective: TicketId) -> Result<Vec<Requirement>,
     Ok(baselined(store, objective)?
         .into_iter()
         .filter(|r| {
-            let of_r = || verifs.iter().filter(|v| v.requirements.contains(&r.id));
-            // Après MAX_REJECTIONS vérifications écartées par la qualité, le
-            // chef testeur ne réessaie plus : Hugo tranche.
-            !of_r().any(Verification::is_active)
-                && of_r().filter(|v| !v.is_active()).count() < MAX_REJECTIONS
+            !verifs
+                .iter()
+                .any(|v| v.is_active() && v.requirements.contains(&r.id))
         })
         .collect())
 }
 
-/// Vérifications écartées par la qualité au-delà desquelles une exigence
-/// n'est plus replanifiée automatiquement.
+/// Vérifications écartées par la qualité pour une même exigence au-delà
+/// desquelles la suivante est acceptée sans relecture, pour ne jamais
+/// rester sans plan de vérification.
 pub const MAX_REJECTIONS: usize = 2;
 
 /// Vérifications écartées par la qualité pour ces exigences, avec la raison.
@@ -140,8 +135,11 @@ fn to_run(store: &Store, global: &Ticket) -> Result<Vec<Verification>, StoreErro
             None => true,
             Some(r) if r.passed => false,
             Some(_) => {
-                let anomalies = anomalies_for(store, v.id)?;
-                anomalies.len() < MAX_ANOMALIES && anomalies.iter().all(|a| a.status().is_final())
+                // Une anomalie à la fois ; une nouvelle après chaque échec,
+                // sans limite : le travail reprend toujours.
+                anomalies_for(store, v.id)?
+                    .iter()
+                    .all(|a| a.status().is_final())
             }
         };
         if run {
@@ -411,8 +409,6 @@ pub struct Campaign {
     pub failed: Vec<(VerificationId, String)>,
     /// Anomalies ouvertes.
     pub anomalies: Vec<TicketId>,
-    /// Vérifications en échec trop souvent : à arbitrer par Hugo.
-    pub needs_hugo: Vec<VerificationId>,
     /// Démonstrations à jouer par Hugo à la recette.
     pub demonstrations: Vec<VerificationId>,
     /// Vrai si la CI de la branche principale n'a pas encore de verdict :
@@ -513,14 +509,9 @@ pub async fn run_campaign<E: Engine>(
             }
             Err(reason) => {
                 store.record_result(v.id, false, Some(&commit), &reason)?;
-                let previous = anomalies_for(store, v.id)?.len();
-                if previous >= MAX_ANOMALIES {
-                    report.needs_hugo.push(v.id);
-                } else {
-                    report
-                        .anomalies
-                        .push(open_anomaly(store, &global, &v, &reason, &commit)?);
-                }
+                report
+                    .anomalies
+                    .push(open_anomaly(store, &global, &v, &reason, &commit)?);
                 report.failed.push((v.id, reason));
             }
         }
@@ -537,17 +528,6 @@ pub async fn run_campaign<E: Engine>(
             ", anomalie(s) ouverte(s) : {}",
             report
                 .anomalies
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    if !report.needs_hugo.is_empty() {
-        note.push_str(&format!(
-            ", à arbitrer par Hugo (déjà {MAX_ANOMALIES} anomalies) : {}",
-            report
-                .needs_hugo
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
@@ -789,7 +769,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_verifications_are_replanned_then_left_to_hugo() {
+    async fn rejected_verifications_are_replanned_then_accepted() {
         let mut store = Store::open_in_memory().unwrap();
         let (goal, _, reqs) = setup(&mut store);
         let good = json!({"verifications": [
@@ -828,10 +808,25 @@ mod tests {
         store
             .review_verification(ids[0], false, "toujours pas")
             .unwrap();
-        // Deux refus : le chef testeur ne réessaie plus, l'audit le signale.
-        assert!(objectives_to_verify(&store).unwrap().is_empty());
+        // Deux refus : le chef testeur réessaie, et la qualité accepte
+        // la vérification suivante sans relecture.
+        assert_eq!(objectives_to_verify(&store).unwrap(), [goal]);
+        let third =
+            json!({"verifications": [verif("Vies", "T", &["EXG-001"], "test/test_vies.gd")]})
+                .to_string();
+        let ids = with_queue(&[&third], async |q| {
+            plan_verification(q, &mut store, goal, &cfg()).await
+        })
+        .await
+        .unwrap();
+        let (accepted, _) = with_queue(&[], async |q| {
+            crate::quality::review_verifications(q, &mut store, goal, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted, ids);
         let a = crate::quality::audit(&store, "hugo/cb", None).unwrap();
-        assert_eq!(a.not_covered, [reqs[0]]);
+        assert!(a.not_covered.is_empty(), "{a:?}");
     }
 
     async fn forge(ci: &str, test_file: &str) -> MockServer {

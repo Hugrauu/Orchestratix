@@ -32,7 +32,14 @@ use crate::llm;
 const RESTART_NOTE: &str = "Chef de projet : ticket relancé";
 /// Hugo relance un ticket : le compte des relances repart de zéro.
 const HUGO_RELAUNCH_NOTE: &str = "Hugo relance le ticket";
-/// Début de la note laissée quand le chef de projet passe la main à Hugo.
+/// Remise à plat automatique : le compte des relances repart de zéro.
+const FLATTEN_NOTE: &str =
+    "Chef de projet : remise à plat, relances et redécoupages épuisés, le ticket repart de zéro";
+/// Notes après lesquelles les relances sont recomptées (l'ancienne attente
+/// d'Hugo comprise, pour reprendre les tickets qui l'attendaient).
+const RESET_NOTES: [&str; 3] = [HUGO_RELAUNCH_NOTE, FLATTEN_NOTE, NEEDS_HUGO_NOTE];
+/// Note des anciennes versions, quand le chef de projet passait la main à
+/// Hugo : ces tickets sont repris comme les autres.
 const NEEDS_HUGO_NOTE: &str = "Chef de projet : à arbitrer par Hugo";
 
 /// Réglages de l'agent chef de projet.
@@ -117,18 +124,6 @@ pub enum Resolution {
     },
     /// Objectif bloqué au découpage, découpé à nouveau.
     Planned(GoalPlan),
-    /// Plus rien à tenter sur une tâche liée à des exigences : elle est
-    /// abandonnée, la campagne de vérification rouvrira une anomalie si une
-    /// exigence n'est pas tenue.
-    Abandoned {
-        /// Pourquoi.
-        reason: String,
-    },
-    /// Le chef de projet ne peut plus rien tenter : le ticket reste bloqué.
-    NeedsHugo {
-        /// Pourquoi.
-        reason: String,
-    },
 }
 
 /// Échec du chef de projet.
@@ -370,27 +365,40 @@ pub async fn resolve_blocked<E: Engine>(
                 .await
                 .map(Resolution::Planned);
         }
-        return needs_hugo(store, id, "objectif bloqué alors qu'il est déjà découpé");
-    }
-    let events = store.events(id)?;
-    if let Some(last) = events.last()
-        && last.note.starts_with(NEEDS_HUGO_NOTE)
-    {
-        return Ok(Resolution::NeedsHugo {
-            reason: last.note.clone(),
+        // Déjà découpé : le travail est dans ses tickets, l'objectif repart.
+        let reason = "objectif déjà découpé, il reprend avec ses tickets";
+        store.transition(
+            &mut ticket,
+            TicketStatus::InProgress,
+            &format!("Chef de projet : {reason}"),
+        )?;
+        return Ok(Resolution::Restarted {
+            closed_pull_request: None,
+            rewritten: false,
+            reason: reason.into(),
         });
     }
+    let mut events = store.events(id)?;
     let repo = repo_of(&ticket)?;
-    let since_hugo = events
-        .iter()
-        .rposition(|e| e.note.starts_with(HUGO_RELAUNCH_NOTE))
-        .map_or(0, |i| i + 1);
-    let restarts = events[since_hugo..]
-        .iter()
-        .filter(|e| e.note.starts_with(RESTART_NOTE))
-        .count();
-    let can_restart = restarts < config.max_restarts;
+    // Plus rien à tenter (relances et redécoupages épuisés) : remise à plat,
+    // le compte des relances repart de zéro. Aucun ticket n'attend Hugo.
+    let restarts_since = |events: &[orchestratix_store::TicketEvent]| {
+        let from = events
+            .iter()
+            .rposition(|e| RESET_NOTES.iter().any(|n| e.note.starts_with(n)))
+            .map_or(0, |i| i + 1);
+        events[from..]
+            .iter()
+            .filter(|e| e.note.starts_with(RESTART_NOTE))
+            .count()
+    };
     let can_split = split_depth(store, &ticket)? < MAX_SPLIT_DEPTH;
+    if restarts_since(&events) >= config.max_restarts && !can_split {
+        store.add_note(id, FLATTEN_NOTE)?;
+        events = store.events(id)?;
+    }
+    let restarts = restarts_since(&events);
+    let can_restart = restarts < config.max_restarts;
 
     // Conflit de fusion : pas besoin du modèle, on repart de zéro.
     if let Some(n) = ticket.pull_request
@@ -421,8 +429,9 @@ pub async fn resolve_blocked<E: Engine>(
         allowed.push("split");
     }
     if allowed.is_empty() {
-        let reason = format!("déjà relancé {restarts} fois et déjà redécoupé");
-        return give_up(forge, store, &mut ticket, &repo, &reason).await;
+        // Réponses coupées sur un ticket qui ne se redécoupe plus : on
+        // relance quand même, réécrit.
+        allowed.push("retry");
     }
 
     info!(ticket = %id, "chef de projet : reprise d'un ticket bloqué");
@@ -504,9 +513,11 @@ réécris-le en un seul ticket",
     let (decision, reason, tasks) = match answer {
         Ok(a) => a.value,
         Err(e) => {
+            // Le modèle ne répond pas correctement : le ticket repart quand
+            // même de la branche principale, tel quel.
             let e = ManagerError::from(e);
-            store.add_note(id, &format!("Chef de projet : reprise impossible ({e})"))?;
-            return Err(e);
+            let reason = format!("reprise sans le modèle ({e})");
+            return restart(forge, store, &mut ticket, &repo, &reason, None).await;
         }
     };
 
@@ -851,13 +862,7 @@ pub fn blocked_tickets(store: &Store) -> Result<Vec<TicketId>, StoreError> {
         if t.status() != TicketStatus::Blocked {
             continue;
         }
-        let waits_for_hugo = store
-            .events(t.id)?
-            .last()
-            .is_some_and(|e| e.note.starts_with(NEEDS_HUGO_NOTE));
-        if !waits_for_hugo {
-            out.push(t.id);
-        }
+        out.push(t.id);
     }
     Ok(out)
 }
@@ -879,49 +884,6 @@ fn split_depth(store: &Store, ticket: &Ticket) -> Result<usize, StoreError> {
         parent = t.parent;
     }
     Ok(depth)
-}
-
-/// Plus rien à tenter. Une tâche qui sert des exigences est abandonnée :
-/// la campagne de vérification rouvrira une anomalie si l'exigence n'est
-/// pas tenue, sans attendre Hugo. Les autres attendent sa décision.
-async fn give_up(
-    forge: &ForgejoClient,
-    store: &mut Store,
-    ticket: &mut Ticket,
-    repo: &RepoRef,
-    reason: &str,
-) -> Result<Resolution, ManagerError> {
-    if store.ticket_requirements(ticket.id)?.is_empty() {
-        return needs_hugo(store, ticket.id, reason);
-    }
-    close_pull_request(
-        forge,
-        ticket,
-        repo,
-        &format!(
-            "Le chef de projet abandonne le ticket {} : {reason}",
-            ticket.id
-        ),
-    )
-    .await?;
-    store.transition(
-        ticket,
-        TicketStatus::Abandoned,
-        &format!(
-            "Chef de projet : abandonné ({reason}) ; la campagne de vérification rouvrira une \
-anomalie si une exigence n'est pas tenue"
-        ),
-    )?;
-    Ok(Resolution::Abandoned {
-        reason: reason.to_string(),
-    })
-}
-
-fn needs_hugo(store: &mut Store, id: TicketId, reason: &str) -> Result<Resolution, ManagerError> {
-    store.add_note(id, &format!("{NEEDS_HUGO_NOTE} ({reason})"))?;
-    Ok(Resolution::NeedsHugo {
-        reason: reason.to_string(),
-    })
 }
 
 /// Décision d'Hugo sur un ticket bloqué : il repart de zéro depuis la
@@ -1737,26 +1699,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn twice_split_task_after_two_restarts_waits_for_hugo() {
+    async fn exhausted_task_is_flattened_and_restarted() {
         let forge = forge_mock().await;
         let client = ForgejoClient::new(&forge.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
+        // Relancé deux fois et déjà redécoupé deux fois : remise à plat, le
+        // modèle réécrit le ticket qui repart de la branche principale.
         let id = exhausted_task(&mut store, 2);
-        let r = with_queue(&[], async |q| {
-            resolve_blocked(q, &client, &mut store, id, &cfg()).await
-        })
-        .await
-        .unwrap();
-        assert!(matches!(r, Resolution::NeedsHugo { .. }));
-        assert!(blocked_tickets(&store).unwrap().is_empty());
-
-        // Décision d'Hugo : le ticket repart, avec de nouveau deux relances.
-        relaunch_by_hugo(&client, &mut store, id).await.unwrap();
-        let mut t = store.ticket(id).unwrap();
-        assert_eq!(t.status(), TicketStatus::Planned);
-        store
-            .transition(&mut t, TicketStatus::Blocked, "encore")
-            .unwrap();
         let retry =
             json!({"decision": "retry", "reason": "Plus clair", "tickets": [task("Petit")]})
                 .to_string();
@@ -1775,29 +1724,70 @@ mod tests {
             ),
             "{r:?}"
         );
+        let t = store.ticket(id).unwrap();
+        assert_eq!(t.status(), TicketStatus::Planned);
+        assert_eq!(t.title, "Petit");
+        assert!(
+            store
+                .events(id)
+                .unwrap()
+                .iter()
+                .any(|e| e.note == FLATTEN_NOTE)
+        );
     }
 
     #[tokio::test]
-    async fn exhausted_task_with_requirements_is_abandoned() {
+    async fn refused_answers_still_restart_the_ticket() {
         let forge = forge_mock().await;
         let client = ForgejoClient::new(&forge.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
-        let id = exhausted_task(&mut store, 2);
-        let req = store
-            .create_requirement(orchestratix_store::NewRequirement {
-                repository: "hugo/jeu".into(),
-                statement: "Le jeu doit marcher".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        store.link_ticket_requirements(id, &[req.id]).unwrap();
-        let r = with_queue(&[], async |q| {
+        let id = exhausted_task(&mut store, 0);
+        let bad = json!({"decision": "split", "reason": "x", "tickets": []}).to_string();
+        let r = with_queue(&[&bad, &bad, &bad], async |q| {
             resolve_blocked(q, &client, &mut store, id, &cfg()).await
         })
         .await
         .unwrap();
-        assert!(matches!(r, Resolution::Abandoned { .. }), "{r:?}");
-        assert_eq!(store.ticket(id).unwrap().status(), TicketStatus::Abandoned);
+        assert!(
+            matches!(
+                r,
+                Resolution::Restarted {
+                    rewritten: false,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        assert_eq!(store.ticket(id).unwrap().status(), TicketStatus::Planned);
+    }
+
+    #[tokio::test]
+    async fn old_waiting_for_hugo_tickets_are_taken_back() {
+        let forge = forge_mock().await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let id = exhausted_task(&mut store, 2);
+        store
+            .add_note(id, &format!("{NEEDS_HUGO_NOTE} (ancienne version)"))
+            .unwrap();
+        assert_eq!(blocked_tickets(&store).unwrap(), [id]);
+        let retry =
+            json!({"decision": "retry", "reason": "Plus clair", "tickets": [task("Petit")]})
+                .to_string();
+        let r = with_queue(&[&retry], async |q| {
+            resolve_blocked(q, &client, &mut store, id, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(r, Resolution::Restarted { .. }), "{r:?}");
+        // L'ancienne attente remet le compte à zéro : pas de remise à plat.
+        assert!(
+            !store
+                .events(id)
+                .unwrap()
+                .iter()
+                .any(|e| e.note == FLATTEN_NOTE)
+        );
     }
 
     #[tokio::test]
