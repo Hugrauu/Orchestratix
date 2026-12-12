@@ -18,9 +18,10 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - l'agent développeur : il prend un ticket, lit le dépôt, demande le code au modèle sous forme de JSON contrôlé, vérifie la réponse et ouvre une pull request, puis la corrige si le relecteur le demande ;
 - l'agent relecteur : il relit le diff de la pull request au regard des critères d'acceptation, approuve ou demande des changements, et escalade le ticket au chef de projet après trois renvois ;
 - l'agent testeur : il écrit des tests GUT pour la pull request approuvée, les pousse, attend la CI de Forgejo et renvoie le journal des tests au développeur en cas d'échec ;
+- l'agent chef de projet : il découpe un objectif en tickets ordonnés, reprend les tickets bloqués (relance depuis la branche principale ou redécoupage) et calcule les métriques du projet ;
 - l'agent intégrateur, sans modèle : il fusionne (squash) la pull request approuvée et testée, met d'abord la branche à jour si `main` a avancé, puis ferme le ticket ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`.
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `metriques`.
 
 ## Organisation du code
 
@@ -32,12 +33,12 @@ crates/
   orchestratix-scheduler/     file d'attente GPU
   orchestratix-store/         stockage SQLite (tickets et journal)
   orchestratix-forgejo/       client de l'API Forgejo
-  orchestratix-agents/        comportement des agents (développeur, relecteur, testeur, intégrateur)
+  orchestratix-agents/        comportement des agents (chef de projet, développeur, relecteur, testeur, intégrateur)
   orchestratix-daemon/        binaire orchestratixd (service de fond)
   orchestratix-cli/           binaire orchestratix (ligne de commande)
 ```
 
-Prévu ensuite : chef de projet, API locale du service, adaptateur llama.cpp, et interface egui avec la vue open space.
+Prévu ensuite : sprints et rituels (point quotidien, revue de sprint), API locale du service, adaptateur llama.cpp, et interface egui avec la vue open space.
 
 Choix de conception :
 
@@ -116,7 +117,8 @@ Ensuite :
 orchestratix tester 1     # sur une PR approuvée par le relecteur
 ```
 
-Si la CI échoue, le workflow publie la fin du journal des tests en commentaire sur la PR ; le testeur le transmet au développeur et le ticket repasse « En cours ». Si elle réussit, la PR est prête à être fusionnée. 
+Si la CI échoue, le workflow publie la fin du journal des tests en commentaire sur la PR ; le testeur le transmet au développeur et le ticket repasse « En cours ». Si elle réussit, la PR est prête à être fusionnée.
+
 ### Intégration
 
 ```sh
@@ -127,7 +129,25 @@ L'intégrateur ne fusionne que si le commit en tête de la PR est à la fois cel
 
 `orchestratix cycle 1` enchaîne désormais développeur, relecteur, testeur et intégrateur jusqu'au ticket terminé ; `--sans-fusion` s'arrête à la PR approuvée et testée.
 
-Au troisième renvoi (relecture ou tests), le ticket passe « Bloqué » : c'est au chef de projet (pour l'instant, vous) de le redécouper ou de le réattribuer.
+Au troisième renvoi (relecture ou tests), le ticket passe « Bloqué » pour le chef de projet.
+
+### Chef de projet et équipe autonome
+
+```sh
+orchestratix objectif "Ajouter un écran de fin avec le score" --depot hugo/jeu
+orchestratix equipe
+orchestratix metriques
+```
+
+`objectif` enregistre l'objectif et le fait découper par le chef de projet en tickets courts (au plus 8), dans l'ordre où ils doivent être faits, chacun avec ses critères d'acceptation. `equipe` fait ensuite travailler tout le monde sans intervention : le ticket le plus prioritaire passe par développeur, relecteur, testeur et intégrateur, puis le suivant, jusqu'à ce que l'objectif soit atteint.
+
+Quand un ticket est bloqué, le chef de projet le reprend (`orchestratix debloquer 3` pour le faire à la main) :
+
+- PR en conflit avec la branche principale : la PR est fermée et le ticket relancé depuis la branche principale, sans appel au modèle ;
+- sinon le modèle choisit entre relancer le ticket réécrit plus clairement, ou le redécouper en 2 à 4 tâches qui prennent sa place dans la file ;
+- après deux relances, ou pour une tâche déjà issue d'un redécoupage, le ticket reste « Bloqué » et `equipe` le liste à la fin : c'est à vous de décider.
+
+`metriques` affiche les objectifs atteints, les tickets par état, le délai moyen d'un ticket, le taux d'approbation en première relecture, le taux d'échec de la CI et les interventions du chef de projet. `--modele-chef` (ou `ORCHESTRATIX_MODELE_CHEF`) lui donne un autre modèle que le développeur.
 
 Forgejo interdit à un compte d'approuver sa propre pull request. Pour que le relecteur puisse vraiment approuver ou refuser, créez-lui son propre compte Forgejo, donnez-lui le droit d'écriture sur le dépôt et passez son jeton dans `ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR`. Sans cela, son avis est publié comme commentaire avec le verdict en tête. Le relecteur travaille à température nulle ; `--modele-relecteur` (ou `ORCHESTRATIX_MODELE_RELECTEUR`) lui donne un autre modèle que le développeur.
 

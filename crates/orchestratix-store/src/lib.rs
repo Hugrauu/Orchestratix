@@ -43,6 +43,10 @@ pub struct NewTicket {
     pub priority: Priority,
     /// Dépôt de la forge (`proprietaire/nom`).
     pub repository: Option<String>,
+    /// Ticket parent (l'objectif découpé, ou le ticket redécoupé).
+    pub parent: Option<TicketId>,
+    /// Objectif à découper par le chef de projet plutôt que tâche.
+    pub goal: bool,
 }
 
 /// Entrée du journal d'un ticket.
@@ -57,7 +61,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -134,6 +138,14 @@ impl Store {
                 COMMIT;",
             )?;
         }
+        if version < 4 {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE tickets ADD COLUMN goal INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 4;
+                COMMIT;",
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -141,8 +153,8 @@ impl Store {
     pub fn create_ticket(&mut self, new: NewTicket) -> Result<Ticket> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO tickets (title, description, acceptance_criteria, priority, status, repository)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO tickets (title, description, acceptance_criteria, priority, status, repository, parent, goal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 new.title,
                 new.description,
@@ -150,6 +162,8 @@ impl Store {
                 priority_code(new.priority),
                 status_code(TicketStatus::New),
                 new.repository,
+                new.parent.map(|p| p.0 as i64),
+                new.goal,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -191,6 +205,18 @@ impl Store {
             out.push(t.restore(status, history));
         }
         Ok(out)
+    }
+
+    /// Sous-tickets directs d'un ticket, dans l'ordre de création.
+    pub fn children(&self, id: TicketId) -> Result<Vec<Ticket>> {
+        let ids: Vec<i64> = self
+            .conn
+            .prepare("SELECT id FROM tickets WHERE parent = ?1 ORDER BY id")?
+            .query_map([id.0 as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        ids.into_iter()
+            .map(|i| self.ticket(TicketId(i as u64)))
+            .collect()
     }
 
     /// Enregistre les champs modifiables d'un ticket (pas son état : voir
@@ -327,6 +353,7 @@ fn read_ticket(r: &Row<'_>) -> rusqlite::Result<Result<Ticket>> {
     t.review_feedback = r.get("review_feedback")?;
     t.approved_commit = r.get("approved_commit")?;
     t.tested_commit = r.get("tested_commit")?;
+    t.goal = r.get("goal")?;
     Ok((|| {
         t.acceptance_criteria = serde_json::from_str(&criteria)
             .map_err(|e| StoreError::Corrupt(format!("critères du ticket {id} : {e}")))?;
@@ -387,6 +414,7 @@ mod tests {
             acceptance_criteria: vec!["Le score s'affiche".into(), "Il augmente".into()],
             priority: Priority::High,
             repository: Some("hugo/jeu".into()),
+            ..Default::default()
         }
     }
 
@@ -502,6 +530,35 @@ mod tests {
         let t = store.ticket(TicketId(1)).unwrap();
         assert_eq!(t.title, "Ancien");
         assert_eq!(t.review_feedback, None);
+        assert!(!t.goal);
+    }
+
+    #[test]
+    fn goals_and_children() {
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = store
+            .create_ticket(NewTicket {
+                title: "Faire un jeu de pong".into(),
+                goal: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(goal.goal);
+        for title in ["Raquettes", "Balle"] {
+            store
+                .create_ticket(NewTicket {
+                    title: title.into(),
+                    parent: Some(goal.id),
+                    ..sample()
+                })
+                .unwrap();
+        }
+        let children = store.children(goal.id).unwrap();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].title, "Raquettes");
+        assert_eq!(children[1].parent, Some(goal.id));
+        assert!(!children[1].goal);
+        assert!(store.children(children[0].id).unwrap().is_empty());
     }
 
     #[test]
