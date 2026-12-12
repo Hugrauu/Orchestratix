@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Orchestratix
+GenericName=Open space des agents
+Comment=Voir l'équipe d'agents travailler, répondre au chef de projet, lancer des commandes
+Exec=@BIN_DIR@/orchestratix-bureau
+Icon=orchestratix
+Terminal=false
+Categories=Development;
+Keywords=agents;ollama;forgejo;ia;
+StartupNotify=true
+StartupWMClass=orchestratix-bureau
+Actions=rendu-cpu;
+
+[Desktop Action rendu-cpu]
+Name=Ouvrir en rendu CPU (aucune mémoire vidéo)
+Exec=@BIN_DIR@/orchestratix-bureau --rendu-cpu
