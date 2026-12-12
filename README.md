@@ -17,8 +17,9 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - un client Forgejo (lecture du dépôt, commit sur une nouvelle branche, pull request) ;
 - l'agent développeur : il prend un ticket, lit le dépôt, demande le code au modèle sous forme de JSON contrôlé, vérifie la réponse et ouvre une pull request, puis la corrige si le relecteur le demande ;
 - l'agent relecteur : il relit le diff de la pull request au regard des critères d'acceptation, approuve ou demande des changements, et escalade le ticket au chef de projet après trois renvois ;
+- l'agent testeur : il écrit des tests GUT pour la pull request approuvée, les pousse, attend la CI de Forgejo et renvoie le journal des tests au développeur en cas d'échec ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `travailler`, `relire`, `cycle`.
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `depot`, `travailler`, `relire`, `tester`, `cycle`.
 
 ## Organisation du code
 
@@ -30,12 +31,12 @@ crates/
   orchestratix-scheduler/     file d'attente GPU
   orchestratix-store/         stockage SQLite (tickets et journal)
   orchestratix-forgejo/       client de l'API Forgejo
-  orchestratix-agents/        comportement des agents (développeur, relecteur)
+  orchestratix-agents/        comportement des agents (développeur, relecteur, testeur)
   orchestratix-daemon/        binaire orchestratixd (service de fond)
   orchestratix-cli/           binaire orchestratix (ligne de commande)
 ```
 
-Prévu ensuite : agent testeur, chef de projet, API locale du service, adaptateur llama.cpp, et interface egui avec la vue open space.
+Prévu ensuite : intégrateur (fusion des PR prêtes), chef de projet, API locale du service, adaptateur llama.cpp, et interface egui avec la vue open space.
 
 Choix de conception :
 
@@ -95,13 +96,28 @@ Ensuite, le relecteur relit la pull request :
 orchestratix relire 1
 ```
 
-S'il demande des changements, ses remarques sont publiées sur la PR et le ticket repasse « En cours » ; `orchestratix travailler 1` fait alors corriger la même PR par le développeur. Pour tout enchaîner seul jusqu'à l'approbation :
+S'il demande des changements, ses remarques sont publiées sur la PR et le ticket repasse « En cours » ; `orchestratix travailler 1` fait alors corriger la même PR par le développeur. Pour tout enchaîner seul :
 
 ```sh
 orchestratix cycle 1
 ```
 
-Au troisième renvoi, le ticket passe « Bloqué » : c'est au chef de projet (pour l'instant, vous) de le redécouper ou de le réattribuer.
+### Tests Godot
+
+Le testeur n'exécute jamais de code lui-même : il écrit des tests GUT dans `test/` (il ne peut pas toucher au code du jeu), les pousse sur la pull request, et c'est la CI de Forgejo qui lance Godot sans écran, dans un conteneur. Il faut donc, une fois par dépôt :
+
+1. Installer un exécuteur [Forgejo Actions](https://forgejo.org/docs/latest/admin/actions/) (`forgejo-runner`) avec l'étiquette `docker`, et activer Actions sur le dépôt.
+2. Lancer `orchestratix depot preparer hugo/jeu` : une pull request ajoute `.forgejo/workflows/tests-godot.yml` (Godot 4.7.2 et GUT 9.7.1, versions modifiables en tête du fichier) et un test d'exemple. Fusionnez-la.
+
+Ensuite :
+
+```sh
+orchestratix tester 1     # sur une PR approuvée par le relecteur
+```
+
+Si la CI échoue, le workflow publie la fin du journal des tests en commentaire sur la PR ; le testeur le transmet au développeur et le ticket repasse « En cours ». Si elle réussit, la PR est prête à être fusionnée. `orchestratix cycle 1` enchaîne désormais développeur, relecteur et testeur jusqu'à une PR approuvée et testée.
+
+Au troisième renvoi (relecture ou tests), le ticket passe « Bloqué » : c'est au chef de projet (pour l'instant, vous) de le redécouper ou de le réattribuer.
 
 Forgejo interdit à un compte d'approuver sa propre pull request. Pour que le relecteur puisse vraiment approuver ou refuser, créez-lui son propre compte Forgejo, donnez-lui le droit d'écriture sur le dépôt et passez son jeton dans `ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR`. Sans cela, son avis est publié comme commentaire avec le verdict en tête. Le relecteur travaille à température nulle ; `--modele-relecteur` (ou `ORCHESTRATIX_MODELE_RELECTEUR`) lui donne un autre modèle que le développeur.
 

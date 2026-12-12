@@ -172,6 +172,10 @@ pub struct Ticket {
     pub pull_request: Option<u64>,
     /// Dernières demandes de changements du relecteur, à traiter par le développeur.
     pub review_feedback: Option<String>,
+    /// Commit de la pull request approuvé par le relecteur.
+    pub approved_commit: Option<String>,
+    /// Commit de la pull request dont les tests ont réussi.
+    pub tested_commit: Option<String>,
     /// Nombre de renvois en revue, pour l'escalade après trois retours.
     pub review_rejections: u32,
     status: TicketStatus,
@@ -197,6 +201,8 @@ impl Ticket {
             branch: None,
             pull_request: None,
             review_feedback: None,
+            approved_commit: None,
+            tested_commit: None,
             review_rejections: 0,
             status: TicketStatus::New,
             history: vec![TicketStatus::New],

@@ -1,0 +1,74 @@
+# Tests d'un projet Godot 4 avec GUT, posé par `orchestratix depot preparer`.
+# L'agent testeur d'Orchestratix lit le résultat de ce workflow sur chaque
+# pull request. Ne pas renommer le marqueur « orchestratix-ci » plus bas.
+name: Tests Godot
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  # Versions à garder accordées : GUT 9.7.x va avec Godot 4.7.x
+  # (voir le tableau des versions dans le README de GUT).
+  GODOT_VERSION: "4.7.2"
+  GUT_VERSION: "v9.7.1"
+
+jobs:
+  tests:
+    # Étiquette de l'exécuteur Forgejo (celle par défaut de forgejo-runner).
+    runs-on: docker
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer Godot et GUT
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v unzip >/dev/null; then
+            apt-get update -qq && apt-get install -y -qq unzip
+          fi
+          curl -sSfL -o /tmp/godot.zip \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q -o /tmp/godot.zip -d /tmp/godot
+          mv /tmp/godot/Godot_v*_linux.x86_64 /usr/local/bin/godot
+          if [ ! -d addons/gut ]; then
+            rm -rf /tmp/gut
+            git clone -q --depth 1 -b "$GUT_VERSION" https://github.com/bitwes/Gut /tmp/gut
+            mkdir -p addons
+            cp -r /tmp/gut/addons/gut addons/
+          fi
+          godot --version
+
+      - name: Lancer les tests
+        shell: bash
+        run: |
+          set -uo pipefail
+          # L'import crée le cache des classes (class_name) ; il peut
+          # signaler des avertissements sans que ce soit bloquant.
+          godot --headless --import > /dev/null 2>&1 || true
+          godot --headless -s addons/gut/gut_cmdln.gd \
+            -gdir=res://test -ginclude_subdirs -gexit 2>&1 | tee gut.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Signaler l'échec sur la pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          touch gut.log
+          {
+            echo "<!-- orchestratix-ci sha=${SHA} -->"
+            echo "Les tests Godot échouent sur le commit ${SHA}."
+            echo
+            echo '```'
+            tail -c 6000 gut.log | sed 's/\x1b\[[0-9;]*m//g'
+            echo '```'
+          } > comment.md
+          python3 -c 'import json,sys; print(json.dumps({"body": open("comment.md").read()}))' > comment.json
+          curl -sS -X POST "$API" -H "Authorization: token $TOKEN" \
+            -H "Content-Type: application/json" --data @comment.json > /dev/null || true
