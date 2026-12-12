@@ -203,9 +203,13 @@ Pour repartir de zéro : `orchestratix ticket abandonner --tous` (ou des numéro
 Quand un ticket est bloqué, le chef de projet le reprend (`orchestratix debloquer 3` pour le faire à la main) :
 
 - PR en conflit avec la branche principale : la PR est fermée et le ticket relancé depuis la branche principale, sans appel au modèle ;
-- sinon le modèle choisit entre relancer le ticket réécrit plus clairement, ou le redécouper en 2 à 4 tâches qui prennent sa place dans la file ;
+- sinon le modèle réécrit le ticket plus clairement (un seul ticket : relance depuis la branche principale, deux fois au plus) ou le redécoupe en 2 à 4 tâches qui prennent sa place dans la file ; un ticket qui ne se découpe pas est remplacé par un seul ticket réécrit, et les tickets « écrire les tests » sont écartés (le testeur les écrit déjà) ;
 - si les réponses du développeur ont été coupées (trop longues ou en boucle), la simple relance est interdite : le ticket est redécoupé en tâches plus petites ;
-- après deux relances, ou pour une tâche déjà issue d'un redécoupage, le ticket reste « Bloqué » et `equipe` le liste à la fin : c'est à vous de décider.
+- une tâche peut être redécoupée deux fois de suite ; au-delà, et après deux relances, une tâche liée à des exigences est abandonnée (la campagne de vérification rouvrira une anomalie si l'exigence n'est pas tenue), les autres attendent votre décision.
+
+À la fin, `equipe` sépare les tickets bloqués que le chef de projet reprendra lui-même à la séance suivante de ceux qui vous attendent, avec la raison. Pour ces derniers : `orchestratix debloquer N --relancer` les fait repartir de zéro (avec de nouveau deux relances), ou `orchestratix ticket abandonner N`.
+
+Pendant le cadrage, une question déjà posée que le modèle repropose est simplement ignorée ; s'il n'a rien de neuf à demander, il passe à l'écriture des exigences.
 
 ### Responsable qualité : ménage, sécurité et audit
 
