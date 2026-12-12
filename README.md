@@ -104,7 +104,7 @@ Tous les agents partagent par défaut **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`, li
 
 - Il faut 32 Go de mémoire vive et environ 28 Go libres sur le disque.
 - `orchestratix modeles` (ou `ollama ps`) montre la part en VRAM et la part en mémoire vive une fois le modèle chargé.
-- Orchestratix désactive la réflexion du modèle (`think: false`) : elle consommerait le budget de tokens de la réponse et des minutes de calcul.
+- Le modèle réfléchit avant chaque réponse, avec 4 096 tokens de réflexion en plus du budget de la réponse (`ORCHESTRATIX_REFLEXION` ou `--reflexion`, 0 pour répondre directement). C'est plus lent, mais les réponses sont plus sûres. Un modèle qui ne sait pas réfléchir répond directement.
 - Pour revenir à l'ancien modèle, ou en essayer un autre : `ORCHESTRATIX_MODELE=qwen2.5-coder:7b` dans `~/.config/orchestratix/env`, ou `./installer.sh --modele NOM`. Les variables `ORCHESTRATIX_MODELE_RELECTEUR`, `_TESTEUR`, `_CHEF`, `_RESPONSABLE_DEV` et `_QUALITE` changent le modèle d'un seul rôle.
 
 ## Prérequis (installation à la main)
