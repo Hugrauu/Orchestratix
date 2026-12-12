@@ -298,7 +298,12 @@ impl ForgejoClient {
     /// d'accès créé dans Forgejo (Paramètres › Applications).
     pub fn new(base_url: &str, token: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            // Forgejo est local : une requête qui traîne au-delà de deux
+            // minutes est bloquée, inutile d'attendre davantage.
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .expect("client HTTP"),
             api: format!("{}/api/v1", base_url.trim_end_matches('/')),
             token: token.into(),
         }

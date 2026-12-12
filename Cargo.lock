@@ -744,6 +744,7 @@ dependencies = [
  "orchestratix-scheduler",
  "orchestratix-store",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -783,6 +784,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "wiremock",
 ]
 

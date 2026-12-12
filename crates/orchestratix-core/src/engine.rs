@@ -67,6 +67,9 @@ pub struct ChatRequest {
     /// Schéma JSON que la réponse doit respecter (sorties structurées), sous
     /// forme de texte JSON.
     pub json_schema: Option<String>,
+    /// Nombre maximal de tokens générés ; `None` laisse le moteur décider
+    /// (sans limite chez Ollama, au risque d'une réponse qui ne finit jamais).
+    pub max_tokens: Option<u32>,
 }
 
 impl ChatRequest {
@@ -78,6 +81,7 @@ impl ChatRequest {
             temperature: None,
             context_tokens: None,
             json_schema: None,
+            max_tokens: None,
         }
     }
 }
