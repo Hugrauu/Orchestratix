@@ -1023,6 +1023,10 @@ async fn run_team<E: orchestratix_core::Engine>(
     // Un ticket qui revient trop souvent pendant une même séance est mis de
     // côté, pour ne jamais tourner en rond.
     const MAX_CYCLES_PER_TICKET: usize = 3;
+    // Au-delà, une panne (Ollama, Forgejo) est plus probable qu'un ticket
+    // difficile : l'équipe s'arrête.
+    const MAX_FAILURES_IN_A_ROW: usize = 3;
+    let mut failures = 0;
     let mut cycles: HashMap<TicketId, usize> = HashMap::new();
     let mut skip: HashSet<TicketId> = HashSet::new();
     let mut handled = 0;
@@ -1084,13 +1088,29 @@ async fn run_team<E: orchestratix_core::Engine>(
         handled += 1;
         let t = store.ticket(id)?;
         println!("\n=== Ticket {id} : {} ===", t.title);
-        if let Err(e) = cycle(crew, store, id, true).await {
+        match cycle(crew, store, id, true).await {
+            Ok(()) => failures = 0,
             // Ticket bloqué : le chef de projet le reprend au tour suivant.
-            // Sinon (Ollama ou Forgejo injoignable…), inutile de continuer.
-            if store.ticket(id)?.status() != TicketStatus::Blocked {
-                return Err(e);
+            Err(e) if store.ticket(id)?.status() == TicketStatus::Blocked => {
+                failures = 0;
+                eprintln!("Ticket {id} bloqué : {e}");
             }
-            eprintln!("Ticket {id} bloqué : {e}");
+            Err(e) => {
+                // Une erreur sur un ticket ne doit pas arrêter l'équipe : il
+                // est mis de côté pour cette séance et l'équipe continue.
+                // Plusieurs échecs de suite trahissent plutôt Ollama ou
+                // Forgejo injoignable : inutile alors d'insister.
+                failures += 1;
+                if failures >= MAX_FAILURES_IN_A_ROW {
+                    return Err(e);
+                }
+                eprintln!("Ticket {id} mis de côté pour cette séance : {e}");
+                store.add_note(
+                    id,
+                    &format!("Équipe : ticket mis de côté pour cette séance ({e})"),
+                )?;
+                skip.insert(id);
+            }
         }
     }
     synchronize(&crew.forge.manager, store, depots, false).await;
