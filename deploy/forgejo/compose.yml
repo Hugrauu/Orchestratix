@@ -1,0 +1,58 @@
+# Forge locale d'Orchestratix : Forgejo et son exécuteur de CI.
+#
+# Lancé et configuré par ../../installer.sh ; à la main :
+#   docker compose -f deploy/forgejo/compose.yml up -d
+#
+# Tout reste sur la machine : Forgejo n'écoute que sur 127.0.0.1:3000 et
+# l'inscription publique est fermée.
+name: orchestratix
+
+services:
+  forgejo:
+    # Version à support long (LTS). Le tag « 15 » suit les correctifs.
+    image: ${FORGEJO_IMAGE:-codeberg.org/forgejo/forgejo:15}
+    container_name: orchestratix-forgejo
+    restart: unless-stopped
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      FORGEJO__database__DB_TYPE: sqlite3
+      FORGEJO__server__DOMAIN: 127.0.0.1
+      FORGEJO__server__HTTP_PORT: "3000"
+      FORGEJO__server__ROOT_URL: http://127.0.0.1:3000/
+      FORGEJO__server__DISABLE_SSH: "true"
+      FORGEJO__security__INSTALL_LOCK: "true"
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+      FORGEJO__actions__ENABLED: "true"
+      FORGEJO__repository__DEFAULT_BRANCH: main
+    volumes:
+      - forgejo-data:/data
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  runner:
+    image: ${RUNNER_IMAGE:-data.forgejo.org/forgejo/runner:13}
+    container_name: orchestratix-runner
+    restart: unless-stopped
+    depends_on:
+      forgejo:
+        condition: service_healthy
+    # Réseau de l'hôte : l'exécuteur et les conteneurs des tests joignent
+    # Forgejo à la même adresse que vous, http://127.0.0.1:3000.
+    network_mode: host
+    # Accès au Docker de la machine pour lancer les conteneurs des tests.
+    # C'est l'équivalent d'un accès administrateur : acceptable sur une machine
+    # personnelle qui ne fait tourner que vos propres dépôts.
+    user: "0:0"
+    volumes:
+      - ./runner:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["forgejo-runner", "daemon", "--config", "/data/config.yml"]
+
+volumes:
+  forgejo-data:
