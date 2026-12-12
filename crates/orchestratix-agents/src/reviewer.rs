@@ -212,7 +212,7 @@ async fn review<E: Engine>(
             temperature: config.temperature,
             context_tokens: config.context_tokens,
             max_tokens: config.max_answer_tokens,
-            schema: VERDICT_SCHEMA,
+            schema: Some(VERDICT_SCHEMA),
             attempts: config.attempts,
             priority: ticket.priority,
             ticket: ticket.id,

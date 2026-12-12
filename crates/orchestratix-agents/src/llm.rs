@@ -19,8 +19,9 @@ pub struct Ask<'a> {
     /// Longueur maximale de la réponse, en tokens : un petit modèle peut
     /// sinon écrire sans fin (espaces ou répétitions en mode JSON).
     pub max_tokens: u32,
-    /// Schéma JSON de la réponse.
-    pub schema: &'a str,
+    /// Schéma JSON imposé à la réponse ; `None` pour une réponse en texte
+    /// libre (plus facile à tenir pour un petit modèle qui écrit du code).
+    pub schema: Option<&'a str>,
     /// Nombre d'essais.
     pub attempts: u32,
     /// Priorité dans la file GPU.
@@ -72,7 +73,7 @@ pub async fn ask<E: Engine, T>(
         request.temperature = Some(retry_temperature(ask.temperature, attempt));
         request.context_tokens = Some(ask.context_tokens);
         request.max_tokens = Some(ask.max_tokens);
-        request.json_schema = Some(ask.schema.into());
+        request.json_schema = ask.schema.map(str::to_owned);
         let response = queue
             .submit(request, ask.priority)
             .await
@@ -114,13 +115,13 @@ pub async fn ask<E: Engine, T>(
                     .map_err(AskError::Store)?;
                 let advice = match response.stop {
                     StopReason::Repetition => {
-                        "Tu t'es mis à répéter le même texte en boucle. Recommence depuis le début, sans jamais recopier deux fois la même ligne, et termine le JSON dès que le travail est fait."
+                        "Tu t'es mis à répéter le même texte en boucle. Recommence depuis le début, sans jamais recopier deux fois la même ligne, et termine ta réponse dès que le travail est fait."
                     }
                     StopReason::Length => {
-                        "Ta réponse était beaucoup trop longue. Recommence avec moins de fichiers, des fichiers plus courts et sans commentaires inutiles, et termine le JSON."
+                        "Ta réponse était beaucoup trop longue. Recommence avec moins de fichiers, des fichiers plus courts et sans commentaires inutiles, et termine ta réponse."
                     }
                     StopReason::Done => {
-                        "Recommence en respectant exactement le format JSON demandé et les règles."
+                        "Recommence en respectant exactement le format demandé et les règles."
                     }
                 };
                 // Une réponse cassée et longue remplirait le contexte et
