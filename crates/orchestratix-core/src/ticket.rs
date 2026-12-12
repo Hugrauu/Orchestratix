@@ -1,0 +1,251 @@
+//! Tickets et leur cycle de vie.
+
+use std::fmt;
+
+use crate::agent::AgentId;
+
+/// Identifiant unique d'un ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TicketId(pub u64);
+
+impl fmt::Display for TicketId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+/// Priorité d'un ticket, de la plus basse à la plus haute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Priority {
+    /// Basse.
+    Low,
+    /// Normale.
+    #[default]
+    Normal,
+    /// Haute.
+    High,
+    /// Urgente.
+    Urgent,
+}
+
+/// État d'un ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TicketStatus {
+    /// Créé par Hugo ou par un agent.
+    #[default]
+    New,
+    /// Un responsable est choisi ; attend ses dépendances ou des ressources libres.
+    Planned,
+    /// L'agent travaille.
+    InProgress,
+    /// Il manque une information, une ressource ou une validation.
+    Blocked,
+    /// Le livrable est vérifié ; un refus renvoie en cours.
+    InReview,
+    /// Terminé.
+    Done,
+    /// Abandonné (avec une raison).
+    Abandoned,
+}
+
+impl TicketStatus {
+    /// Libellé en français.
+    pub fn label(self) -> &'static str {
+        match self {
+            TicketStatus::New => "Nouveau",
+            TicketStatus::Planned => "Planifié",
+            TicketStatus::InProgress => "En cours",
+            TicketStatus::Blocked => "Bloqué",
+            TicketStatus::InReview => "En revue",
+            TicketStatus::Done => "Terminé",
+            TicketStatus::Abandoned => "Abandonné",
+        }
+    }
+
+    /// Un état final ne peut plus changer.
+    pub fn is_final(self) -> bool {
+        matches!(self, TicketStatus::Done | TicketStatus::Abandoned)
+    }
+
+    /// Indique si le passage de `self` à `next` est autorisé.
+    pub fn can_transition_to(self, next: TicketStatus) -> bool {
+        use TicketStatus::*;
+        if self.is_final() {
+            return false;
+        }
+        match (self, next) {
+            // Abandonner est possible depuis tout état non final.
+            (_, Abandoned) => true,
+            (New, Planned) => true,
+            (Planned, InProgress | Blocked) => true,
+            (InProgress, Blocked | InReview) => true,
+            (Blocked, Planned | InProgress) => true,
+            // Refus en revue : retour en cours avec un commentaire.
+            (InReview, InProgress | Done) => true,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for TicketStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Changement d'état refusé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransitionError {
+    /// État de départ.
+    pub from: TicketStatus,
+    /// État demandé.
+    pub to: TicketStatus,
+}
+
+impl fmt::Display for TransitionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "passage interdit de « {} » à « {} »", self.from, self.to)
+    }
+}
+
+impl std::error::Error for TransitionError {}
+
+/// Un ticket : une demande avec un seul responsable, un état et un historique.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ticket {
+    /// Identifiant unique.
+    pub id: TicketId,
+    /// Titre court.
+    pub title: String,
+    /// Description libre.
+    pub description: String,
+    /// Critères d'acceptation (« c'est terminé quand… »).
+    pub acceptance_criteria: Vec<String>,
+    /// Priorité.
+    pub priority: Priority,
+    /// Responsable actuel ; `None` tant que le ticket n'est pas attribué.
+    pub assignee: Option<AgentId>,
+    /// Ticket parent, pour les sous-tâches.
+    pub parent: Option<TicketId>,
+    /// Nombre de renvois en revue, pour l'escalade après trois retours.
+    pub review_rejections: u32,
+    status: TicketStatus,
+    history: Vec<TicketStatus>,
+}
+
+impl Ticket {
+    /// Nombre de renvois en revue au-delà duquel le chef de projet redécoupe
+    /// ou réattribue le ticket.
+    pub const MAX_REVIEW_REJECTIONS: u32 = 3;
+
+    /// Crée un ticket à l'état « Nouveau ».
+    pub fn new(id: TicketId, title: impl Into<String>) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            description: String::new(),
+            acceptance_criteria: Vec::new(),
+            priority: Priority::default(),
+            assignee: None,
+            parent: None,
+            review_rejections: 0,
+            status: TicketStatus::New,
+            history: vec![TicketStatus::New],
+        }
+    }
+
+    /// État actuel.
+    pub fn status(&self) -> TicketStatus {
+        self.status
+    }
+
+    /// États successifs du ticket, du premier au dernier.
+    pub fn history(&self) -> &[TicketStatus] {
+        &self.history
+    }
+
+    /// Fait passer le ticket dans un nouvel état, si la règle le permet.
+    pub fn transition(&mut self, next: TicketStatus) -> Result<(), TransitionError> {
+        if !self.status.can_transition_to(next) {
+            return Err(TransitionError {
+                from: self.status,
+                to: next,
+            });
+        }
+        if self.status == TicketStatus::InReview && next == TicketStatus::InProgress {
+            self.review_rejections += 1;
+        }
+        self.status = next;
+        self.history.push(next);
+        Ok(())
+    }
+
+    /// Vrai quand le ticket a été renvoyé trop de fois et doit être repris
+    /// par le chef de projet.
+    pub fn needs_escalation(&self) -> bool {
+        self.review_rejections >= Self::MAX_REVIEW_REJECTIONS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TicketStatus::*;
+
+    #[test]
+    fn happy_path() {
+        let mut t = Ticket::new(TicketId(1), "Ajouter le menu principal");
+        for s in [Planned, InProgress, InReview, Done] {
+            t.transition(s).unwrap();
+        }
+        assert_eq!(t.status(), Done);
+        assert_eq!(t.history(), &[New, Planned, InProgress, InReview, Done]);
+    }
+
+    #[test]
+    fn final_states_are_frozen() {
+        for s in ALL_STATES {
+            assert!(!Done.can_transition_to(s));
+            assert!(!Abandoned.can_transition_to(s));
+        }
+    }
+
+    #[test]
+    fn cannot_skip_review() {
+        let mut t = Ticket::new(TicketId(2), "x");
+        t.transition(Planned).unwrap();
+        t.transition(InProgress).unwrap();
+        let err = t.transition(Done).unwrap_err();
+        assert_eq!(
+            err,
+            TransitionError {
+                from: InProgress,
+                to: Done
+            }
+        );
+        assert_eq!(t.status(), InProgress);
+    }
+
+    #[test]
+    fn three_rejections_trigger_escalation() {
+        let mut t = Ticket::new(TicketId(3), "x");
+        t.transition(Planned).unwrap();
+        t.transition(InProgress).unwrap();
+        for _ in 0..Ticket::MAX_REVIEW_REJECTIONS {
+            assert!(!t.needs_escalation());
+            t.transition(InReview).unwrap();
+            t.transition(InProgress).unwrap();
+        }
+        assert!(t.needs_escalation());
+    }
+
+    #[test]
+    fn any_open_state_can_be_abandoned() {
+        for s in ALL_STATES.into_iter().filter(|s| !s.is_final()) {
+            assert!(s.can_transition_to(Abandoned));
+        }
+    }
+
+    const ALL_STATES: [TicketStatus; 7] =
+        [New, Planned, InProgress, Blocked, InReview, Done, Abandoned];
+}
