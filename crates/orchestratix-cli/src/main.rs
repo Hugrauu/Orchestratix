@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use orchestratix_agents::{
     DeveloperConfig, ManagerConfig, Resolution, ReviewerConfig, TestVerdict, TesterConfig, Verdict,
@@ -21,7 +21,11 @@ use orchestratix_store::{NewTicket, Store};
 
 /// Pilote l'entreprise d'agents locaux Orchestratix.
 #[derive(Debug, Parser)]
-#[command(name = "orchestratix", version, about)]
+#[command(
+    name = "orchestratix",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("ORCHESTRATIX_COMMIT"), ")"),
+    about
+)]
 struct Cli {
     /// Adresse du serveur Ollama.
     #[arg(
@@ -227,6 +231,15 @@ enum TicketCommand {
         /// Numéro du ticket.
         ticket: u64,
     },
+    /// Abandonne des tickets (ou tous ceux en cours avec --tous). L'agent de
+    /// ménage fermera ensuite leurs PR et supprimera leurs branches.
+    Abandonner {
+        /// Numéros des tickets.
+        tickets: Vec<u64>,
+        /// Abandonne tous les tickets et objectifs pas encore terminés.
+        #[arg(long)]
+        tous: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -409,6 +422,42 @@ impl ForgeArgs {
             _ => self.token()?,
         };
         Ok(ForgejoClient::new(&self.forgejo, token))
+    }
+
+    /// Dit quels agents ont leur propre compte Forgejo, et prévient pour
+    /// ceux qui retombent sur le compte principal (jeton absent de
+    /// l'environnement, souvent un terminal ouvert avant l'installateur).
+    fn show_accounts(&self) {
+        let agents = [
+            ("chef de projet", &self.jeton_chef, "CHEF"),
+            ("testeur", &self.jeton_testeur, "TESTEUR"),
+            ("développeur", &self.jeton_developpeur, "DEVELOPPEUR"),
+            ("relecteur", &self.jeton_relecteur, "RELECTEUR"),
+            ("intégrateur", &self.jeton_integrateur, "INTEGRATEUR"),
+            ("ménage", &self.jeton_menage, "MENAGE"),
+        ];
+        let missing: Vec<_> = agents
+            .iter()
+            .filter(|(_, t, _)| t.as_deref().is_none_or(|t| t.trim().is_empty()))
+            .collect();
+        if missing.is_empty() {
+            println!("Comptes Forgejo : chaque agent agit sous son propre compte.");
+            return;
+        }
+        eprintln!(
+            "Attention : {} agissent avec le compte principal, faute de jeton à eux ({}). \
+Ouvrez un nouveau terminal après ./installer.sh, ou « source ~/.config/orchestratix/env ».",
+            missing
+                .iter()
+                .map(|(r, _, _)| *r)
+                .collect::<Vec<_>>()
+                .join(", "),
+            missing
+                .iter()
+                .map(|(_, _, v)| format!("ORCHESTRATIX_FORGEJO_TOKEN_{v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     fn accounts(&self) -> Result<Accounts> {
@@ -742,6 +791,33 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
                 );
             }
         }
+        TicketCommand::Abandonner { tickets, tous } => {
+            let ids: Vec<TicketId> = if tous {
+                store
+                    .tickets()?
+                    .into_iter()
+                    .filter(|t| !t.status().is_final())
+                    .map(|t| t.id)
+                    .collect()
+            } else {
+                tickets.into_iter().map(TicketId).collect()
+            };
+            if ids.is_empty() {
+                return Err("aucun ticket à abandonner (donnez des numéros ou --tous)".into());
+            }
+            for id in ids {
+                let mut t = store.ticket(id)?;
+                if t.status().is_final() {
+                    println!("Ticket {id} déjà {}.", t.status());
+                    continue;
+                }
+                store.transition(&mut t, TicketStatus::Abandoned, "Abandonné par Hugo")?;
+                println!("Ticket {id} abandonné : {}", t.title);
+            }
+            println!(
+                "Lancez « orchestratix menage » pour fermer leurs PR et supprimer leurs branches."
+            );
+        }
         TicketCommand::Voir { ticket } => {
             let t = store.ticket(TicketId(ticket))?;
             println!("Ticket {} : {}", t.id, t.title);
@@ -845,6 +921,9 @@ async fn run_agents(
     mode: Mode,
 ) -> Result {
     let accounts = forge.accounts()?;
+    if matches!(mode, Mode::Team { .. }) {
+        forge.show_accounts();
+    }
     let (queue, worker) = GpuQueue::new(OllamaClient::new(ollama), QueueConfig::default());
     let work = async move {
         let crew = Crew {
@@ -1019,87 +1098,114 @@ async fn run_team<E: orchestratix_core::Engine>(
     limit: Option<usize>,
     depots: &[String],
 ) -> Result {
-    use orchestratix_agents::manager;
-    // Un ticket qui revient trop souvent pendant une même séance est mis de
+    use orchestratix_agents::manager::{self, Step};
+    // Un ticket qui demande trop d'actions pendant une même séance est mis de
     // côté, pour ne jamais tourner en rond.
-    const MAX_CYCLES_PER_TICKET: usize = 3;
+    const MAX_ACTIONS_PER_TICKET: usize = 16;
     // Au-delà, une panne (Ollama, Forgejo) est plus probable qu'un ticket
     // difficile : l'équipe s'arrête.
     const MAX_FAILURES_IN_A_ROW: usize = 3;
     let mut failures = 0;
-    let mut cycles: HashMap<TicketId, usize> = HashMap::new();
+    let mut actions: HashMap<TicketId, usize> = HashMap::new();
     let mut skip: HashSet<TicketId> = HashSet::new();
-    let mut handled = 0;
-    // Ménage après une première synchronisation, pour qu'il voie quels
-    // tickets Forgejo sont bien suivis.
+    let mut started: HashSet<TicketId> = HashSet::new();
+    // Dépôts où il reste peut-être des branches ou des PR à ranger : tous au
+    // démarrage, puis ceux où une action en a laissé.
     synchronize(&crew.forge.manager, store, depots, false).await;
-    tidy(&crew.forge.janitor, store, depots, false, false).await;
+    let mut untidy: BTreeSet<String> = known_repositories(store, depots)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     loop {
         // Forgejo d'abord : tickets ouverts ou fermés à la main par Hugo.
         synchronize(&crew.forge.manager, store, depots, false).await;
         for goal in manager::close_finished_goals(store)? {
             println!("Chef de projet : objectif {goal} atteint.");
         }
-        // Objectifs à découper et tickets bloqués d'abord.
-        let mut acted = false;
-        for id in manager::blocked_tickets(store)?
-            .into_iter()
-            .chain(goals_to_plan(store)?)
-        {
-            if !skip.insert(id) {
-                continue;
-            }
-            let r = if store.ticket(id)?.status() == TicketStatus::Blocked {
-                unblock(crew, store, id).await.map(|_| ())
-            } else {
-                plan(crew, store, id).await
-            };
-            match r {
-                Ok(()) => {
-                    // Relancé ou redécoupé : il peut revenir dans la file.
-                    if store.ticket(id)?.status() != TicketStatus::Blocked {
-                        skip.remove(&id);
-                    }
-                    acted = true;
-                }
-                Err(e) => eprintln!("Chef de projet : ticket {id} : {e}"),
-            }
-        }
-        if acted {
-            continue;
-        }
-        if limit.is_some_and(|l| handled >= l) {
-            println!("Limite de {handled} ticket(s) atteinte.");
-            break;
-        }
-        let Some(id) = manager::next_ticket(store, &skip)? else {
+        // Après chaque action, la main revient au chef de projet.
+        let Some(step) = manager::next_step(store, &skip, &untidy)? else {
             break;
         };
-        let n = cycles.entry(id).or_default();
-        *n += 1;
-        if *n > MAX_CYCLES_PER_TICKET {
-            store.add_note(
-                id,
-                "Équipe : ticket mis de côté pour cette séance (trop de tours)",
-            )?;
-            skip.insert(id);
-            continue;
+        if let Some(id) = step.ticket() {
+            let is_task = !matches!(step, Step::Plan(_) | Step::Unblock(_));
+            if is_task && !started.contains(&id) && limit.is_some_and(|l| started.len() >= l) {
+                println!("Limite de {} ticket(s) atteinte.", started.len());
+                break;
+            }
+            let n = actions.entry(id).or_default();
+            *n += 1;
+            if *n > MAX_ACTIONS_PER_TICKET {
+                store.add_note(
+                    id,
+                    "Chef de projet : ticket mis de côté pour cette séance (trop d'actions)",
+                )?;
+                skip.insert(id);
+                continue;
+            }
+            if is_task && started.insert(id) {
+                println!("\n=== Ticket {id} : {} ===", store.ticket(id)?.title);
+            }
         }
-        handled += 1;
-        let t = store.ticket(id)?;
-        println!("\n=== Ticket {id} : {} ===", t.title);
-        match cycle(crew, store, id, true).await {
-            Ok(()) => failures = 0,
-            // Ticket bloqué : le chef de projet le reprend au tour suivant.
-            Err(e) if store.ticket(id)?.status() == TicketStatus::Blocked => {
+        println!("Chef de projet : {step}.");
+        let before = step.ticket().map(|id| store.ticket(id)).transpose()?;
+        let result = match &step {
+            Step::Tidy(repo) => {
+                tidy(
+                    &crew.forge.janitor,
+                    store,
+                    std::slice::from_ref(repo),
+                    false,
+                    false,
+                )
+                .await;
+                untidy.remove(repo);
+                Ok(())
+            }
+            Step::Unblock(id) => unblock(crew, store, *id).await.map(|_| ()),
+            Step::Plan(id) => plan(crew, store, *id).await,
+            Step::WriteTests(id) => write_tests(crew, store, *id).await,
+            Step::Develop(id) => develop(crew, store, *id).await,
+            Step::CheckCi(id) => test(crew, store, *id).await.map(|_| ()),
+            Step::Review(id) => review(crew, store, *id).await.map(|_| ()),
+            Step::Integrate(id) => integrate(&crew.forge.integrator, store, *id)
+                .await
+                .map(|_| ()),
+        };
+        let Some(before) = before else {
+            continue;
+        };
+        let id = before.id;
+        let after = store.ticket(id)?;
+        // Fusion, relance, redécoupage ou abandon : des branches ou des PR
+        // ne servent plus, le ménage passe tout de suite.
+        let left_overs = after.status().is_final()
+            || (before.pull_request.is_some() && after.pull_request != before.pull_request)
+            || (before.branch.is_some() && after.branch != before.branch);
+        if left_overs && let Some(repo) = &after.repository {
+            untidy.insert(repo.clone());
+        }
+        match result {
+            Ok(()) => {
+                failures = 0;
+                // Ticket bloqué qui attend Hugo, ou objectif impossible à
+                // découper : le chef de projet ne le reprend pas en boucle.
+                if matches!(step, Step::Unblock(_) | Step::Plan(_))
+                    && matches!(after.status(), TicketStatus::Blocked)
+                {
+                    skip.insert(id);
+                }
+            }
+            // Ticket bloqué : le chef de projet le reprend à l'action suivante.
+            Err(e) if after.status() == TicketStatus::Blocked => {
                 failures = 0;
                 eprintln!("Ticket {id} bloqué : {e}");
+                if matches!(step, Step::Unblock(_) | Step::Plan(_)) {
+                    skip.insert(id);
+                }
             }
             Err(e) => {
                 // Une erreur sur un ticket ne doit pas arrêter l'équipe : il
                 // est mis de côté pour cette séance et l'équipe continue.
-                // Plusieurs échecs de suite trahissent plutôt Ollama ou
-                // Forgejo injoignable : inutile alors d'insister.
                 failures += 1;
                 if failures >= MAX_FAILURES_IN_A_ROW {
                     return Err(e);
@@ -1107,7 +1213,7 @@ async fn run_team<E: orchestratix_core::Engine>(
                 eprintln!("Ticket {id} mis de côté pour cette séance : {e}");
                 store.add_note(
                     id,
-                    &format!("Équipe : ticket mis de côté pour cette séance ({e})"),
+                    &format!("Chef de projet : ticket mis de côté pour cette séance ({e})"),
                 )?;
                 skip.insert(id);
             }
@@ -1226,17 +1332,6 @@ async fn tidy(
         }
     }
     ok
-}
-
-/// Objectifs déposés mais pas encore découpés.
-fn goals_to_plan(store: &Store) -> Result<Vec<TicketId>> {
-    let mut out = Vec::new();
-    for t in store.tickets()? {
-        if t.goal && t.status() == TicketStatus::Planned && store.children(t.id)?.is_empty() {
-            out.push(t.id);
-        }
-    }
-    Ok(out)
 }
 
 fn metriques(store: &Store) -> Result {
