@@ -233,6 +233,11 @@ enum Command {
     },
     /// Affiche les métriques du projet.
     Metriques,
+    /// Ordres donnés pendant que l'équipe travaille (une commande d'agent
+    /// lancée pendant `equipe` devient un ordre, traité après l'étape en
+    /// cours).
+    #[command(subcommand)]
+    Ordre(OrderCommand),
     /// Montre qui travaille, la file GPU, les tickets et l'état de la
     /// machine (ce que montre l'interface).
     Etat {
@@ -279,6 +284,21 @@ enum Command {
         equipe: TeamArgs,
         #[command(flatten)]
         forge: ForgeArgs,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum OrderCommand {
+    /// Liste les ordres en attente ou en cours.
+    Liste {
+        /// Affiche aussi les derniers ordres terminés.
+        #[arg(long)]
+        tous: bool,
+    },
+    /// Annule un ordre en attente.
+    Annuler {
+        /// Numéro de l'ordre.
+        numero: u64,
     },
 }
 
@@ -631,7 +651,124 @@ fn main() -> ExitCode {
         .with_timer(tracing_subscriber::fmt::time::uptime())
         .with_writer(std::io::stderr)
         .init();
-    let result = match cli.command {
+    // Pendant qu'une séance d'équipe tourne, une commande qui fait travailler
+    // un agent devient un ordre, traité juste après l'étape en cours (un seul
+    // modèle à la fois sur la carte).
+    let result = match director_order(&cli) {
+        Ok(true) => return ExitCode::SUCCESS,
+        Ok(false) => dispatch(cli),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            let text = e.to_string();
+            if text.contains("Forgejo a répondu 401") || text.contains("Forgejo a répondu 403") {
+                eprintln!(
+                    "\nForgejo refuse le jeton : il est faux, expiré, ou n'a pas les bonnes permissions.\n{TOKEN_HELP}"
+                );
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Séance d'`orchestratix equipe` en cours, d'après la base.
+fn team_running(store: &Store) -> Result<bool> {
+    Ok(store
+        .team_status()?
+        .pid
+        .is_some_and(orchestratix_view::machine::process_alive))
+}
+
+/// Si une séance d'équipe tourne et que la commande fait travailler un
+/// agent, l'enregistre comme ordre et renvoie vrai.
+fn director_order(cli: &Cli) -> Result<bool> {
+    use orchestratix_store::OrderKind;
+    let (kind, ticket, depots): (OrderKind, Option<u64>, &[String]) = match &cli.command {
+        Command::Travailler { ticket, .. } => (OrderKind::Develop, Some(*ticket), &[]),
+        Command::Relire { ticket, .. } => (OrderKind::Review, Some(*ticket), &[]),
+        Command::Tester { ticket, .. } => (OrderKind::Test, Some(*ticket), &[]),
+        Command::Integrer { ticket, .. } => (OrderKind::Integrate, Some(*ticket), &[]),
+        Command::Cycle { ticket, .. } => (OrderKind::Advance, Some(*ticket), &[]),
+        Command::Debloquer {
+            ticket,
+            relancer: false,
+            ..
+        } => (OrderKind::Unblock, Some(*ticket), &[]),
+        Command::Menage {
+            essai: false,
+            depots,
+            ..
+        } => (OrderKind::Tidy, None, depots.as_slice()),
+        Command::Objectif { .. } | Command::Equipe { .. } => (OrderKind::Advance, None, &[]),
+        _ => return Ok(false),
+    };
+    let mut store = open_store(cli.base.clone())?;
+    if !team_running(&store)? {
+        return Ok(false);
+    }
+    let label = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    match &cli.command {
+        Command::Equipe { .. } => {
+            return Err("l'équipe travaille déjà (orchestratix etat pour la suivre)".into());
+        }
+        Command::Objectif {
+            texte,
+            depot,
+            priorite,
+            sans_cadrage,
+            ..
+        } => {
+            if RepoRef::parse(depot).is_none() {
+                return Err(
+                    format!("dépôt « {depot} » invalide : attendu proprietaire/nom").into(),
+                );
+            }
+            let id = orchestratix_agents::manager::create_goal(
+                &mut store,
+                texte,
+                depot,
+                (*priorite).into(),
+            )?;
+            if !sans_cadrage {
+                store.set_framing(id, orchestratix_store::Framing::Interview)?;
+            }
+            let o = store.create_order(kind, Some(id), None, &label)?;
+            println!(
+                "Objectif {id} enregistré. L'équipe travaille : ordre {} en attente, le chef de projet s'en occupe juste après l'étape en cours.",
+                o.id
+            );
+        }
+        Command::Menage { .. } => {
+            let repos = known_repositories(&store, depots).unwrap_or_default();
+            if repos.is_empty() {
+                return Err("aucun dépôt connu : précisez --depot".into());
+            }
+            for repo in repos {
+                let o = store.create_order(kind, None, Some(&repo), &label)?;
+                println!(
+                    "L'équipe travaille : ordre {} (ménage de {repo}) en attente, traité juste après l'étape en cours.",
+                    o.id
+                );
+            }
+        }
+        _ => {
+            let id = TicketId(ticket.expect("commande sur un ticket"));
+            store.ticket(id)?;
+            let o = store.create_order(kind, Some(id), None, &label)?;
+            println!(
+                "L'équipe travaille : ordre {} en attente, traité juste après l'étape en cours (orchestratix ordre liste).",
+                o.id
+            );
+        }
+    }
+    Ok(true)
+}
+
+fn dispatch(cli: Cli) -> Result {
+    match cli.command {
         Command::Postes { minimal } => {
             postes(minimal);
             Ok(())
@@ -863,6 +1000,7 @@ fn main() -> ExitCode {
             })
         }),
         Command::Metriques => open_store(cli.base).and_then(|store| metriques(&store)),
+        Command::Ordre(cmd) => open_store(cli.base).and_then(|mut store| ordre(&mut store, cmd)),
         Command::Etat { suivre } => db_path(cli.base).and_then(|path| etat(&path, suivre)),
         Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
             let client = forge.accounts()?.integrator;
@@ -872,19 +1010,6 @@ fn main() -> ExitCode {
         }),
         Command::Depot(DepotCommand::Preparer { depot, forge }) => {
             runtime().block_on(preparer(&depot, &forge))
-        }
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("erreur : {e}");
-            let text = e.to_string();
-            if text.contains("Forgejo a répondu 401") || text.contains("Forgejo a répondu 403") {
-                eprintln!(
-                    "\nForgejo refuse le jeton : il est faux, expiré, ou n'a pas les bonnes permissions.\n{TOKEN_HELP}"
-                );
-            }
-            ExitCode::FAILURE
         }
     }
 }
@@ -984,6 +1109,35 @@ fn db_path(path: Option<PathBuf>) -> Result<PathBuf> {
     })
 }
 
+fn ordre(store: &mut Store, cmd: OrderCommand) -> Result {
+    match cmd {
+        OrderCommand::Liste { tous } => {
+            let orders = store.orders(tous)?;
+            if orders.is_empty() {
+                println!("Aucun ordre en attente.");
+            }
+            for o in orders {
+                let note = if o.note.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", o.note)
+                };
+                println!("{:>4}  {:<11} {}{note}", o.id, o.status.label(), o.label);
+            }
+            if !team_running(store)? && !store.orders(false)?.is_empty() {
+                println!(
+                    "\nL'équipe ne travaille pas : orchestratix equipe traitera ces ordres en premier."
+                );
+            }
+        }
+        OrderCommand::Annuler { numero } => {
+            let o = store.cancel_order(numero)?;
+            println!("Ordre {} annulé ({}).", o.id, o.label);
+        }
+    }
+    Ok(())
+}
+
 /// Affiche l'état de l'équipe et de la machine, une fois ou en continu.
 fn etat(path: &std::path::Path, follow: bool) -> Result {
     use orchestratix_view::{MachineSampler, Snapshot};
@@ -1066,7 +1220,37 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
         );
     }
     let _ = write!(line, " · disque {}", pair(m.disk_used, m.disk_total));
-    let _ = writeln!(o, "{line}\n\nAgents :");
+    let _ = writeln!(o, "{line}");
+    let kwh = |wh: f64| {
+        if wh < 1000.0 {
+            format!("{wh:.0} Wh")
+        } else {
+            format!("{:.2} kWh", wh / 1000.0).replace('.', ",")
+        }
+    };
+    let mut energy = match &m.power {
+        Some(p) => {
+            let gpu = p
+                .gpu_watts
+                .map(|w| format!("GPU {w:.0} W mesuré, "))
+                .unwrap_or_else(|| "GPU non mesuré, ".into());
+            let cpu = if p.cpu_measured { "mesuré" } else { "estimé" };
+            format!(
+                "Électricité : ≈ {:.0} W ({gpu}CPU {:.0} W {cpu}, reste du PC {:.0} W estimé)",
+                p.total_watts,
+                p.cpu_watts,
+                orchestratix_view::machine::REST_WATTS
+            )
+        }
+        None => "Électricité : ?".into(),
+    };
+    if let Some(wh) = t.energy_wh {
+        let _ = write!(energy, " ; séance {}", kwh(wh));
+    }
+    if let Some(wh) = t.total_energy_wh {
+        let _ = write!(energy, " ; total {}", kwh(wh));
+    }
+    let _ = writeln!(o, "{energy}\n\nAgents :");
     for a in &snap.agents {
         let what = match &a.state {
             AgentState::Busy(act) => {
@@ -1115,6 +1299,18 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
             "Exigences conformes : {} / {}",
             snap.requirements.compliant, snap.requirements.total
         );
+    }
+    if !snap.orders.is_empty() {
+        let _ = writeln!(o, "\nOrdres d'Hugo :");
+        for ord in &snap.orders {
+            let _ = writeln!(
+                o,
+                "  {:>4}  {:<11} {}",
+                ord.id,
+                ord.status.label(),
+                ord.label
+            );
+        }
     }
     if snap.open_questions > 0 {
         let _ = writeln!(
@@ -1313,7 +1509,10 @@ fn agents(
     let path = db_path(base)?;
     let mut store = open_store(Some(path.clone()))?;
     let observer = gpu_observer(&path)?;
-    runtime().block_on(run_agents(
+    let meter = matches!(mode, Mode::Team { .. })
+        .then(|| energy_meter(&path))
+        .transpose()?;
+    let work = run_agents(
         ollama,
         forge,
         team,
@@ -1321,7 +1520,34 @@ fn agents(
         TicketId(ticket),
         mode,
         observer,
-    ))
+    );
+    runtime().block_on(async {
+        match meter {
+            // Le compteur tourne tant que l'équipe travaille.
+            Some(meter) => tokio::select! {
+                r = work => r,
+                () = meter => unreachable!("le compteur ne s'arrête jamais"),
+            },
+            None => work.await,
+        }
+    })
+}
+
+/// Compteur d'énergie de la séance : un relevé de la machine toutes les
+/// 10 secondes, cumulé dans la base (estimation, voir orchestratix-view).
+fn energy_meter(path: &std::path::Path) -> Result<impl Future<Output = ()> + use<>> {
+    let mut log = Store::open(path)?;
+    let mut sampler =
+        orchestratix_view::MachineSampler::new(path.parent().unwrap_or(path).to_path_buf());
+    Ok(async move {
+        loop {
+            sampler.sample();
+            if let Err(e) = log.add_team_energy(sampler.take_energy_wh()) {
+                eprintln!("Énergie non enregistrée : {e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    })
 }
 
 /// Observateur de la file GPU : note son activité dans la base, par sa
@@ -1591,8 +1817,32 @@ async fn team_session<E: orchestratix_core::Engine>(
         for goal in manager::close_finished_goals(store)? {
             println!("Chef de projet : objectif {goal} atteint.");
         }
+        // Les ordres d'Hugo passent d'abord, avant ce que le chef de projet
+        // avait prévu.
+        let mut order_id = None;
+        if let Some(order) = store.take_order()? {
+            match manager::order_step(store, &order)? {
+                Some(step) => {
+                    println!("Ordre {} d'Hugo : {}.", order.id, order.label);
+                    order_id = Some((order.id, step));
+                }
+                None => {
+                    println!(
+                        "Ordre {} d'Hugo ({}) : plus rien à faire pour ce ticket.",
+                        order.id, order.label
+                    );
+                    store.finish_order(order.id, false, "plus rien à faire pour ce ticket")?;
+                    continue;
+                }
+            }
+        }
+        let from_order = order_id.is_some();
         // Après chaque action, la main revient au chef de projet.
-        let Some(step) = manager::next_step(store, &skip, &untidy)? else {
+        let next = match order_id.as_ref() {
+            Some((_, step)) => Some(step.clone()),
+            None => manager::next_step(store, &skip, &untidy)?,
+        };
+        let Some(step) = next else {
             // Des tickets mis de côté et du travail fusionné depuis le début
             // du tour : nouveau tour, ils sont repris (rien ne reste bloqué).
             let done = done_count(store)?;
@@ -1608,7 +1858,7 @@ async fn team_session<E: orchestratix_core::Engine>(
             }
             break;
         };
-        if let Some(id) = step.ticket() {
+        if !from_order && let Some(id) = step.ticket() {
             let is_task = !matches!(
                 step,
                 Step::Plan(_)
@@ -1671,6 +1921,12 @@ async fn team_session<E: orchestratix_core::Engine>(
                 .map(|_| ()),
         };
         store.end_step()?;
+        if let Some((id, _)) = order_id {
+            match &result {
+                Ok(()) => store.finish_order(id, true, "")?,
+                Err(e) => store.finish_order(id, false, &e.to_string())?,
+            }
+        }
         let Some(before) = before else {
             continue;
         };

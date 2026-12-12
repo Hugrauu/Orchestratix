@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use orchestratix_agents::manager::{self, Step};
 use orchestratix_core::{Conformity, Role, TicketStatus};
-use orchestratix_store::{Activity, FeedItem, Store, StoreError};
+use orchestratix_store::{Activity, FeedItem, Order, Store, StoreError};
 
 pub use machine::{MachineSampler, MachineStats};
 
@@ -51,6 +51,11 @@ pub struct TeamView {
     pub gpu_waiting: u32,
     /// Débit du dernier appel.
     pub tokens_per_second: Option<f64>,
+    /// Énergie consommée pendant la séance en cours ou la dernière (Wh,
+    /// estimation).
+    pub energy_wh: Option<f64>,
+    /// Énergie cumulée sur toutes les séances (Wh, estimation).
+    pub total_energy_wh: Option<f64>,
 }
 
 /// Nombre de tâches par état (objectifs exclus).
@@ -90,6 +95,8 @@ pub struct Snapshot {
     pub requirements: RequirementCounts,
     /// Dernières entrées du journal, de la plus récente à la plus ancienne.
     pub feed: Vec<FeedItem>,
+    /// Ordres d'Hugo en attente ou en cours, du plus ancien au plus récent.
+    pub orders: Vec<Order>,
 }
 
 /// Entrées gardées dans le fil d'actualité.
@@ -168,6 +175,8 @@ impl Snapshot {
                 gpu_busy: running && status.gpu_busy,
                 gpu_waiting: if running { status.gpu_waiting } else { 0 },
                 tokens_per_second: status.tokens_per_second,
+                energy_wh: status.energy_wh,
+                total_energy_wh: status.total_energy_wh,
             },
             agents,
             tickets,
@@ -178,6 +187,7 @@ impl Snapshot {
                 .count(),
             requirements,
             feed: store.recent_events(FEED_LENGTH)?,
+            orders: store.orders(false)?,
         })
     }
 

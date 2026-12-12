@@ -7,6 +7,29 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Consommation du processeur au repos, quand elle n'est pas mesurée (W).
+pub const CPU_IDLE_WATTS: f32 = 10.0;
+/// Consommation du processeur à pleine charge, quand elle n'est pas mesurée
+/// (W ; TDP du Ryzen 5 3600).
+pub const CPU_MAX_WATTS: f32 = 65.0;
+/// Forfait pour le reste du PC : carte mère, mémoire, disque, ventilateurs (W).
+pub const REST_WATTS: f32 = 30.0;
+
+/// Puissance électrique de la machine, en partie mesurée, en partie estimée.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Power {
+    /// Total estimé (W).
+    pub total_watts: f32,
+    /// Carte graphique, mesurée par le pilote (W).
+    pub gpu_watts: Option<f32>,
+    /// Processeur (W).
+    pub cpu_watts: f32,
+    /// Vrai si le processeur est mesuré (compteur RAPL lisible), faux s'il
+    /// est estimé d'après sa charge.
+    pub cpu_measured: bool,
+}
 
 /// Relevé de la carte graphique.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -19,6 +42,8 @@ pub struct GpuStats {
     pub vram_total: Option<u64>,
     /// Température (°C).
     pub temperature: Option<f32>,
+    /// Puissance consommée (W).
+    pub watts: Option<f32>,
 }
 
 /// Relevé de la machine. Une valeur illisible vaut `None`.
@@ -39,6 +64,9 @@ pub struct MachineStats {
     pub disk_total: Option<u64>,
     /// Mémoire occupée par le programme qui fait le relevé (octets).
     pub self_rss: Option<u64>,
+    /// Puissance électrique, absente au premier relevé si le processeur
+    /// n'est pas mesuré.
+    pub power: Option<Power>,
 }
 
 /// Fait des relevés successifs (la charge du processeur se calcule entre
@@ -48,6 +76,9 @@ pub struct MachineSampler {
     root: PathBuf,
     disk: PathBuf,
     last_cpu: Option<CpuTimes>,
+    last_rapl: Option<(u64, Instant)>,
+    last_power: Option<(f32, Instant)>,
+    energy_wh: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,11 +100,24 @@ impl MachineSampler {
             root: root.into(),
             disk: disk.into(),
             last_cpu: None,
+            last_rapl: None,
+            last_power: None,
+            energy_wh: 0.0,
         }
+    }
+
+    /// Énergie consommée depuis le dernier appel (Wh, d'après les relevés),
+    /// remise à zéro.
+    pub fn take_energy_wh(&mut self) -> f64 {
+        std::mem::take(&mut self.energy_wh)
     }
 
     /// Nouveau relevé.
     pub fn sample(&mut self) -> MachineStats {
+        self.sample_at(Instant::now())
+    }
+
+    fn sample_at(&mut self, now: Instant) -> MachineStats {
         let cpu = read(&self.root.join("proc/stat")).and_then(|s| parse_cpu(&s));
         let cpu_percent = match (self.last_cpu, cpu) {
             (Some(a), Some(b)) if b.total > a.total => {
@@ -88,14 +132,53 @@ impl MachineSampler {
             .map(|s| parse_meminfo(&s))
             .unwrap_or_default();
         let (disk_total, disk_used) = disk_usage(&self.disk);
+        let gpu = find_gpu(&self.root.join("sys/class/drm"));
+
+        // Processeur : compteur d'énergie RAPL s'il est lisible (souvent
+        // réservé à root), sinon estimation d'après la charge.
+        let rapl = read_number::<u64>(&self.root.join("sys/class/powercap/intel-rapl:0/energy_uj"));
+        let measured = match (self.last_rapl, rapl) {
+            (Some((a, t)), Some(b)) if b >= a => {
+                let secs = now.duration_since(t).as_secs_f32();
+                (secs > 0.0).then(|| (b - a) as f32 / 1e6 / secs)
+            }
+            _ => None,
+        };
+        self.last_rapl = rapl.map(|e| (e, now));
+        let cpu = match (measured, cpu_percent) {
+            (Some(w), _) => Some((w, true)),
+            (None, Some(p)) => Some((
+                CPU_IDLE_WATTS + (CPU_MAX_WATTS - CPU_IDLE_WATTS) * p / 100.0,
+                false,
+            )),
+            (None, None) => None,
+        };
+        let power = cpu.map(|(cpu_watts, cpu_measured)| {
+            let gpu_watts = gpu.as_ref().and_then(|g| g.watts);
+            Power {
+                total_watts: cpu_watts + gpu_watts.unwrap_or(0.0) + REST_WATTS,
+                gpu_watts,
+                cpu_watts,
+                cpu_measured,
+            }
+        });
+        // Énergie : puissance moyenne entre deux relevés × durée.
+        if let Some(p) = power {
+            if let Some((before, t)) = self.last_power {
+                let hours = now.duration_since(t).as_secs_f64() / 3600.0;
+                self.energy_wh += f64::from(before + p.total_watts) / 2.0 * hours;
+            }
+            self.last_power = Some((p.total_watts, now));
+        }
         MachineStats {
             cpu_percent,
             ram_used,
             ram_total,
-            gpu: find_gpu(&self.root.join("sys/class/drm")),
+            gpu,
             disk_used,
             disk_total,
             self_rss: read(&self.root.join("proc/self/status")).and_then(|s| parse_rss(&s)),
+            power,
         }
     }
 }
@@ -168,15 +251,21 @@ fn find_gpu(drm: &Path) -> Option<GpuStats> {
         .collect();
     cards.sort();
     let dev = cards.into_iter().next()?;
-    let temperature = fs::read_dir(dev.join("hwmon"))
-        .ok()
-        .and_then(|mut it| it.find_map(|e| read_number::<f32>(&e.ok()?.path().join("temp1_input"))))
-        .map(|milli| milli / 1000.0);
+    let hwmon: Vec<PathBuf> = fs::read_dir(dev.join("hwmon"))
+        .map(|it| it.filter_map(|e| Some(e.ok()?.path())).collect())
+        .unwrap_or_default();
+    let from_hwmon = |file: &str| hwmon.iter().find_map(|h| read_number::<f32>(&h.join(file)));
+    let temperature = from_hwmon("temp1_input").map(|milli| milli / 1000.0);
+    // Selon la carte, le pilote donne la moyenne ou l'instantané (µW).
+    let watts = from_hwmon("power1_average")
+        .or_else(|| from_hwmon("power1_input"))
+        .map(|micro| micro / 1e6);
     Some(GpuStats {
         busy_percent: read_number(&dev.join("gpu_busy_percent")),
         vram_used: read_number(&dev.join("mem_info_vram_used")),
         vram_total: read_number(&dev.join("mem_info_vram_total")),
         temperature,
+        watts,
     })
 }
 
@@ -218,6 +307,7 @@ pub fn process_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn write(root: &Path, rel: &str, text: &str) {
         let p = root.join(rel);
@@ -246,12 +336,20 @@ mod tests {
         write(&root, &format!("{dev}/mem_info_vram_used"), "6100000000\n");
         write(&root, &format!("{dev}/mem_info_vram_total"), "8000000000\n");
         write(&root, &format!("{dev}/hwmon/hwmon3/temp1_input"), "71000\n");
+        write(
+            &root,
+            &format!("{dev}/hwmon/hwmon3/power1_average"),
+            "120000000\n",
+        );
         // Une sortie d'écran (card1-DP-1) n'est pas une carte.
         write(&root, "sys/class/drm/card1-DP-1/status", "connected\n");
 
         let mut s = MachineSampler::with_root(&root, &root);
-        let first = s.sample();
+        let t0 = Instant::now();
+        let first = s.sample_at(t0);
         assert_eq!(first.cpu_percent, None);
+        // Ni RAPL ni charge connue : pas encore de puissance.
+        assert_eq!(first.power, None);
         assert_eq!(first.ram_total, Some(32_000_000 * 1024));
         assert_eq!(first.ram_used, Some(10_000_000 * 1024));
         assert_eq!(first.self_rss, Some(40960 * 1024));
@@ -261,10 +359,38 @@ mod tests {
         assert_eq!(gpu.vram_used, Some(6_100_000_000));
         assert_eq!(gpu.vram_total, Some(8_000_000_000));
         assert_eq!(gpu.temperature, Some(71.0));
+        assert_eq!(gpu.watts, Some(120.0));
 
-        // 100 de travail sur 200 de plus : 50 %.
+        // 100 de travail sur 200 de plus : 50 %, donc processeur estimé à
+        // mi-chemin entre repos et pleine charge.
         write(&root, "proc/stat", "cpu  150 0 150 900 0 0 0 0 0 0\n");
-        assert_eq!(s.sample().cpu_percent, Some(50.0));
+        let second = s.sample_at(t0 + Duration::from_secs(1));
+        assert_eq!(second.cpu_percent, Some(50.0));
+        let p = second.power.unwrap();
+        assert!(!p.cpu_measured);
+        assert_eq!(p.cpu_watts, 37.5);
+        assert_eq!(p.total_watts, 37.5 + 120.0 + REST_WATTS);
+
+        // Compteur RAPL lisible : 30 J en 1 s, soit 30 W.
+        write(
+            &root,
+            "sys/class/powercap/intel-rapl:0/energy_uj",
+            "1000000\n",
+        );
+        s.sample_at(t0 + Duration::from_secs(3600));
+        write(
+            &root,
+            "sys/class/powercap/intel-rapl:0/energy_uj",
+            "31000000\n",
+        );
+        let p = s.sample_at(t0 + Duration::from_secs(3601)).power.unwrap();
+        assert!(p.cpu_measured);
+        assert_eq!(p.cpu_watts, 30.0);
+        // Environ une heure entre le 2e et le 3e relevé, à 187,5 W puis
+        // 160 W (processeur au repos : /proc/stat n'a pas bougé).
+        let wh = s.take_energy_wh();
+        assert!(wh > 150.0 && wh < 190.0, "{wh}");
+        assert_eq!(s.take_energy_wh(), 0.0);
         let _ = fs::remove_dir_all(&root);
     }
 

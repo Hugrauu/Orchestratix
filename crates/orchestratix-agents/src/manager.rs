@@ -21,7 +21,7 @@ use std::fmt;
 use orchestratix_core::{ChatMessage, Engine, Priority, Role, Ticket, TicketId, TicketStatus};
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
 use orchestratix_scheduler::GpuQueue;
-use orchestratix_store::{NewTicket, Store, StoreError};
+use orchestratix_store::{NewTicket, Order, OrderKind, Store, StoreError};
 use serde::Deserialize;
 use tracing::{info, warn};
 
@@ -887,6 +887,34 @@ pub fn pending_steps(
     Ok(steps)
 }
 
+/// Étape à faire pour un ordre du directeur, d'après l'état actuel du ticket.
+/// `None` si l'ordre n'a plus d'objet (ticket fini, rien à faire).
+pub fn order_step(store: &Store, order: &Order) -> Result<Option<Step>, StoreError> {
+    let ticket = match order.ticket {
+        Some(id) => Some(store.ticket(id)?),
+        None => None,
+    };
+    if ticket.as_ref().is_some_and(|t| t.status().is_final()) {
+        return Ok(None);
+    }
+    Ok(match (order.kind, ticket) {
+        (OrderKind::Tidy, _) => order.repository.clone().map(Step::Tidy),
+        (_, None) => None,
+        (OrderKind::Develop, Some(t)) => Some(Step::Develop(t.id)),
+        (OrderKind::Review, Some(t)) => Some(Step::Review(t.id)),
+        (OrderKind::Test, Some(t)) => Some(if crate::tester::needs_tests_first(&t) {
+            Step::WriteTests(t.id)
+        } else {
+            Step::CheckCi(t.id)
+        }),
+        (OrderKind::Integrate, Some(t)) => Some(Step::Integrate(t.id)),
+        (OrderKind::Unblock, Some(t)) => Some(Step::Unblock(t.id)),
+        (OrderKind::Advance, Some(t)) => pending_steps(store, &HashSet::new(), &BTreeSet::new())?
+            .into_iter()
+            .find(|s| s.ticket() == Some(t.id)),
+    })
+}
+
 /// Tickets bloqués que le chef de projet peut encore reprendre (ceux qui
 /// attendent déjà Hugo sont exclus).
 pub fn blocked_tickets(store: &Store) -> Result<Vec<TicketId>, StoreError> {
@@ -1280,6 +1308,45 @@ mod tests {
     use std::time::Duration;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn director_orders_become_steps_of_the_current_ticket_state() {
+        let mut store = Store::open_in_memory().unwrap();
+        let t = store
+            .create_ticket(NewTicket {
+                title: "Balle".into(),
+                repository: Some("hugo/cb".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut order = |kind, ticket, repo: Option<&str>| {
+            store.create_order(kind, ticket, repo, "test").unwrap()
+        };
+        let test = order(OrderKind::Test, Some(t.id), None);
+        let advance = order(OrderKind::Advance, Some(t.id), None);
+        let tidy = order(OrderKind::Tidy, None, Some("hugo/cb"));
+        let orphan = order(OrderKind::Review, None, None);
+        // Ticket neuf : tests d'abord.
+        assert_eq!(
+            order_step(&store, &test).unwrap(),
+            Some(Step::WriteTests(t.id))
+        );
+        assert_eq!(
+            order_step(&store, &advance).unwrap(),
+            Some(Step::WriteTests(t.id))
+        );
+        assert_eq!(
+            order_step(&store, &tidy).unwrap(),
+            Some(Step::Tidy("hugo/cb".into()))
+        );
+        assert_eq!(order_step(&store, &orphan).unwrap(), None);
+        // Ticket abandonné entre-temps : l'ordre n'a plus d'objet.
+        let mut t = store.ticket(t.id).unwrap();
+        store
+            .transition(&mut t, TicketStatus::Abandoned, "Hugo")
+            .unwrap();
+        assert_eq!(order_step(&store, &test).unwrap(), None);
+    }
 
     #[derive(Clone)]
     struct Scripted(Arc<Mutex<VecDeque<String>>>);
