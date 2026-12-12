@@ -8,7 +8,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use orchestratix_agents::{DeveloperConfig, ReviewerConfig, TestVerdict, TesterConfig, Verdict};
+use std::collections::{HashMap, HashSet};
+
+use orchestratix_agents::{
+    DeveloperConfig, ManagerConfig, Resolution, ReviewerConfig, TestVerdict, TesterConfig, Verdict,
+};
 use orchestratix_core::{ChatMessage, ChatRequest, Priority, Role, Ticket, TicketId, TicketStatus};
 use orchestratix_forgejo::{ForgejoClient, RepoRef, ReviewPosted};
 use orchestratix_ollama::OllamaClient;
@@ -103,6 +107,45 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
+    /// Dépose un objectif : le chef de projet le découpe en tickets.
+    Objectif {
+        /// L'objectif, en une phrase ou un paragraphe.
+        texte: String,
+        /// Dépôt Forgejo où faire le travail (proprietaire/nom).
+        #[arg(long)]
+        depot: String,
+        /// Priorité de l'objectif et de ses tickets.
+        #[arg(short, long, value_enum, default_value_t = Priorite::Normale)]
+        priorite: Priorite,
+        #[command(flatten)]
+        equipe: TeamArgs,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Fait reprendre un ticket bloqué par le chef de projet (relance ou
+    /// redécoupage).
+    Debloquer {
+        /// Numéro du ticket.
+        ticket: u64,
+        #[command(flatten)]
+        equipe: TeamArgs,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Fait travailler toute l'équipe sur les tickets ouverts, du plus
+    /// prioritaire au moins prioritaire, jusqu'à ce qu'il n'y ait plus rien à
+    /// faire sans Hugo.
+    Equipe {
+        /// Nombre maximal de tickets à traiter (sans limite par défaut).
+        #[arg(long)]
+        limite: Option<usize>,
+        #[command(flatten)]
+        equipe: TeamArgs,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Affiche les métriques du projet.
+    Metriques,
     /// Enchaîne développeur, relecteur, testeur et intégrateur jusqu'au ticket
     /// terminé, au blocage ou à l'escalade au chef de projet.
     Cycle {
@@ -192,6 +235,9 @@ struct TeamArgs {
     /// Modèle du testeur (par défaut celui du développeur).
     #[arg(long, env = "ORCHESTRATIX_MODELE_TESTEUR")]
     modele_testeur: Option<String>,
+    /// Modèle du chef de projet (par défaut celui du développeur).
+    #[arg(long, env = "ORCHESTRATIX_MODELE_CHEF")]
+    modele_chef: Option<String>,
     /// Fenêtre de contexte, en tokens.
     #[arg(long, default_value_t = 16_384)]
     contexte: u32,
@@ -210,6 +256,17 @@ impl TeamArgs {
         TesterConfig {
             model: self
                 .modele_testeur
+                .clone()
+                .unwrap_or_else(|| self.modele.clone()),
+            context_tokens: self.contexte,
+            ..Default::default()
+        }
+    }
+
+    fn manager(&self) -> ManagerConfig {
+        ManagerConfig {
+            model: self
+                .modele_chef
                 .clone()
                 .unwrap_or_else(|| self.modele.clone()),
             context_tokens: self.contexte,
@@ -308,6 +365,60 @@ fn main() -> ExitCode {
                 merge: !sans_fusion,
             },
         ),
+        Command::Objectif {
+            texte,
+            depot,
+            priorite,
+            equipe,
+            forge,
+        } => {
+            if RepoRef::parse(&depot).is_none() {
+                Err(format!("dépôt « {depot} » invalide : attendu proprietaire/nom").into())
+            } else {
+                open_store(cli.base.clone()).and_then(|mut store| {
+                    let id = orchestratix_agents::manager::create_goal(
+                        &mut store,
+                        &texte,
+                        &depot,
+                        priorite.into(),
+                    )?;
+                    println!("Objectif {id} enregistré.");
+                    runtime().block_on(run_agents(
+                        &cli.ollama,
+                        &forge,
+                        &equipe,
+                        &mut store,
+                        id,
+                        Mode::Plan,
+                    ))
+                })
+            }
+        }
+        Command::Debloquer {
+            ticket,
+            equipe,
+            forge,
+        } => agents(
+            cli.base,
+            &cli.ollama,
+            &forge,
+            &equipe,
+            ticket,
+            Mode::Unblock,
+        ),
+        Command::Equipe {
+            limite,
+            equipe,
+            forge,
+        } => agents(
+            cli.base,
+            &cli.ollama,
+            &forge,
+            &equipe,
+            0,
+            Mode::Team { limit: limite },
+        ),
+        Command::Metriques => open_store(cli.base).and_then(|store| metriques(&store)),
         Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
             let client = ForgejoClient::new(&forge.forgejo, forge.jeton.clone());
             runtime()
@@ -431,6 +542,7 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
                 acceptance_criteria: criteres,
                 priority: priorite.into(),
                 repository: Some(depot),
+                ..Default::default()
             })?;
             println!("Ticket {} créé : {}", t.id, t.title);
         }
@@ -446,11 +558,17 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
                     .pull_request
                     .map(|n| format!("PR {n}"))
                     .unwrap_or_default();
+                let kind = if t.goal {
+                    "objectif".to_string()
+                } else {
+                    t.parent.map(|p| format!("↳ {p}")).unwrap_or_default()
+                };
                 println!(
-                    "{:>5}  {:<10} {:<8} {:<40} {pr}",
+                    "{:>5}  {:<10} {:<8} {:<9} {:<40} {pr}",
                     t.id.to_string(),
                     t.status().label(),
                     t.priority.label(),
+                    kind,
                     t.title
                 );
             }
@@ -459,6 +577,22 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
             let t = store.ticket(TicketId(ticket))?;
             println!("Ticket {} : {}", t.id, t.title);
             println!("État : {}   Priorité : {}", t.status(), t.priority);
+            if t.goal {
+                println!("Objectif, découpé en : {}", {
+                    let kids = store.children(t.id)?;
+                    if kids.is_empty() {
+                        "(pas encore découpé)".to_string()
+                    } else {
+                        kids.iter()
+                            .map(|k| k.id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                });
+            }
+            if let Some(p) = t.parent {
+                println!("Issu de : {p}");
+            }
             if let Some(r) = &t.repository {
                 println!("Dépôt : {r}");
             }
@@ -493,6 +627,9 @@ enum Mode {
     Review,
     Test,
     Cycle { merge: bool },
+    Plan,
+    Unblock,
+    Team { limit: Option<usize> },
 }
 
 fn agents(
@@ -514,6 +651,18 @@ fn agents(
     ))
 }
 
+/// L'équipe au complet, qui partage une seule file d'attente GPU : un seul
+/// modèle chargé à la fois.
+struct Crew<'a, E: orchestratix_core::Engine> {
+    queue: &'a GpuQueue<E>,
+    forge: ForgejoClient,
+    review_forge: ForgejoClient,
+    dev: DeveloperConfig,
+    reviewer: ReviewerConfig,
+    tester: TesterConfig,
+    manager: ManagerConfig,
+}
+
 async fn run_agents(
     ollama: &str,
     forge: &ForgeArgs,
@@ -522,77 +671,35 @@ async fn run_agents(
     id: TicketId,
     mode: Mode,
 ) -> Result {
-    let dev_forge = ForgejoClient::new(&forge.forgejo, forge.jeton.clone());
-    let review_forge = ForgejoClient::new(
-        &forge.forgejo,
-        forge
-            .jeton_relecteur
-            .clone()
-            .unwrap_or_else(|| forge.jeton.clone()),
-    );
-    let (dev, reviewer, tester) = (team.developer(), team.reviewer(), team.tester());
-    // Une seule file pour les deux agents : un seul modèle chargé à la fois.
     let (queue, worker) = GpuQueue::new(OllamaClient::new(ollama), QueueConfig::default());
     let work = async move {
-        let result = async {
-            match mode {
-                Mode::Develop => develop(&queue, &dev_forge, store, id, &dev).await,
-                Mode::Review => review(&queue, &review_forge, store, id, &reviewer)
-                    .await
-                    .map(|_| ()),
-                Mode::Test => test(&queue, &dev_forge, store, id, &tester)
-                    .await
-                    .map(|_| ()),
-                Mode::Cycle { merge } => {
-                    // Chaque renvoi (relecture ou tests) compte : au-delà du
-                    // maximum, le ticket est déjà escaladé au chef de projet.
-                    for _ in 0..=Ticket::MAX_REVIEW_REJECTIONS {
-                        if store.ticket(id)?.status() != TicketStatus::InReview {
-                            develop(&queue, &dev_forge, store, id, &dev).await?;
-                        }
-                        let t = store.ticket(id)?;
-                        if t.status() == TicketStatus::Done {
-                            println!("Ticket {id} terminé.");
-                            break;
-                        }
-                        if t.tested_commit.is_some() && t.tested_commit == t.approved_commit {
-                            if !merge {
-                                println!("Ticket {id} : pull request approuvée et testée, prête à être fusionnée.");
-                                break;
-                            }
-                            if integrate(&dev_forge, store, id).await? {
-                                break;
-                            }
-                            // La CI a échoué après mise à jour : nouveau tour.
-                            continue;
-                        }
-                        if t.approved_commit.is_none() {
-                            let r = review(&queue, &review_forge, store, id, &reviewer).await?;
-                            if r.escalated {
-                                break;
-                            }
-                            if r.verdict != Verdict::Approved {
-                                continue;
-                            }
-                        }
-                        let o = test(&queue, &dev_forge, store, id, &tester).await?;
-                        if o.escalated {
-                            break;
-                        }
-                        if o.verdict == TestVerdict::Passed {
-                            if !merge {
-                                break;
-                            }
-                            if integrate(&dev_forge, store, id).await? {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-            }
-        }
-        .await;
+        let crew = Crew {
+            queue: &queue,
+            forge: ForgejoClient::new(&forge.forgejo, forge.jeton.clone()),
+            review_forge: ForgejoClient::new(
+                &forge.forgejo,
+                forge
+                    .jeton_relecteur
+                    .clone()
+                    .unwrap_or_else(|| forge.jeton.clone()),
+            ),
+            dev: team.developer(),
+            reviewer: team.reviewer(),
+            tester: team.tester(),
+            manager: team.manager(),
+        };
+        let result = match mode {
+            Mode::Develop => develop(&crew, store, id).await,
+            Mode::Review => review(&crew, store, id).await.map(|_| ()),
+            Mode::Test => test(&crew, store, id).await.map(|_| ()),
+            Mode::Cycle { merge } => cycle(&crew, store, id, merge).await,
+            Mode::Plan => plan(&crew, store, id).await,
+            Mode::Unblock => unblock(&crew, store, id).await.map(|_| ()),
+            Mode::Team { limit } => run_team(&crew, store, limit).await,
+        };
+        // La file se ferme quand plus personne ne la tient : le travailleur
+        // GPU s'arrête alors.
+        drop(crew);
         drop(queue);
         result
     };
@@ -600,13 +707,281 @@ async fn run_agents(
     result
 }
 
-async fn develop<E: orchestratix_core::Engine>(
-    queue: &GpuQueue<E>,
-    forge: &ForgejoClient,
+/// Enchaîne les agents sur un ticket jusqu'à la fusion (ou la PR prête si
+/// `merge` est faux), au blocage ou à l'escalade au chef de projet.
+async fn cycle<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
     store: &mut Store,
     id: TicketId,
-    config: &DeveloperConfig,
+    merge: bool,
 ) -> Result {
+    // Chaque renvoi (relecture ou tests) compte : au-delà du maximum, le
+    // ticket est déjà escaladé au chef de projet.
+    for _ in 0..=Ticket::MAX_REVIEW_REJECTIONS {
+        if store.ticket(id)?.status() != TicketStatus::InReview {
+            develop(crew, store, id).await?;
+        }
+        let t = store.ticket(id)?;
+        if t.status() == TicketStatus::Done {
+            println!("Ticket {id} terminé.");
+            break;
+        }
+        if t.tested_commit.is_some() && t.tested_commit == t.approved_commit {
+            if !merge {
+                println!("Ticket {id} : pull request approuvée et testée, prête à être fusionnée.");
+                break;
+            }
+            if integrate(&crew.forge, store, id).await? {
+                break;
+            }
+            // La CI a échoué après mise à jour : nouveau tour.
+            continue;
+        }
+        if t.approved_commit.is_none() {
+            let r = review(crew, store, id).await?;
+            if r.escalated {
+                break;
+            }
+            if r.verdict != Verdict::Approved {
+                continue;
+            }
+        }
+        let o = test(crew, store, id).await?;
+        if o.escalated {
+            break;
+        }
+        if o.verdict == TestVerdict::Passed {
+            if !merge {
+                break;
+            }
+            if integrate(&crew.forge, store, id).await? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn plan<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result {
+    eprintln!(
+        "Le chef de projet ({}) découpe l'objectif {id}…",
+        crew.manager.model
+    );
+    let plan =
+        orchestratix_agents::manager::plan_goal(crew.queue, &crew.forge, store, id, &crew.manager)
+            .await?;
+    println!("Chef de projet : {}", plan.summary);
+    print_tickets(store, &plan.tickets)?;
+    eprintln!(
+        "  [{} tokens lus, {} générés]",
+        plan.prompt_tokens, plan.completion_tokens
+    );
+    println!("Lancez « orchestratix equipe » pour faire travailler l'équipe.");
+    Ok(())
+}
+
+fn print_tickets(store: &Store, ids: &[TicketId]) -> Result {
+    for id in ids {
+        let t = store.ticket(*id)?;
+        println!("  {} {}", t.id, t.title);
+        for c in &t.acceptance_criteria {
+            println!("      - {c}");
+        }
+    }
+    Ok(())
+}
+
+async fn unblock<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result<Resolution> {
+    eprintln!(
+        "Le chef de projet ({}) reprend le ticket bloqué {id}…",
+        crew.manager.model
+    );
+    let r = orchestratix_agents::manager::resolve_blocked(
+        crew.queue,
+        &crew.forge,
+        store,
+        id,
+        &crew.manager,
+    )
+    .await?;
+    match &r {
+        Resolution::Restarted {
+            closed_pull_request,
+            rewritten,
+            reason,
+        } => {
+            let pr = closed_pull_request
+                .map(|n| format!(", PR n° {n} fermée"))
+                .unwrap_or_default();
+            let what = if *rewritten { " et réécrit" } else { "" };
+            println!("Chef de projet : ticket {id} relancé{what}{pr} ({reason}).");
+        }
+        Resolution::Split { into, reason } => {
+            println!("Chef de projet : ticket {id} redécoupé ({reason}) :");
+            print_tickets(store, into)?;
+        }
+        Resolution::Planned(plan) => {
+            println!("Chef de projet : objectif {id} découpé. {}", plan.summary);
+            print_tickets(store, &plan.tickets)?;
+        }
+        Resolution::NeedsHugo { reason } => {
+            println!("Chef de projet : le ticket {id} attend votre décision ({reason}).");
+        }
+    }
+    Ok(r)
+}
+
+/// Fait travailler l'équipe jusqu'à ce qu'il ne reste rien à faire sans Hugo.
+async fn run_team<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    limit: Option<usize>,
+) -> Result {
+    use orchestratix_agents::manager;
+    // Un ticket qui revient trop souvent pendant une même séance est mis de
+    // côté, pour ne jamais tourner en rond.
+    const MAX_CYCLES_PER_TICKET: usize = 3;
+    let mut cycles: HashMap<TicketId, usize> = HashMap::new();
+    let mut skip: HashSet<TicketId> = HashSet::new();
+    let mut handled = 0;
+    loop {
+        for goal in manager::close_finished_goals(store)? {
+            println!("Chef de projet : objectif {goal} atteint.");
+        }
+        // Objectifs à découper et tickets bloqués d'abord.
+        let mut acted = false;
+        for id in manager::blocked_tickets(store)?
+            .into_iter()
+            .chain(goals_to_plan(store)?)
+        {
+            if !skip.insert(id) {
+                continue;
+            }
+            let r = if store.ticket(id)?.status() == TicketStatus::Blocked {
+                unblock(crew, store, id).await.map(|_| ())
+            } else {
+                plan(crew, store, id).await
+            };
+            match r {
+                Ok(()) => {
+                    // Relancé ou redécoupé : il peut revenir dans la file.
+                    if store.ticket(id)?.status() != TicketStatus::Blocked {
+                        skip.remove(&id);
+                    }
+                    acted = true;
+                }
+                Err(e) => eprintln!("Chef de projet : ticket {id} : {e}"),
+            }
+        }
+        if acted {
+            continue;
+        }
+        if limit.is_some_and(|l| handled >= l) {
+            println!("Limite de {handled} ticket(s) atteinte.");
+            break;
+        }
+        let Some(id) = manager::next_ticket(store, &skip)? else {
+            break;
+        };
+        let n = cycles.entry(id).or_default();
+        *n += 1;
+        if *n > MAX_CYCLES_PER_TICKET {
+            store.add_note(
+                id,
+                "Équipe : ticket mis de côté pour cette séance (trop de tours)",
+            )?;
+            skip.insert(id);
+            continue;
+        }
+        handled += 1;
+        let t = store.ticket(id)?;
+        println!("\n=== Ticket {id} : {} ===", t.title);
+        if let Err(e) = cycle(crew, store, id, true).await {
+            // Ticket bloqué : le chef de projet le reprend au tour suivant.
+            // Sinon (Ollama ou Forgejo injoignable…), inutile de continuer.
+            if store.ticket(id)?.status() != TicketStatus::Blocked {
+                return Err(e);
+            }
+            eprintln!("Ticket {id} bloqué : {e}");
+        }
+    }
+    let waiting: Vec<Ticket> = store
+        .tickets()?
+        .into_iter()
+        .filter(|t| t.status() == TicketStatus::Blocked)
+        .collect();
+    if waiting.is_empty() {
+        println!("\nPlus rien à faire : tous les tickets sont terminés.");
+    } else {
+        println!("\nTickets qui attendent votre décision :");
+        for t in waiting {
+            println!("  {} {}", t.id, t.title);
+        }
+    }
+    Ok(())
+}
+
+/// Objectifs déposés mais pas encore découpés.
+fn goals_to_plan(store: &Store) -> Result<Vec<TicketId>> {
+    let mut out = Vec::new();
+    for t in store.tickets()? {
+        if t.goal && t.status() == TicketStatus::Planned && store.children(t.id)?.is_empty() {
+            out.push(t.id);
+        }
+    }
+    Ok(out)
+}
+
+fn metriques(store: &Store) -> Result {
+    use orchestratix_agents::metrics::{compute, human_duration};
+    let m = compute(store)?;
+    let ratio = |(a, b): (usize, usize)| match (a * 100 + b / 2).checked_div(b) {
+        Some(pct) => format!("{pct} % ({a}/{b})"),
+        None => "—".to_string(),
+    };
+    println!("Objectifs atteints          {}/{}", m.goals.0, m.goals.1);
+    println!(
+        "Tickets                     {}",
+        m.by_status
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(s, n)| format!("{n} {}", s.label().to_lowercase()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "Délai moyen d'un ticket     {}",
+        m.average_lead_time_secs
+            .map(human_duration)
+            .unwrap_or_else(|| "—".into())
+    );
+    println!(
+        "Approuvés en 1re relecture  {}",
+        ratio(m.first_review_approvals)
+    );
+    println!("Échecs de la CI             {}", ratio(m.ci_failures));
+    println!("Tickets passés par Bloqué   {}", m.blocked_once);
+    println!(
+        "Interventions du chef       {} relance(s), {} redécoupage(s)",
+        m.restarts, m.splits
+    );
+    Ok(())
+}
+
+async fn develop<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result {
+    let (queue, forge, config) = (crew.queue, &crew.forge, &crew.dev);
     eprintln!(
         "Le développeur ({}) travaille sur le ticket {id}…",
         config.model
@@ -632,12 +1007,11 @@ async fn develop<E: orchestratix_core::Engine>(
 }
 
 async fn review<E: orchestratix_core::Engine>(
-    queue: &GpuQueue<E>,
-    forge: &ForgejoClient,
+    crew: &Crew<'_, E>,
     store: &mut Store,
     id: TicketId,
-    config: &ReviewerConfig,
 ) -> Result<orchestratix_agents::ReviewOutcome> {
+    let (queue, forge, config) = (crew.queue, &crew.review_forge, &crew.reviewer);
     eprintln!("Le relecteur ({}) relit le ticket {id}…", config.model);
     let outcome = orchestratix_agents::review_ticket(queue, forge, store, id, config).await?;
     let verdict = match outcome.verdict {
@@ -665,12 +1039,11 @@ donnez au relecteur son propre compte avec ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR)
 }
 
 async fn test<E: orchestratix_core::Engine>(
-    queue: &GpuQueue<E>,
-    forge: &ForgejoClient,
+    crew: &Crew<'_, E>,
     store: &mut Store,
     id: TicketId,
-    config: &TesterConfig,
 ) -> Result<orchestratix_agents::TestOutcome> {
+    let (queue, forge, config) = (crew.queue, &crew.forge, &crew.tester);
     eprintln!(
         "Le testeur ({}) écrit des tests pour le ticket {id}…",
         config.model

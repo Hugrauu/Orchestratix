@@ -1,0 +1,1289 @@
+//! Agent chef de projet : découpe les objectifs d'Hugo en tickets, reprend
+//! les tickets bloqués et décide de l'ordre de travail.
+//!
+//! - **Objectif** : Hugo dépose un objectif en une phrase ou un paragraphe.
+//!   Le chef de projet lit le dépôt et le découpe en tickets courts, chacun
+//!   réalisable en une pull request, avec des critères d'acceptation
+//!   vérifiables. Les tickets sont planifiés dans l'ordre où ils doivent être
+//!   faits. L'objectif est terminé quand toutes ses tâches le sont.
+//! - **Ticket bloqué** : une PR en conflit avec la branche principale est
+//!   fermée et le ticket relancé depuis la branche principale, sans appel au
+//!   modèle. Sinon (trois renvois, réponse invalide du développeur…), le
+//!   modèle choisit entre relancer le ticket réécrit plus clairement et le
+//!   redécouper en tâches plus petites. Au-delà de deux relances, ou pour une
+//!   tâche déjà issue d'un redécoupage, le ticket attend Hugo.
+//! - **Ordre de travail** : priorité d'abord, puis ordre de découpage (les
+//!   tâches d'un ticket redécoupé prennent sa place dans la file).
+
+use std::collections::{HashMap, HashSet};
+
+use orchestratix_core::{ChatMessage, Engine, Priority, Ticket, TicketId, TicketStatus};
+use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
+use orchestratix_scheduler::GpuQueue;
+use orchestratix_store::{NewTicket, Store, StoreError};
+use serde::Deserialize;
+use tracing::{info, warn};
+
+use crate::developer::repository_context;
+use crate::llm;
+
+/// Début de la note laissée à chaque relance : sert à compter les relances.
+const RESTART_NOTE: &str = "Chef de projet : ticket relancé";
+/// Début de la note laissée quand le chef de projet passe la main à Hugo.
+const NEEDS_HUGO_NOTE: &str = "Chef de projet : à arbitrer par Hugo";
+
+/// Réglages de l'agent chef de projet.
+#[derive(Debug, Clone)]
+pub struct ManagerConfig {
+    /// Modèle utilisé.
+    pub model: String,
+    /// Fenêtre de contexte demandée au moteur, en tokens.
+    pub context_tokens: u32,
+    /// Température.
+    pub temperature: f32,
+    /// Nombre d'essais si la réponse du modèle est invalide.
+    pub attempts: u32,
+    /// Budget de caractères pour le contenu du dépôt montré au modèle.
+    pub max_context_chars: usize,
+    /// Nombre maximal de tickets par objectif.
+    pub max_tickets: usize,
+    /// Nombre de relances d'un même ticket avant de passer la main à Hugo.
+    pub max_restarts: usize,
+}
+
+impl Default for ManagerConfig {
+    fn default() -> Self {
+        Self {
+            model: "qwen2.5-coder:7b".into(),
+            context_tokens: 16_384,
+            temperature: 0.2,
+            attempts: 3,
+            max_context_chars: 24_000,
+            max_tickets: 8,
+            max_restarts: 2,
+        }
+    }
+}
+
+/// Découpage d'un objectif.
+#[derive(Debug, Clone)]
+pub struct GoalPlan {
+    /// L'objectif.
+    pub goal: TicketId,
+    /// Résumé du plan par le chef de projet.
+    pub summary: String,
+    /// Tickets créés, dans l'ordre de réalisation.
+    pub tickets: Vec<TicketId>,
+    /// Tokens lus, tous essais compris.
+    pub prompt_tokens: u32,
+    /// Tokens générés, tous essais compris.
+    pub completion_tokens: u32,
+}
+
+/// Ce que le chef de projet a fait d'un ticket bloqué.
+#[derive(Debug, Clone)]
+pub enum Resolution {
+    /// Ticket relancé depuis la branche principale (PR fermée s'il y en avait
+    /// une), éventuellement réécrit.
+    Restarted {
+        /// PR fermée.
+        closed_pull_request: Option<u64>,
+        /// Vrai si le titre, la description ou les critères ont été réécrits.
+        rewritten: bool,
+        /// Raison donnée.
+        reason: String,
+    },
+    /// Ticket abandonné et remplacé par des tâches plus petites.
+    Split {
+        /// Nouvelles tâches, dans l'ordre.
+        into: Vec<TicketId>,
+        /// Raison donnée.
+        reason: String,
+    },
+    /// Objectif bloqué au découpage, découpé à nouveau.
+    Planned(GoalPlan),
+    /// Le chef de projet ne peut plus rien tenter : le ticket reste bloqué.
+    NeedsHugo {
+        /// Pourquoi.
+        reason: String,
+    },
+}
+
+/// Échec du chef de projet.
+#[derive(Debug, thiserror::Error)]
+pub enum ManagerError {
+    /// Le ticket ne relève pas du chef de projet maintenant.
+    #[error("ticket non prêt : {0}")]
+    NotReady(String),
+    /// Erreur de stockage.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Erreur de la forge.
+    #[error(transparent)]
+    Forge(#[from] ForgejoError),
+    /// Le modèle n'a pas pu répondre.
+    #[error("modèle : {0}")]
+    Model(String),
+    /// La réponse du modèle reste invalide après tous les essais.
+    #[error("réponse du modèle refusée : {0}")]
+    Rejected(String),
+}
+
+impl From<llm::AskError> for ManagerError {
+    fn from(e: llm::AskError) -> Self {
+        match e {
+            llm::AskError::Store(e) => ManagerError::Store(e),
+            llm::AskError::Model(e) => ManagerError::Model(e),
+            llm::AskError::Rejected(e) => ManagerError::Rejected(e),
+        }
+    }
+}
+
+/// Enregistre un objectif d'Hugo, prêt à être découpé.
+pub fn create_goal(
+    store: &mut Store,
+    text: &str,
+    repository: &str,
+    priority: Priority,
+) -> Result<TicketId, StoreError> {
+    let text = text.trim();
+    let first_line = text.lines().next().unwrap_or_default().trim();
+    let title = if first_line.chars().count() > 80 {
+        let mut t: String = first_line.chars().take(79).collect();
+        t.push('…');
+        t
+    } else {
+        first_line.to_string()
+    };
+    let mut goal = store.create_ticket(NewTicket {
+        title,
+        description: text.to_string(),
+        priority,
+        repository: Some(repository.to_string()),
+        goal: true,
+        ..Default::default()
+    })?;
+    store.transition(
+        &mut goal,
+        TicketStatus::Planned,
+        "Objectif déposé, à découper par le chef de projet",
+    )?;
+    Ok(goal.id)
+}
+
+/// Découpe un objectif en tickets planifiés.
+pub async fn plan_goal<E: Engine>(
+    queue: &GpuQueue<E>,
+    forge: &ForgejoClient,
+    store: &mut Store,
+    id: TicketId,
+    config: &ManagerConfig,
+) -> Result<GoalPlan, ManagerError> {
+    let mut goal = store.ticket(id)?;
+    if !goal.goal {
+        return Err(ManagerError::NotReady(format!(
+            "le ticket {id} n'est pas un objectif"
+        )));
+    }
+    if !matches!(goal.status(), TicketStatus::Planned | TicketStatus::Blocked)
+        || !store.children(id)?.is_empty()
+    {
+        return Err(ManagerError::NotReady(format!(
+            "l'objectif {id} est déjà découpé (état « {} »)",
+            goal.status()
+        )));
+    }
+    let repo = repo_of(&goal)?;
+    info!(goal = %id, repo = %repo, "chef de projet : découpage");
+
+    let result = plan(queue, forge, store, &goal, &repo, config).await;
+    let (summary, tasks, prompt_tokens, completion_tokens) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(goal = %id, error = %e, "découpage impossible");
+            let note = format!("Chef de projet : découpage impossible ({e})");
+            if goal.status() == TicketStatus::Blocked {
+                store.add_note(id, &note)?;
+            } else {
+                store.transition(&mut goal, TicketStatus::Blocked, &note)?;
+            }
+            return Err(e);
+        }
+    };
+
+    let tickets = create_tasks(store, &goal, &tasks, "Planifié par le chef de projet")?;
+    store.transition(
+        &mut goal,
+        TicketStatus::InProgress,
+        &format!(
+            "Chef de projet ({}) : découpé en {} ticket(s) : {}. {summary}",
+            config.model,
+            tickets.len(),
+            list_ids(&tickets)
+        ),
+    )?;
+    Ok(GoalPlan {
+        goal: id,
+        summary,
+        tickets,
+        prompt_tokens,
+        completion_tokens,
+    })
+}
+
+async fn plan<E: Engine>(
+    queue: &GpuQueue<E>,
+    forge: &ForgejoClient,
+    store: &mut Store,
+    goal: &Ticket,
+    repo: &RepoRef,
+    config: &ManagerConfig,
+) -> Result<(String, Vec<Task>, u32, u32), ManagerError> {
+    let info = forge.repository(repo).await?;
+    let (context, is_godot) = if info.empty {
+        ("(dépôt vide)".to_string(), false)
+    } else {
+        let tree = forge.tree(repo, &info.default_branch).await?;
+        let is_godot = tree.iter().any(|f| f.path.ends_with("project.godot"));
+        let context = repository_context(
+            forge,
+            repo,
+            &info.default_branch,
+            &tree,
+            config.max_context_chars,
+        )
+        .await?;
+        (context, is_godot)
+    };
+    let others: Vec<Ticket> = store
+        .tickets()?
+        .into_iter()
+        .filter(|t| t.id != goal.id && !t.goal && t.repository == goal.repository)
+        .filter(|t| t.status() != TicketStatus::Abandoned)
+        .collect();
+
+    let mut prompt = format!("# Objectif {}\n\n{}\n\n", goal.id, goal.description);
+    if !others.is_empty() {
+        prompt.push_str("# Tickets déjà connus (ne les recrée pas)\n\n");
+        for t in others.iter().take(40) {
+            prompt.push_str(&format!("- {} [{}] {}\n", t.id, t.status(), t.title));
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!("# Dépôt {repo}\n\n{context}"));
+
+    let max = config.max_tickets;
+    let answer = llm::ask(
+        queue,
+        store,
+        llm::Ask {
+            model: &config.model,
+            temperature: config.temperature,
+            context_tokens: config.context_tokens,
+            schema: &tasks_schema(&["plan"]),
+            attempts: config.attempts,
+            priority: goal.priority,
+            ticket: goal.id,
+        },
+        vec![
+            ChatMessage::system(plan_system_prompt(max, is_godot)),
+            ChatMessage::user(prompt),
+        ],
+        |raw| {
+            let (_, reason, tasks) = parse_decision(raw, &["plan"])?;
+            check_tasks(&tasks, 1, max)?;
+            Ok((reason, tasks))
+        },
+    )
+    .await?;
+    let (summary, tasks) = answer.value;
+    Ok((
+        summary,
+        tasks,
+        answer.prompt_tokens,
+        answer.completion_tokens,
+    ))
+}
+
+/// Reprend un ticket bloqué.
+pub async fn resolve_blocked<E: Engine>(
+    queue: &GpuQueue<E>,
+    forge: &ForgejoClient,
+    store: &mut Store,
+    id: TicketId,
+    config: &ManagerConfig,
+) -> Result<Resolution, ManagerError> {
+    let mut ticket = store.ticket(id)?;
+    if ticket.status() != TicketStatus::Blocked {
+        return Err(ManagerError::NotReady(format!(
+            "état « {} »",
+            ticket.status()
+        )));
+    }
+    if ticket.goal {
+        if store.children(id)?.is_empty() {
+            return plan_goal(queue, forge, store, id, config)
+                .await
+                .map(Resolution::Planned);
+        }
+        return needs_hugo(store, id, "objectif bloqué alors qu'il est déjà découpé");
+    }
+    let events = store.events(id)?;
+    if let Some(last) = events.last()
+        && last.note.starts_with(NEEDS_HUGO_NOTE)
+    {
+        return Ok(Resolution::NeedsHugo {
+            reason: last.note.clone(),
+        });
+    }
+    let repo = repo_of(&ticket)?;
+    let restarts = events
+        .iter()
+        .filter(|e| e.note.starts_with(RESTART_NOTE))
+        .count();
+    let can_restart = restarts < config.max_restarts;
+    let from_split = match ticket.parent {
+        Some(p) => !store.ticket(p)?.goal,
+        None => false,
+    };
+
+    // Conflit de fusion : pas besoin du modèle, on repart de zéro.
+    if let Some(n) = ticket.pull_request
+        && can_restart
+    {
+        let pr = forge.pull_request(&repo, n).await?;
+        if pr.open && !pr.mergeable {
+            let reason = format!(
+                "la pull request n° {n} est en conflit avec {}",
+                pr.base_branch
+            );
+            return restart(forge, store, &mut ticket, &repo, &reason, None).await;
+        }
+    }
+
+    let mut allowed = Vec::new();
+    if can_restart {
+        allowed.push("retry");
+    }
+    if !from_split {
+        allowed.push("split");
+    }
+    if allowed.is_empty() {
+        return needs_hugo(
+            store,
+            id,
+            &format!("déjà relancé {restarts} fois et issu d'un redécoupage"),
+        );
+    }
+
+    info!(ticket = %id, "chef de projet : reprise d'un ticket bloqué");
+    let tree = match forge.repository(&repo).await? {
+        info if info.empty => Vec::new(),
+        info => forge.tree(&repo, &info.default_branch).await?,
+    };
+    let mut prompt = format!("# Ticket bloqué {} : {}\n\n", ticket.id, ticket.title);
+    if !ticket.description.is_empty() {
+        prompt.push_str(&ticket.description);
+        prompt.push_str("\n\n");
+    }
+    if !ticket.acceptance_criteria.is_empty() {
+        prompt.push_str("Critères d'acceptation :\n");
+        for c in &ticket.acceptance_criteria {
+            prompt.push_str(&format!("- {c}\n"));
+        }
+        prompt.push('\n');
+    }
+    if let Some(f) = &ticket.review_feedback {
+        prompt.push_str(&format!(
+            "# Derniers retours au développeur\n\n{}\n\n",
+            cut(f, 4_000)
+        ));
+    }
+    prompt.push_str("# Journal du ticket (fin)\n\n");
+    let skip = events.len().saturating_sub(15);
+    for e in &events[skip..] {
+        prompt.push_str(&format!("- {}\n", cut(&e.note, 400)));
+    }
+    prompt.push_str(&format!("\n# Fichiers du dépôt {repo}\n\n"));
+    for f in tree.iter().take(200) {
+        prompt.push_str(&format!("- {}\n", f.path));
+    }
+
+    let answer = llm::ask(
+        queue,
+        store,
+        llm::Ask {
+            model: &config.model,
+            temperature: config.temperature,
+            context_tokens: config.context_tokens,
+            schema: &tasks_schema(&allowed),
+            attempts: config.attempts,
+            priority: ticket.priority,
+            ticket: id,
+        },
+        vec![
+            ChatMessage::system(blocked_system_prompt(&allowed)),
+            ChatMessage::user(prompt),
+        ],
+        |raw| {
+            let (decision, reason, tasks) = parse_decision(raw, &allowed)?;
+            match decision.as_str() {
+                "retry" => check_tasks(&tasks, 1, 1)?,
+                _ => check_tasks(&tasks, 2, 4)?,
+            }
+            Ok((decision, reason, tasks))
+        },
+    )
+    .await;
+    let (decision, reason, tasks) = match answer {
+        Ok(a) => a.value,
+        Err(e) => {
+            let e = ManagerError::from(e);
+            store.add_note(id, &format!("Chef de projet : reprise impossible ({e})"))?;
+            return Err(e);
+        }
+    };
+
+    if decision == "retry" {
+        let task = tasks.into_iter().next().expect("un ticket vérifié");
+        return restart(forge, store, &mut ticket, &repo, &reason, Some(task)).await;
+    }
+
+    let into = create_tasks(
+        store,
+        &ticket,
+        &tasks,
+        &format!("Chef de projet : issu du redécoupage de {}", ticket.id),
+    )?;
+    close_pull_request(
+        forge,
+        &ticket,
+        &repo,
+        &format!(
+            "Le chef de projet redécoupe le ticket {} en {} : {reason}",
+            ticket.id,
+            list_ids(&into)
+        ),
+    )
+    .await?;
+    store.transition(
+        &mut ticket,
+        TicketStatus::Abandoned,
+        &format!(
+            "Chef de projet ({}) : redécoupé en {} ({reason})",
+            config.model,
+            list_ids(&into)
+        ),
+    )?;
+    Ok(Resolution::Split { into, reason })
+}
+
+/// Clôt les objectifs dont toutes les tâches sont finies. Renvoie les
+/// objectifs terminés.
+pub fn close_finished_goals(store: &mut Store) -> Result<Vec<TicketId>, StoreError> {
+    let all = store.tickets()?;
+    let mut children: HashMap<TicketId, Vec<&Ticket>> = HashMap::new();
+    for t in &all {
+        if let Some(p) = t.parent {
+            children.entry(p).or_default().push(t);
+        }
+    }
+    let mut closed = Vec::new();
+    for goal in all
+        .iter()
+        .filter(|t| t.goal && t.status() == TicketStatus::InProgress)
+    {
+        let mut done = 0;
+        let mut finished = true;
+        let mut stack: Vec<&Ticket> = children.get(&goal.id).cloned().unwrap_or_default();
+        if stack.is_empty() {
+            continue;
+        }
+        while let Some(t) = stack.pop() {
+            match t.status() {
+                TicketStatus::Done => done += 1,
+                TicketStatus::Abandoned => {}
+                _ => finished = false,
+            }
+            stack.extend(children.get(&t.id).into_iter().flatten());
+        }
+        if !finished {
+            continue;
+        }
+        let mut goal = goal.clone();
+        if done == 0 {
+            store.transition(
+                &mut goal,
+                TicketStatus::Abandoned,
+                "Chef de projet : toutes les tâches de l'objectif ont été abandonnées",
+            )?;
+            continue;
+        }
+        store.transition(
+            &mut goal,
+            TicketStatus::InReview,
+            "Chef de projet : toutes les tâches sont finies, vérification de l'objectif",
+        )?;
+        store.transition(
+            &mut goal,
+            TicketStatus::Done,
+            &format!("Chef de projet : objectif atteint ({done} ticket(s) terminé(s))"),
+        )?;
+        closed.push(goal.id);
+    }
+    Ok(closed)
+}
+
+/// Prochain ticket sur lequel faire travailler l'équipe : le plus prioritaire,
+/// puis le premier dans l'ordre de découpage. Les objectifs, les tickets
+/// bloqués ou finis et ceux de `skip` sont ignorés.
+pub fn next_ticket(
+    store: &Store,
+    skip: &HashSet<TicketId>,
+) -> Result<Option<TicketId>, StoreError> {
+    let all = store.tickets()?;
+    let parents: HashMap<TicketId, Option<TicketId>> =
+        all.iter().map(|t| (t.id, t.parent)).collect();
+    let path = |mut id: TicketId| {
+        let mut p = vec![id.0];
+        while let Some(Some(parent)) = parents.get(&id) {
+            if p.len() > 64 {
+                break;
+            }
+            p.push(parent.0);
+            id = *parent;
+        }
+        p.reverse();
+        p
+    };
+    Ok(all
+        .iter()
+        .filter(|t| !t.goal && !skip.contains(&t.id))
+        .filter(|t| {
+            matches!(
+                t.status(),
+                TicketStatus::New
+                    | TicketStatus::Planned
+                    | TicketStatus::InProgress
+                    | TicketStatus::InReview
+            )
+        })
+        .min_by_key(|t| (std::cmp::Reverse(t.priority), path(t.id)))
+        .map(|t| t.id))
+}
+
+/// Tickets bloqués que le chef de projet peut encore reprendre (ceux qui
+/// attendent déjà Hugo sont exclus).
+pub fn blocked_tickets(store: &Store) -> Result<Vec<TicketId>, StoreError> {
+    let mut out = Vec::new();
+    for t in store.tickets()? {
+        if t.status() != TicketStatus::Blocked {
+            continue;
+        }
+        let waits_for_hugo = store
+            .events(t.id)?
+            .last()
+            .is_some_and(|e| e.note.starts_with(NEEDS_HUGO_NOTE));
+        if !waits_for_hugo {
+            out.push(t.id);
+        }
+    }
+    Ok(out)
+}
+
+fn needs_hugo(store: &mut Store, id: TicketId, reason: &str) -> Result<Resolution, ManagerError> {
+    store.add_note(id, &format!("{NEEDS_HUGO_NOTE} ({reason})"))?;
+    Ok(Resolution::NeedsHugo {
+        reason: reason.to_string(),
+    })
+}
+
+async fn restart(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    ticket: &mut Ticket,
+    repo: &RepoRef,
+    reason: &str,
+    rewrite: Option<Task>,
+) -> Result<Resolution, ManagerError> {
+    let closed_pull_request = close_pull_request(
+        forge,
+        ticket,
+        repo,
+        &format!(
+            "Le chef de projet relance le ticket {} depuis la branche principale : {reason}",
+            ticket.id
+        ),
+    )
+    .await?;
+    let rewritten = rewrite.is_some();
+    if let Some(task) = rewrite {
+        ticket.title = task.title;
+        ticket.description = task.description;
+        ticket.acceptance_criteria = task.acceptance_criteria;
+    }
+    ticket.branch = None;
+    ticket.pull_request = None;
+    ticket.review_feedback = None;
+    ticket.approved_commit = None;
+    ticket.tested_commit = None;
+    store.update(ticket)?;
+    ticket.review_rejections = 0;
+    let what = if rewritten { ", réécrit" } else { "" };
+    store.transition(
+        ticket,
+        TicketStatus::Planned,
+        &format!("{RESTART_NOTE}{what} ({reason})"),
+    )?;
+    Ok(Resolution::Restarted {
+        closed_pull_request,
+        rewritten,
+        reason: reason.to_string(),
+    })
+}
+
+/// Ferme la PR du ticket si elle est encore ouverte.
+async fn close_pull_request(
+    forge: &ForgejoClient,
+    ticket: &Ticket,
+    repo: &RepoRef,
+    message: &str,
+) -> Result<Option<u64>, ForgejoError> {
+    let Some(n) = ticket.pull_request else {
+        return Ok(None);
+    };
+    if !forge.pull_request(repo, n).await?.open {
+        return Ok(None);
+    }
+    let body = format!("{message}\n\n---\nAgent chef de projet d'Orchestratix.");
+    forge.close_pull_request(repo, n, &body).await?;
+    Ok(Some(n))
+}
+
+fn create_tasks(
+    store: &mut Store,
+    parent: &Ticket,
+    tasks: &[Task],
+    note: &str,
+) -> Result<Vec<TicketId>, StoreError> {
+    let mut ids = Vec::new();
+    for task in tasks {
+        let mut t = store.create_ticket(NewTicket {
+            title: task.title.clone(),
+            description: task.description.clone(),
+            acceptance_criteria: task.acceptance_criteria.clone(),
+            priority: parent.priority,
+            repository: parent.repository.clone(),
+            parent: Some(parent.id),
+            goal: false,
+        })?;
+        store.transition(&mut t, TicketStatus::Planned, note)?;
+        ids.push(t.id);
+    }
+    Ok(ids)
+}
+
+fn repo_of(ticket: &Ticket) -> Result<RepoRef, ManagerError> {
+    ticket
+        .repository
+        .as_deref()
+        .and_then(RepoRef::parse)
+        .ok_or_else(|| ManagerError::NotReady("aucun dépôt « proprietaire/nom » associé".into()))
+}
+
+fn list_ids(ids: &[TicketId]) -> String {
+    ids.iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn cut(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+/// Une tâche proposée par le modèle.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct Task {
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    acceptance_criteria: Vec<String>,
+}
+
+fn tasks_schema(decisions: &[&str]) -> String {
+    format!(
+        r#"{{
+  "type": "object",
+  "properties": {{
+    "decision": {{"type": "string", "enum": {}}},
+    "reason": {{"type": "string"}},
+    "tickets": {{
+      "type": "array",
+      "items": {{
+        "type": "object",
+        "properties": {{
+          "title": {{"type": "string"}},
+          "description": {{"type": "string"}},
+          "acceptance_criteria": {{"type": "array", "items": {{"type": "string"}}}}
+        }},
+        "required": ["title", "description", "acceptance_criteria"]
+      }}
+    }}
+  }},
+  "required": ["decision", "reason", "tickets"]
+}}"#,
+        serde_json::to_string(decisions).expect("liste de textes")
+    )
+}
+
+/// Lit la réponse du modèle. Renvoie la raison du refus.
+fn parse_decision(raw: &str, allowed: &[&str]) -> Result<(String, String, Vec<Task>), String> {
+    #[derive(Deserialize)]
+    struct Raw {
+        decision: String,
+        reason: String,
+        tickets: Vec<Task>,
+    }
+    let r: Raw = serde_json::from_str(raw.trim()).map_err(|e| format!("JSON illisible ({e})"))?;
+    if !allowed.contains(&r.decision.as_str()) {
+        return Err(format!(
+            "decision « {} » inconnue : choisis parmi {}",
+            r.decision,
+            allowed.join(", ")
+        ));
+    }
+    if r.reason.trim().is_empty() {
+        return Err("reason est vide".into());
+    }
+    let tasks = r
+        .tickets
+        .into_iter()
+        .map(|t| Task {
+            title: t.title.trim().to_string(),
+            description: t.description.trim().to_string(),
+            acceptance_criteria: t
+                .acceptance_criteria
+                .into_iter()
+                .map(|c| c.trim().to_string())
+                .collect(),
+        })
+        .collect();
+    Ok((r.decision, r.reason.trim().to_string(), tasks))
+}
+
+/// Garde-fous sur les tickets proposés.
+fn check_tasks(tasks: &[Task], min: usize, max: usize) -> Result<(), String> {
+    if tasks.len() < min || tasks.len() > max {
+        return Err(if min == max {
+            format!(
+                "{} ticket(s) proposé(s), il en faut exactement {min}",
+                tasks.len()
+            )
+        } else {
+            format!(
+                "{} ticket(s) proposé(s), il en faut entre {min} et {max}",
+                tasks.len()
+            )
+        });
+    }
+    let mut titles = HashSet::new();
+    for (i, t) in tasks.iter().enumerate() {
+        let n = i + 1;
+        if t.title.is_empty() {
+            return Err(format!("le ticket {n} n'a pas de titre"));
+        }
+        if t.title.chars().count() > 100 {
+            return Err(format!("le titre du ticket {n} dépasse 100 caractères"));
+        }
+        if !titles.insert(t.title.to_lowercase()) {
+            return Err(format!("le titre « {} » apparaît deux fois", t.title));
+        }
+        if t.acceptance_criteria.is_empty() || t.acceptance_criteria.len() > 6 {
+            return Err(format!(
+                "le ticket « {} » doit avoir entre 1 et 6 critères d'acceptation",
+                t.title
+            ));
+        }
+        if t.acceptance_criteria.iter().any(|c| c.is_empty()) {
+            return Err(format!("le ticket « {} » a un critère vide", t.title));
+        }
+    }
+    Ok(())
+}
+
+const TASK_RULES: &str = "\
+- Chaque ticket est réalisable par un seul développeur en une pull request qui touche peu de \
+fichiers (idéalement 1 à 3).
+- title : court, à l'infinitif (« Afficher le score »). description : ce qu'il faut faire et où, \
+en quelques phrases. acceptance_criteria : 1 à 6 critères concrets, vérifiables en lisant le code \
+ou par un test automatique.
+- Pas de ticket pour écrire des tests, relire, configurer la CI ou fusionner : l'équipe le fait \
+déjà pour chaque ticket. Pas d'action manuelle dans un éditeur : tout se fait par des fichiers texte.
+- Tout est écrit en français.";
+
+fn plan_system_prompt(max: usize, is_godot: bool) -> String {
+    let mut s = format!(
+        "Tu es chef de projet dans une équipe logicielle autonome composée d'un développeur, d'un \
+relecteur et d'un testeur. Hugo te donne un objectif ; tu le découpes en tickets.
+
+Règles :
+- Réponds uniquement avec un objet JSON de la forme \
+{{\"decision\": \"plan\", \"reason\": \"…\", \"tickets\": [{{\"title\": \"…\", \"description\": \"…\", \
+\"acceptance_criteria\": [\"…\"]}}]}}.
+- reason : le plan en une ou deux phrases.
+- Au plus {max} tickets, dans l'ordre où ils doivent être faits : un ticket ne dépend que des \
+précédents. Commence par le strict minimum qui fonctionne.
+{TASK_RULES}"
+    );
+    if is_godot {
+        s.push_str(
+            "
+- C'est un projet Godot 4 en GDScript : scènes (.tscn) et scripts (.gd) écrits à la main, \
+syntaxe Godot 4 uniquement.",
+        );
+    }
+    s
+}
+
+fn blocked_system_prompt(allowed: &[&str]) -> String {
+    let mut s = String::from(
+        "Tu es chef de projet dans une équipe logicielle autonome. Un ticket est bloqué : le \
+développeur n'y arrive pas, ou la relecture et les tests l'ont renvoyé plusieurs fois. Tu décides \
+comment le débloquer.
+
+Réponds uniquement avec un objet JSON de la forme \
+{\"decision\": \"…\", \"reason\": \"…\", \"tickets\": [{\"title\": \"…\", \"description\": \"…\", \
+\"acceptance_criteria\": [\"…\"]}]}.
+
+Décisions possibles :",
+    );
+    if allowed.contains(&"retry") {
+        s.push_str(
+            "
+- \"retry\" : le ticket est faisable mais mal posé. Réécris-le plus clairement (un seul ticket \
+dans tickets), en levant l'ambiguïté qui a provoqué les renvois ; il repartira de zéro.",
+        );
+    }
+    if allowed.contains(&"split") {
+        s.push_str(
+            "
+- \"split\" : le ticket est trop gros. Remplace-le par 2 à 4 tickets plus petits, dans l'ordre \
+de réalisation.",
+        );
+    }
+    s.push_str(&format!(
+        "
+
+reason : pourquoi, en une phrase.
+{TASK_RULES}"
+    ));
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orchestratix_core::{ChatRequest, ChatResponse};
+    use orchestratix_scheduler::QueueConfig;
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(Clone)]
+    struct Scripted(Arc<Mutex<VecDeque<String>>>);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("plus de réponse préparée")]
+    struct Exhausted;
+
+    impl Engine for Scripted {
+        type Error = Exhausted;
+        async fn chat(&self, _: &ChatRequest) -> Result<ChatResponse, Exhausted> {
+            let content = self.0.lock().unwrap().pop_front().ok_or(Exhausted)?;
+            Ok(ChatResponse {
+                message: ChatMessage::assistant(content),
+                prompt_tokens: 100,
+                completion_tokens: 10,
+                duration: Duration::ZERO,
+            })
+        }
+        async fn unload(&self, _: &str) -> Result<(), Exhausted> {
+            Ok(())
+        }
+    }
+
+    async fn forge_mock() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"full_name": "hugo/jeu", "default_branch": "main", "empty": false}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/git/trees/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tree": [{"path": "project.godot", "type": "blob", "size": 12, "sha": "s1"}],
+                "truncated": false
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/contents/project.godot"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"content": "W2FwcGxpY2F0aW9uXQo="})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn mock_pr(server: &MockServer, number: u64, mergeable: bool) {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/repos/hugo/jeu/pulls/{number}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": number, "html_url": "http://x", "state": "open", "merged": false,
+                "mergeable": mergeable,
+                "head": {"ref": "orchestratix/ticket-2-1", "sha": "abc"},
+                "base": {"ref": "main", "sha": "def"}
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/api/v1/repos/hugo/jeu/issues/{number}/comments"
+            )))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 1})))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(format!("/api/v1/repos/hugo/jeu/pulls/{number}")))
+            .and(body_json(json!({"state": "closed"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn cfg() -> ManagerConfig {
+        ManagerConfig {
+            model: "test".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn with_queue<T>(answers: &[&str], f: impl AsyncFnOnce(&GpuQueue<Scripted>) -> T) -> T {
+        let engine = Scripted(Arc::new(Mutex::new(
+            answers.iter().map(|s| s.to_string()).collect(),
+        )));
+        let (queue, worker) = GpuQueue::new(engine, QueueConfig::default());
+        let work = async move {
+            let r = f(&queue).await;
+            drop(queue);
+            r
+        };
+        let (r, ()) = tokio::join!(work, worker.run());
+        r
+    }
+
+    fn task(title: &str) -> serde_json::Value {
+        json!({"title": title, "description": "Faire ceci", "acceptance_criteria": ["Ça marche"]})
+    }
+
+    fn blocked_task(store: &mut Store, parent: Option<TicketId>) -> TicketId {
+        let mut t = store
+            .create_ticket(NewTicket {
+                title: "Faire tout le jeu".into(),
+                acceptance_criteria: vec!["Le jeu marche".into()],
+                repository: Some("hugo/jeu".into()),
+                parent,
+                ..Default::default()
+            })
+            .unwrap();
+        for s in [TicketStatus::Planned, TicketStatus::InProgress] {
+            store.transition(&mut t, s, "").unwrap();
+        }
+        t.pull_request = Some(4);
+        t.branch = Some("orchestratix/ticket-2-1".into());
+        t.review_feedback = Some("Rien ne marche".into());
+        store.update(&t).unwrap();
+        for _ in 0..3 {
+            store
+                .transition(&mut t, TicketStatus::InReview, "")
+                .unwrap();
+            store
+                .transition(&mut t, TicketStatus::InProgress, "renvoi")
+                .unwrap();
+        }
+        store
+            .transition(&mut t, TicketStatus::Blocked, "trop de renvois")
+            .unwrap();
+        t.id
+    }
+
+    #[test]
+    fn task_guards() {
+        let ok = |n: usize| -> Vec<Task> {
+            (0..n)
+                .map(|i| Task {
+                    title: format!("T{i}"),
+                    description: String::new(),
+                    acceptance_criteria: vec!["c".into()],
+                })
+                .collect()
+        };
+        assert!(check_tasks(&ok(3), 1, 8).is_ok());
+        assert!(
+            check_tasks(&ok(0), 1, 8)
+                .unwrap_err()
+                .contains("entre 1 et 8")
+        );
+        assert!(
+            check_tasks(&ok(2), 1, 1)
+                .unwrap_err()
+                .contains("exactement 1")
+        );
+        let mut dup = ok(2);
+        dup[1].title = "t0".into();
+        assert!(check_tasks(&dup, 1, 8).unwrap_err().contains("deux fois"));
+        let mut empty = ok(1);
+        empty[0].acceptance_criteria.clear();
+        assert!(check_tasks(&empty, 1, 8).unwrap_err().contains("critères"));
+
+        let raw = json!({"decision": "split", "reason": "x", "tickets": []}).to_string();
+        assert!(
+            parse_decision(&raw, &["retry"])
+                .unwrap_err()
+                .contains("inconnue")
+        );
+        assert!(parse_decision("pas du json", &["plan"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn goal_becomes_ordered_tickets_after_one_retry() {
+        let forge = forge_mock().await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = create_goal(
+            &mut store,
+            "Un pong à deux joueurs\nAvec un score.",
+            "hugo/jeu",
+            Priority::High,
+        )
+        .unwrap();
+        let bad = json!({"decision": "plan", "reason": "x", "tickets": [
+            {"title": "Sans critère", "description": "", "acceptance_criteria": []}
+        ]})
+        .to_string();
+        let good = json!({"decision": "plan", "reason": "Raquettes puis balle", "tickets": [
+            task("Ajouter les raquettes"), task("Ajouter la balle")
+        ]})
+        .to_string();
+        let plan = with_queue(&[&bad, &good], async |q| {
+            plan_goal(q, &client, &mut store, goal, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(plan.tickets.len(), 2);
+        assert_eq!(plan.prompt_tokens, 200);
+        let g = store.ticket(goal).unwrap();
+        assert_eq!(g.title, "Un pong à deux joueurs");
+        assert_eq!(g.status(), TicketStatus::InProgress);
+        let kids = store.children(goal).unwrap();
+        assert_eq!(kids[0].title, "Ajouter les raquettes");
+        assert_eq!(kids[0].status(), TicketStatus::Planned);
+        assert_eq!(kids[0].priority, Priority::High);
+        assert_eq!(kids[0].repository.as_deref(), Some("hugo/jeu"));
+        // Déjà découpé : on ne recommence pas.
+        let again = with_queue(&[], async |q| {
+            plan_goal(q, &client, &mut store, goal, &cfg()).await
+        })
+        .await;
+        assert!(matches!(again, Err(ManagerError::NotReady(_))));
+    }
+
+    #[tokio::test]
+    async fn failed_planning_blocks_the_goal_and_can_be_resumed() {
+        let forge = forge_mock().await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = create_goal(&mut store, "Un pong", "hugo/jeu", Priority::Normal).unwrap();
+        let config = ManagerConfig {
+            attempts: 1,
+            ..cfg()
+        };
+        let r = with_queue(&["n'importe quoi"], async |q| {
+            plan_goal(q, &client, &mut store, goal, &config).await
+        })
+        .await;
+        assert!(matches!(r, Err(ManagerError::Rejected(_))));
+        assert_eq!(store.ticket(goal).unwrap().status(), TicketStatus::Blocked);
+        assert_eq!(blocked_tickets(&store).unwrap(), vec![goal]);
+
+        let good =
+            json!({"decision": "plan", "reason": "ok", "tickets": [task("Balle")]}).to_string();
+        let r = with_queue(&[&good], async |q| {
+            resolve_blocked(q, &client, &mut store, goal, &config).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(r, Resolution::Planned(p) if p.tickets.len() == 1));
+    }
+
+    #[tokio::test]
+    async fn conflict_restarts_without_the_model() {
+        let forge = forge_mock().await;
+        mock_pr(&forge, 4, false).await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let id = blocked_task(&mut store, None);
+        let r = with_queue(&[], async |q| {
+            resolve_blocked(q, &client, &mut store, id, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            r,
+            Resolution::Restarted {
+                closed_pull_request: Some(4),
+                rewritten: false,
+                ..
+            }
+        ));
+        let t = store.ticket(id).unwrap();
+        assert_eq!(t.status(), TicketStatus::Planned);
+        assert_eq!(t.pull_request, None);
+        assert_eq!(t.branch, None);
+        assert_eq!(t.review_feedback, None);
+        assert_eq!(t.review_rejections, 0);
+        assert_eq!(t.title, "Faire tout le jeu");
+    }
+
+    #[tokio::test]
+    async fn too_big_ticket_is_split_in_place() {
+        let forge = forge_mock().await;
+        mock_pr(&forge, 4, true).await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = create_goal(&mut store, "Un pong", "hugo/jeu", Priority::Normal).unwrap();
+        let id = blocked_task(&mut store, Some(goal));
+        let after = store
+            .create_ticket(NewTicket {
+                title: "Ticket suivant".into(),
+                repository: Some("hugo/jeu".into()),
+                parent: Some(goal),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        let split = json!({"decision": "split", "reason": "Trop gros", "tickets": [
+            task("Raquettes"), task("Balle")
+        ]})
+        .to_string();
+        let r = with_queue(&[&split], async |q| {
+            resolve_blocked(q, &client, &mut store, id, &cfg()).await
+        })
+        .await
+        .unwrap();
+        let Resolution::Split { into, .. } = r else {
+            panic!("redécoupage attendu : {r:?}");
+        };
+        assert_eq!(into.len(), 2);
+        assert_eq!(store.ticket(id).unwrap().status(), TicketStatus::Abandoned);
+        // Les tâches issues du redécoupage passent avant le ticket suivant.
+        assert_eq!(next_ticket(&store, &HashSet::new()).unwrap(), Some(into[0]));
+        let skip: HashSet<_> = into.iter().copied().collect();
+        assert_eq!(next_ticket(&store, &skip).unwrap(), Some(after));
+    }
+
+    #[tokio::test]
+    async fn split_child_after_two_restarts_waits_for_hugo() {
+        let forge = forge_mock().await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let parent = store
+            .create_ticket(NewTicket {
+                title: "Ancien ticket".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        let id = blocked_task(&mut store, Some(parent));
+        let mut t = store.ticket(id).unwrap();
+        t.pull_request = None;
+        store.update(&t).unwrap();
+        for _ in 0..2 {
+            store
+                .transition(
+                    &mut t,
+                    TicketStatus::Planned,
+                    &format!("{RESTART_NOTE} (x)"),
+                )
+                .unwrap();
+            store
+                .transition(&mut t, TicketStatus::Blocked, "encore")
+                .unwrap();
+        }
+        let r = with_queue(&[], async |q| {
+            resolve_blocked(q, &client, &mut store, id, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(r, Resolution::NeedsHugo { .. }));
+        assert!(blocked_tickets(&store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn goals_close_when_all_tasks_are_finished() {
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = create_goal(&mut store, "Un pong", "hugo/jeu", Priority::Normal).unwrap();
+        let mut g = store.ticket(goal).unwrap();
+        store
+            .transition(&mut g, TicketStatus::InProgress, "découpé")
+            .unwrap();
+        let mut a = store
+            .create_ticket(NewTicket {
+                title: "A".into(),
+                parent: Some(goal),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut b = store
+            .create_ticket(NewTicket {
+                title: "B".into(),
+                parent: Some(goal),
+                ..Default::default()
+            })
+            .unwrap();
+        for s in [
+            TicketStatus::Planned,
+            TicketStatus::InProgress,
+            TicketStatus::InReview,
+            TicketStatus::Done,
+        ] {
+            store.transition(&mut a, s, "").unwrap();
+        }
+        assert!(close_finished_goals(&mut store).unwrap().is_empty());
+        store
+            .transition(&mut b, TicketStatus::Abandoned, "inutile")
+            .unwrap();
+        assert_eq!(close_finished_goals(&mut store).unwrap(), vec![goal]);
+        assert_eq!(store.ticket(goal).unwrap().status(), TicketStatus::Done);
+        assert_eq!(next_ticket(&store, &HashSet::new()).unwrap(), None);
+    }
+}

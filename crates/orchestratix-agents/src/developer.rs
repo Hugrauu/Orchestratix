@@ -112,6 +112,11 @@ pub async fn work_on_ticket<E: Engine>(
     config: &DeveloperConfig,
 ) -> Result<DeveloperOutcome, DeveloperError> {
     let mut ticket = store.ticket(id)?;
+    if ticket.goal {
+        return Err(DeveloperError::NotReady(
+            "c'est un objectif : le chef de projet le découpe en tickets".into(),
+        ));
+    }
     let repo = ticket
         .repository
         .as_deref()
