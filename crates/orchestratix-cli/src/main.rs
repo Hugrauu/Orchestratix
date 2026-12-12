@@ -376,6 +376,16 @@ impl TeamArgs {
         config
     }
 
+    /// Équipe de test (chef testeur et testeur) : le modèle du testeur.
+    fn test_team(&self) -> ManagerConfig {
+        let mut config = self.manager();
+        config.model = self
+            .modele_testeur
+            .clone()
+            .unwrap_or_else(|| self.modele.clone());
+        config
+    }
+
     fn reviewer(&self) -> ReviewerConfig {
         ReviewerConfig {
             model: self
@@ -1056,6 +1066,7 @@ struct Crew<'a, E: orchestratix_core::Engine> {
     tester: TesterConfig,
     manager: ManagerConfig,
     dev_lead: ManagerConfig,
+    test_team: ManagerConfig,
 }
 
 async fn run_agents(
@@ -1080,6 +1091,7 @@ async fn run_agents(
             tester: team.tester(),
             manager: team.manager(),
             dev_lead: team.dev_lead(),
+            test_team: team.test_team(),
         };
         let result = match mode {
             Mode::Develop => develop(&crew, store, id).await,
@@ -1275,7 +1287,12 @@ async fn run_team<E: orchestratix_core::Engine>(
         if let Some(id) = step.ticket() {
             let is_task = !matches!(
                 step,
-                Step::Plan(_) | Step::Split(_) | Step::Frame(_) | Step::Unblock(_)
+                Step::Plan(_)
+                    | Step::Split(_)
+                    | Step::Frame(_)
+                    | Step::Unblock(_)
+                    | Step::PlanVerification(_)
+                    | Step::Campaign(_)
             );
             if is_task && !started.contains(&id) && limit.is_some_and(|l| started.len() >= l) {
                 println!("Limite de {} ticket(s) atteinte.", started.len());
@@ -1313,6 +1330,8 @@ async fn run_team<E: orchestratix_core::Engine>(
             Step::Unblock(id) => unblock(crew, store, *id).await.map(|_| ()),
             Step::Plan(id) | Step::Split(id) => plan(crew, store, *id).await,
             Step::Frame(id) => frame(crew, store, *id).await.map(|_| ()),
+            Step::PlanVerification(id) => plan_verification(crew, store, *id).await,
+            Step::Campaign(id) => campaign(crew, store, *id).await,
             Step::WriteTests(id) => write_tests(crew, store, *id).await,
             Step::Develop(id) => develop(crew, store, *id).await,
             Step::CheckCi(id) => test(crew, store, *id).await.map(|_| ()),
@@ -1333,6 +1352,20 @@ async fn run_team<E: orchestratix_core::Engine>(
             || (before.branch.is_some() && after.branch != before.branch);
         if left_overs && let Some(repo) = &after.repository {
             untidy.insert(repo.clone());
+        }
+        // Campagne qui attend la CI ou Hugo, plan incomplet : on n'y revient
+        // pas dans la même séance.
+        let still_pending = match &step {
+            Step::Campaign(id) => {
+                orchestratix_agents::test_team::globals_to_check(store)?.contains(id)
+            }
+            Step::PlanVerification(id) => {
+                orchestratix_agents::test_team::objectives_to_verify(store)?.contains(id)
+            }
+            _ => false,
+        };
+        if still_pending {
+            skip.insert(id);
         }
         match result {
             Ok(()) => {
@@ -1832,6 +1865,111 @@ fn questions(store: &Store, all: bool) -> Result {
         println!("\nRépondez avec : orchestratix repondre Q-… \"votre réponse\"");
     }
     Ok(())
+}
+
+/// Chef testeur : plan de vérification d'un objectif.
+async fn plan_verification<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result {
+    eprintln!(
+        "Le chef testeur ({}) écrit le plan de vérification de l'objectif {id}…",
+        crew.test_team.model
+    );
+    let ids =
+        orchestratix_agents::test_team::plan_verification(crew.queue, store, id, &crew.test_team)
+            .await?;
+    println!("Chef testeur : {} vérification(s).", ids.len());
+    for v in ids {
+        let v = store.verification(v)?;
+        println!(
+            "  {} ({}) {} — {}",
+            v.id,
+            v.method.letter(),
+            v.title,
+            v.requirements
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    publish_quietly(crew, store, id).await;
+    Ok(())
+}
+
+/// Testeur : campagne de vérification d'un ticket global terminé.
+async fn campaign<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result {
+    eprintln!(
+        "Le testeur ({}) vérifie les exigences du ticket global {id}…",
+        crew.test_team.model
+    );
+    let r = orchestratix_agents::test_team::run_campaign(
+        crew.queue,
+        &crew.forge.manager,
+        store,
+        id,
+        &crew.test_team,
+    )
+    .await?;
+    println!(
+        "Testeur : {} vérification(s) réussie(s), {} en échec sur {}.",
+        r.passed.len(),
+        r.failed.len(),
+        &r.commit[..r.commit.len().min(8)]
+    );
+    for (v, reason) in &r.failed {
+        println!("  {v} : {reason}");
+    }
+    for a in &r.anomalies {
+        println!("  Anomalie ouverte : {a} {}", store.ticket(*a)?.title);
+    }
+    if !r.needs_hugo.is_empty() {
+        println!(
+            "  À arbitrer par vous (trop d'anomalies) : {}",
+            r.needs_hugo
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if r.waiting_ci {
+        println!("  Tests en attente du verdict de la CI de la branche principale.");
+    }
+    if !r.demonstrations.is_empty() {
+        println!(
+            "  Démonstrations à jouer à la recette : {}",
+            r.demonstrations
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    publish_quietly(crew, store, id).await;
+    Ok(())
+}
+
+/// Republie les documents du dépôt d'un ticket ; un échec n'arrête pas
+/// l'équipe.
+async fn publish_quietly<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &Store,
+    id: TicketId,
+) {
+    let Ok(Some(repo)) = store.ticket(id).map(|t| t.repository) else {
+        return;
+    };
+    if let Err(e) = orchestratix_agents::documents::publish(&crew.forge.manager, store, &repo).await
+    {
+        eprintln!("Documents de {repo} non publiés : {e}");
+    }
 }
 
 async fn publish_documents(store: &Store, depot: &str, forge: &ForgeArgs) -> Result {
