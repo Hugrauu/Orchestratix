@@ -1,0 +1,22 @@
+[package]
+name = "orchestratix-daemon"
+description = "Service de fond d'Orchestratix (orchestrateur, planificateur, journal)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "orchestratixd"
+path = "src/main.rs"
+
+[dependencies]
+orchestratix-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

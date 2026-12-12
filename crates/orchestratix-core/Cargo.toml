@@ -1,0 +1,12 @@
+[package]
+name = "orchestratix-core"
+description = "Modèle métier d'Orchestratix : agents, postes, tickets et leur cycle de vie."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
