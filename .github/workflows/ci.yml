@@ -27,6 +27,10 @@ jobs:
       - name: Installer Rust (version de rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: Script d'installation
+        run: |
+          bash -n installer.sh
+          shellcheck installer.sh
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
