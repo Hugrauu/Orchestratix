@@ -15,7 +15,8 @@
 //! - **Ordre de travail** : priorité d'abord, puis ordre de découpage (les
 //!   tâches d'un ticket redécoupé prennent sa place dans la file).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 
 use orchestratix_core::{ChatMessage, Engine, Priority, Ticket, TicketId, TicketStatus};
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
@@ -590,6 +591,119 @@ pub fn next_ticket(
         .map(|t| t.id))
 }
 
+/// Prochaine action décidée par le chef de projet. Après chaque action d'un
+/// agent, la main lui revient et il choisit la suivante par des règles
+/// fixes : le modèle n'est appelé que pour découper un objectif ou débloquer
+/// un ticket, jamais pour cet aiguillage (un 7B à chaque étape coûterait
+/// trop de temps GPU).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Ranger la forge d'un dépôt (agent de ménage).
+    Tidy(String),
+    /// Reprendre un ticket bloqué (chef de projet, avec le modèle).
+    Unblock(TicketId),
+    /// Découper un objectif en tickets (chef de projet, avec le modèle).
+    Plan(TicketId),
+    /// Écrire les tests du ticket avant le code (testeur).
+    WriteTests(TicketId),
+    /// Écrire ou corriger le code (développeur).
+    Develop(TicketId),
+    /// Attendre le verdict de la CI (testeur, sans modèle).
+    CheckCi(TicketId),
+    /// Relire la pull request (relecteur).
+    Review(TicketId),
+    /// Fusionner (intégrateur, sans modèle).
+    Integrate(TicketId),
+}
+
+impl Step {
+    /// Ticket concerné, s'il y en a un.
+    pub fn ticket(&self) -> Option<TicketId> {
+        match self {
+            Step::Tidy(_) => None,
+            Step::Unblock(id)
+            | Step::Plan(id)
+            | Step::WriteTests(id)
+            | Step::Develop(id)
+            | Step::CheckCi(id)
+            | Step::Review(id)
+            | Step::Integrate(id) => Some(*id),
+        }
+    }
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Step::Tidy(repo) => write!(f, "ménage du dépôt {repo}"),
+            Step::Unblock(id) => write!(f, "ticket {id} bloqué, je le reprends"),
+            Step::Plan(id) => write!(f, "objectif {id} à découper"),
+            Step::WriteTests(id) => write!(f, "ticket {id} → testeur (tests d'abord)"),
+            Step::Develop(id) => write!(f, "ticket {id} → développeur"),
+            Step::CheckCi(id) => write!(f, "ticket {id} → testeur (verdict de la CI)"),
+            Step::Review(id) => write!(f, "ticket {id} → relecteur"),
+            Step::Integrate(id) => write!(f, "ticket {id} → intégrateur"),
+        }
+    }
+}
+
+/// Étape suivante d'un ticket à faire, d'après son état.
+pub fn step_of(ticket: &Ticket) -> Step {
+    let id = ticket.id;
+    if crate::tester::needs_tests_first(ticket) {
+        Step::WriteTests(id)
+    } else if ticket.status() != TicketStatus::InReview {
+        Step::Develop(id)
+    } else if ticket.tested_commit.is_none() {
+        Step::CheckCi(id)
+    } else if ticket.approved_commit.is_none() {
+        Step::Review(id)
+    } else {
+        Step::Integrate(id)
+    }
+}
+
+/// Objectifs déposés mais pas encore découpés.
+pub fn goals_to_plan(store: &Store) -> Result<Vec<TicketId>, StoreError> {
+    let mut out = Vec::new();
+    for t in store.tickets()? {
+        if t.goal && t.status() == TicketStatus::Planned && store.children(t.id)?.is_empty() {
+            out.push(t.id);
+        }
+    }
+    Ok(out)
+}
+
+/// Décide de l'action suivante : ménage d'abord s'il reste des branches ou
+/// des PR à ranger, puis tickets bloqués, objectifs à découper, et enfin
+/// l'étape suivante du ticket le plus prioritaire (un ticket à la fois,
+/// jusqu'à sa fusion). `skip` écarte les tickets mis de côté pour la séance.
+pub fn next_step(
+    store: &Store,
+    skip: &HashSet<TicketId>,
+    untidy: &BTreeSet<String>,
+) -> Result<Option<Step>, StoreError> {
+    if let Some(repo) = untidy.iter().next() {
+        return Ok(Some(Step::Tidy(repo.clone())));
+    }
+    if let Some(id) = blocked_tickets(store)?
+        .into_iter()
+        .find(|id| !skip.contains(id))
+    {
+        return Ok(Some(Step::Unblock(id)));
+    }
+    if let Some(id) = goals_to_plan(store)?
+        .into_iter()
+        .find(|id| !skip.contains(id))
+    {
+        return Ok(Some(Step::Plan(id)));
+    }
+    Ok(match next_ticket(store, skip)? {
+        Some(id) => Some(step_of(&store.ticket(id)?)),
+        None => None,
+    })
+}
+
 /// Tickets bloqués que le chef de projet peut encore reprendre (ceux qui
 /// attendent déjà Hugo sont exclus).
 pub fn blocked_tickets(store: &Store) -> Result<Vec<TicketId>, StoreError> {
@@ -1056,6 +1170,82 @@ mod tests {
             .transition(&mut t, TicketStatus::Blocked, "trop de renvois")
             .unwrap();
         t.id
+    }
+
+    #[test]
+    fn project_manager_picks_the_next_step() {
+        let mut store = Store::open_in_memory().unwrap();
+        let none = HashSet::new();
+        let clean = BTreeSet::new();
+        assert_eq!(next_step(&store, &none, &clean).unwrap(), None);
+
+        let goal = create_goal(&mut store, "Un pong", "hugo/jeu", Priority::Normal).unwrap();
+        assert_eq!(
+            next_step(&store, &none, &clean).unwrap(),
+            Some(Step::Plan(goal))
+        );
+        let mut t = store
+            .create_ticket(NewTicket {
+                title: "Score".into(),
+                repository: Some("hugo/jeu".into()),
+                parent: Some(goal),
+                ..Default::default()
+            })
+            .unwrap();
+        store.transition(&mut t, TicketStatus::Planned, "").unwrap();
+        let id = t.id;
+        let step = || next_step(&store, &none, &clean).unwrap();
+        assert_eq!(step(), Some(Step::WriteTests(id)));
+
+        let mut t = store.ticket(id).unwrap();
+        t.branch = Some("orchestratix/ticket-2-1".into());
+        store.update(&t).unwrap();
+        store
+            .transition(&mut t, TicketStatus::InProgress, "")
+            .unwrap();
+        assert_eq!(
+            next_step(&store, &none, &clean).unwrap(),
+            Some(Step::Develop(id))
+        );
+
+        t.pull_request = Some(3);
+        store.update(&t).unwrap();
+        store
+            .transition(&mut t, TicketStatus::InReview, "")
+            .unwrap();
+        assert_eq!(
+            next_step(&store, &none, &clean).unwrap(),
+            Some(Step::CheckCi(id))
+        );
+        t.tested_commit = Some("c".into());
+        store.update(&t).unwrap();
+        assert_eq!(
+            next_step(&store, &none, &clean).unwrap(),
+            Some(Step::Review(id))
+        );
+        t.approved_commit = Some("c".into());
+        store.update(&t).unwrap();
+        assert_eq!(
+            next_step(&store, &none, &clean).unwrap(),
+            Some(Step::Integrate(id))
+        );
+
+        // Le ménage passe avant tout ; un ticket bloqué avant le travail courant.
+        let untidy = BTreeSet::from(["hugo/jeu".to_string()]);
+        assert_eq!(
+            next_step(&store, &none, &untidy).unwrap(),
+            Some(Step::Tidy("hugo/jeu".into()))
+        );
+        let blocked = blocked_task(&mut store, Some(goal));
+        assert_eq!(
+            next_step(&store, &none, &clean).unwrap(),
+            Some(Step::Unblock(blocked))
+        );
+        let skip = HashSet::from([blocked]);
+        assert_eq!(
+            next_step(&store, &skip, &clean).unwrap(),
+            Some(Step::Integrate(id))
+        );
     }
 
     #[test]

@@ -180,6 +180,10 @@ orchestratix metriques
 
 `objectif` enregistre l'objectif et le fait découper par le chef de projet en tickets courts (au plus 8), dans l'ordre où ils doivent être faits, chacun avec ses critères d'acceptation. `equipe` fait ensuite travailler tout le monde sans intervention : le ticket le plus prioritaire passe par le testeur (tests d'abord), le développeur, la CI, le relecteur et l'intégrateur, puis le suivant, jusqu'à ce que l'objectif soit atteint.
 
+Le chef de projet est le chef d'orchestre : après chaque action d'un agent, la main lui revient et il annonce la suivante (« Chef de projet : ticket #4 → développeur »). L'aiguillage suit des règles fixes, sans appel au modèle (un 7B à chaque étape coûterait trop de temps GPU) : ménage d'abord s'il reste des branches ou des PR à ranger, puis tickets bloqués, objectifs à découper, et enfin l'étape suivante du ticket le plus prioritaire, un ticket à la fois jusqu'à sa fusion. Le modèle n'est appelé que pour découper un objectif ou débloquer un ticket. Le ménage passe aussi dès qu'une action laisse des restes (fusion, relance, redécoupage, abandon).
+
+Pour repartir de zéro : `orchestratix ticket abandonner --tous` (ou des numéros), puis `orchestratix menage` ferme les PR et supprime les branches des tickets abandonnés. `orchestratix --version` affiche le commit compilé, pour vérifier quelle version tourne vraiment.
+
 Quand un ticket est bloqué, le chef de projet le reprend (`orchestratix debloquer 3` pour le faire à la main) :
 
 - PR en conflit avec la branche principale : la PR est fermée et le ticket relancé depuis la branche principale, sans appel au modèle ;
