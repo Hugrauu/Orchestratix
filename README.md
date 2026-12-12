@@ -72,15 +72,23 @@ L'adresse d'Ollama se règle avec `--ollama` ou `ORCHESTRATIX_OLLAMA_URL` (par d
 
 ### Faire travailler les agents
 
-1. Dans Forgejo, créez un dépôt avec au moins un premier commit (par exemple `hugo/jeu`), puis un jeton d'accès dans Paramètres › Applications, avec les droits en écriture sur les dépôts.
-2. Donnez le jeton à Orchestratix :
+1. Dans Forgejo, créez un dépôt avec au moins un premier commit (par exemple `hugo/jeu`).
+2. Créez un jeton d'accès : avatar en haut à droite › **Paramètres** › **Applications** › « Générer un nouveau jeton ». Donnez-lui un nom (`orchestratix`) et les permissions **Lecture et écriture** pour **repository** et pour **issue** (commentaires des PR). Copiez-le tout de suite : Forgejo ne le réaffiche plus.
+3. Donnez le jeton à Orchestratix, par exemple à la fin de `~/.bashrc` (puis ouvrez un nouveau terminal) :
 
    ```sh
    export ORCHESTRATIX_FORGEJO_TOKEN=le_jeton
    export ORCHESTRATIX_FORGEJO_URL=http://127.0.0.1:3000   # valeur par défaut
    ```
 
-3. Créez un ticket et lancez le développeur :
+   Pour vérifier qu'il fonctionne (doit afficher `"full_name":"hugo/jeu"`) :
+
+   ```sh
+   curl -s -H "Authorization: token $ORCHESTRATIX_FORGEJO_TOKEN" \
+       http://127.0.0.1:3000/api/v1/repos/hugo/jeu | grep -o '"full_name":"[^"]*"'
+   ```
+
+4. Créez un ticket et lancez le développeur :
 
    ```sh
    orchestratix ticket creer "Afficher le score" --depot hugo/jeu \
