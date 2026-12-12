@@ -293,7 +293,7 @@ struct ForgeArgs {
     forgejo: String,
     /// Jeton d'accès Forgejo (Paramètres › Applications).
     #[arg(long, env = "ORCHESTRATIX_FORGEJO_TOKEN", hide_env_values = true)]
-    jeton: String,
+    jeton: Option<String>,
     /// Jeton du compte Forgejo du relecteur (par défaut le même). Avec un
     /// compte à part, le relecteur peut vraiment approuver ou refuser la PR.
     #[arg(
@@ -302,6 +302,40 @@ struct ForgeArgs {
         hide_env_values = true
     )]
     jeton_relecteur: Option<String>,
+}
+
+/// Aide affichée quand le jeton Forgejo manque ou est refusé.
+const TOKEN_HELP: &str = "\
+Pour créer un jeton Forgejo :
+  1. Ouvrez Forgejo dans le navigateur, avatar › Paramètres › Applications.
+  2. « Générer un nouveau jeton » : un nom (par exemple orchestratix) et les
+     permissions « Lecture et écriture » pour repository et pour issue.
+  3. Copiez le jeton (il ne sera plus affiché) et ajoutez à ~/.bashrc :
+       export ORCHESTRATIX_FORGEJO_TOKEN=le_jeton
+  4. Ouvrez un nouveau terminal (ou passez --jeton le_jeton).";
+
+impl ForgeArgs {
+    fn token(&self) -> Result<String> {
+        match self.jeton.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() => Ok(t.to_string()),
+            _ => Err(format!(
+                "il manque le jeton d'accès Forgejo (ORCHESTRATIX_FORGEJO_TOKEN).\n\n{TOKEN_HELP}"
+            )
+            .into()),
+        }
+    }
+
+    fn client(&self) -> Result<ForgejoClient> {
+        Ok(ForgejoClient::new(&self.forgejo, self.token()?))
+    }
+
+    fn reviewer_client(&self) -> Result<ForgejoClient> {
+        let token = match self.jeton_relecteur.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() => t.to_string(),
+            _ => self.token()?,
+        };
+        Ok(ForgejoClient::new(&self.forgejo, token))
+    }
 }
 
 fn main() -> ExitCode {
@@ -375,23 +409,28 @@ fn main() -> ExitCode {
             if RepoRef::parse(&depot).is_none() {
                 Err(format!("dépôt « {depot} » invalide : attendu proprietaire/nom").into())
             } else {
-                open_store(cli.base.clone()).and_then(|mut store| {
-                    let id = orchestratix_agents::manager::create_goal(
-                        &mut store,
-                        &texte,
-                        &depot,
-                        priorite.into(),
-                    )?;
-                    println!("Objectif {id} enregistré.");
-                    runtime().block_on(run_agents(
-                        &cli.ollama,
-                        &forge,
-                        &equipe,
-                        &mut store,
-                        id,
-                        Mode::Plan,
-                    ))
-                })
+                // Vérifié avant d'enregistrer l'objectif, pour ne pas le
+                // laisser orphelin.
+                forge
+                    .token()
+                    .and_then(|_| open_store(cli.base.clone()))
+                    .and_then(|mut store| {
+                        let id = orchestratix_agents::manager::create_goal(
+                            &mut store,
+                            &texte,
+                            &depot,
+                            priorite.into(),
+                        )?;
+                        println!("Objectif {id} enregistré.");
+                        runtime().block_on(run_agents(
+                            &cli.ollama,
+                            &forge,
+                            &equipe,
+                            &mut store,
+                            id,
+                            Mode::Plan,
+                        ))
+                    })
             }
         }
         Command::Debloquer {
@@ -420,7 +459,7 @@ fn main() -> ExitCode {
         ),
         Command::Metriques => open_store(cli.base).and_then(|store| metriques(&store)),
         Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
-            let client = ForgejoClient::new(&forge.forgejo, forge.jeton.clone());
+            let client = forge.client()?;
             runtime()
                 .block_on(integrate(&client, &mut store, TicketId(ticket)))
                 .map(|_| ())
@@ -433,6 +472,12 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("erreur : {e}");
+            let text = e.to_string();
+            if text.contains("Forgejo a répondu 401") || text.contains("Forgejo a répondu 403") {
+                eprintln!(
+                    "\nForgejo refuse le jeton : il est faux, expiré, ou n'a pas les bonnes permissions.\n{TOKEN_HELP}"
+                );
+            }
             ExitCode::FAILURE
         }
     }
@@ -671,18 +716,13 @@ async fn run_agents(
     id: TicketId,
     mode: Mode,
 ) -> Result {
+    let (dev_forge, review_forge) = (forge.client()?, forge.reviewer_client()?);
     let (queue, worker) = GpuQueue::new(OllamaClient::new(ollama), QueueConfig::default());
     let work = async move {
         let crew = Crew {
             queue: &queue,
-            forge: ForgejoClient::new(&forge.forgejo, forge.jeton.clone()),
-            review_forge: ForgejoClient::new(
-                &forge.forgejo,
-                forge
-                    .jeton_relecteur
-                    .clone()
-                    .unwrap_or_else(|| forge.jeton.clone()),
-            ),
+            forge: dev_forge,
+            review_forge,
             dev: team.developer(),
             reviewer: team.reviewer(),
             tester: team.tester(),
@@ -1122,7 +1162,7 @@ async fn integrate(forge: &ForgejoClient, store: &mut Store, id: TicketId) -> Re
 async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
     let repo = RepoRef::parse(depot)
         .ok_or_else(|| format!("dépôt « {depot} » invalide : attendu proprietaire/nom"))?;
-    let client = ForgejoClient::new(&forge.forgejo, forge.jeton.clone());
+    let client = forge.client()?;
     use orchestratix_agents::godot_ci::{Prepared, prepare_repository};
     match prepare_repository(&client, &repo).await? {
         Prepared::Opened(pr) => println!(
