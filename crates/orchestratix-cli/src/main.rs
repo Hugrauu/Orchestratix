@@ -340,6 +340,19 @@ impl ForgeArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Journal sur la sortie d'erreur : ce que font les agents et le modèle,
+    // pour ne jamais rester devant un écran figé. ORCHESTRATIX_LOG=debug
+    // pour plus de détails, =warn pour moins.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("ORCHESTRATIX_LOG").unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("warn,orchestratix_agents=info,orchestratix_ollama=info,orchestratix_scheduler=info")
+            }),
+        )
+        .with_target(false)
+        .with_timer(tracing_subscriber::fmt::time::uptime())
+        .with_writer(std::io::stderr)
+        .init();
     let result = match cli.command {
         Command::Postes { minimal } => {
             postes(minimal);

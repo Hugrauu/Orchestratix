@@ -38,6 +38,8 @@ pub struct DeveloperConfig {
     pub model: String,
     /// Fenêtre de contexte demandée au moteur, en tokens.
     pub context_tokens: u32,
+    /// Longueur maximale d'une réponse du modèle, en tokens.
+    pub max_answer_tokens: u32,
     /// Température (basse pour du code).
     pub temperature: f32,
     /// Budget de caractères pour le contenu du dépôt montré au modèle.
@@ -55,6 +57,7 @@ impl Default for DeveloperConfig {
         Self {
             model: "qwen2.5-coder:7b".into(),
             context_tokens: 16_384,
+            max_answer_tokens: 8_192,
             temperature: 0.2,
             max_context_chars: 32_000,
             max_files: 12,
@@ -260,6 +263,7 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
             model: &config.model,
             temperature: config.temperature,
             context_tokens: config.context_tokens,
+            max_tokens: config.max_answer_tokens,
             schema: PROPOSAL_SCHEMA,
             attempts: config.attempts,
             priority: ticket.priority,
