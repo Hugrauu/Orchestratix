@@ -21,7 +21,7 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - l'agent chef de projet : il découpe un objectif en tickets ordonnés, reprend les tickets bloqués (relance depuis la branche principale ou redécoupage) et calcule les métriques du projet ;
 - l'agent intégrateur, sans modèle : il fusionne (squash) la pull request approuvée et testée, met d'abord la branche à jour si `main` a avancé, puis ferme le ticket ;
 - un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
-- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `metriques`.
+- une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `metriques`.
 
 ## Organisation du code
 
@@ -33,7 +33,7 @@ crates/
   orchestratix-scheduler/     file d'attente GPU
   orchestratix-store/         stockage SQLite (tickets et journal)
   orchestratix-forgejo/       client de l'API Forgejo
-  orchestratix-agents/        comportement des agents (chef de projet, développeur, relecteur, testeur, intégrateur)
+  orchestratix-agents/        comportement des agents (chef de projet, développeur, relecteur, testeur, intégrateur) et synchronisation des tickets avec Forgejo
   orchestratix-daemon/        binaire orchestratixd (service de fond)
   orchestratix-cli/           binaire orchestratix (ligne de commande)
 ```
@@ -182,7 +182,16 @@ Quand un ticket est bloqué, le chef de projet le reprend (`orchestratix debloqu
 
 - PR en conflit avec la branche principale : la PR est fermée et le ticket relancé depuis la branche principale, sans appel au modèle ;
 - sinon le modèle choisit entre relancer le ticket réécrit plus clairement, ou le redécouper en 2 à 4 tâches qui prennent sa place dans la file ;
+- si les réponses du développeur ont été coupées (trop longues ou en boucle), la simple relance est interdite : le ticket est redécoupé en tâches plus petites ;
 - après deux relances, ou pour une tâche déjà issue d'un redécoupage, le ticket reste « Bloqué » et `equipe` le liste à la fin : c'est à vous de décider.
+
+### Tickets dans Forgejo
+
+Les tickets d'Orchestratix sont recopiés dans les tickets (issues) du dépôt Forgejo : `equipe` synchronise au début de chaque tour et à la fin, `orchestratix synchroniser` le fait à la demande. Chaque ticket y montre sa description, ses critères d'acceptation (cochés une fois terminé), son objectif ou ses tâches, sa pull request (fermée automatiquement à la fusion grâce à « Closes #n ») et son état sous forme d'étiquette `état/…`. Le journal est publié en commentaires.
+
+Vous pouvez aussi écrire vos propres tickets dans Forgejo : un ticket ouvert à la main est importé comme objectif, que le chef de projet découpera, ou comme tâche directe s'il porte l'étiquette `tâche` (étiquette `urgent` pour la priorité urgente, lignes `- [ ] …` reprises comme critères d'acceptation). Fermer un ticket à la main l'abandonne, sauf si sa pull request est déjà fusionnée.
+
+Les dépôts déjà connus d'Orchestratix sont synchronisés d'office ; pour qu'un dépôt sans aucun ticket soit surveillé, passez-le à `equipe --depot hugo/pong` ou dans `ORCHESTRATIX_DEPOT` (l'installateur le règle).
 
 `metriques` affiche les objectifs atteints, les tickets par état, le délai moyen d'un ticket, le taux d'approbation en première relecture, le taux d'échec de la CI et les interventions du chef de projet. `--modele-chef` (ou `ORCHESTRATIX_MODELE_CHEF`) lui donne un autre modèle que le développeur.
 
@@ -196,7 +205,9 @@ La base de données est dans `~/.local/share/orchestratix/orchestratix.db` (modi
 
 Les commandes écrivent sur la sortie d'erreur ce que font les agents et le modèle : attente du premier mot (chargement du modèle, lecture du prompt), puis le nombre de tokens écrits et la vitesse toutes les 20 secondes. `ORCHESTRATIX_LOG=debug` en affiche plus, `ORCHESTRATIX_LOG=warn` moins.
 
-Un appel au modèle n'attend jamais sans fin : 15 minutes au plus pour le premier mot, 2 minutes de silence au plus ensuite, et une longueur de réponse plafonnée par agent (8 192 tokens pour le développeur, 6 144 pour le testeur, 4 096 pour le chef de projet, 2 048 pour le relecteur). Un appel qui dépasse échoue avec la raison, et le ticket passe « Bloqué » pour le chef de projet. Les requêtes vers Forgejo sont coupées au bout de 2 minutes.
+Un appel au modèle n'attend jamais sans fin : 15 minutes au plus pour le premier mot, 2 minutes de silence au plus ensuite, et une longueur de réponse plafonnée par agent (8 192 tokens pour le développeur, 6 144 pour le testeur, 4 096 pour le chef de projet, 2 048 pour le relecteur). Un appel qui dépasse échoue avec la raison, et le ticket passe « Bloqué » pour le chef de projet.
+
+Un petit modèle peut se mettre à répéter le même texte sans fin. Orchestratix surveille la réponse pendant qu'elle s'écrit et la coupe dès qu'un même passage revient en boucle (ou qu'elle n'est plus faite que d'espaces), sans attendre la longueur maximale. Au nouvel essai, la réponse cassée n'est pas renvoyée au modèle (il la recopierait) : il reçoit seulement la raison du refus et un conseil (« moins de fichiers, plus courts »), avec une température un peu plus haute pour qu'il prenne un autre chemin. Les requêtes vers Forgejo sont coupées au bout de 2 minutes.
 
 ### Ollama et la VRAM
 

@@ -86,6 +86,18 @@ impl ChatRequest {
     }
 }
 
+/// Pourquoi le modèle a cessé d'écrire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StopReason {
+    /// Réponse terminée normalement.
+    #[default]
+    Done,
+    /// Coupée à la longueur maximale demandée.
+    Length,
+    /// Coupée parce que le modèle répétait le même texte en boucle.
+    Repetition,
+}
+
 /// Réponse d'un modèle, avec ce qu'elle a coûté.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatResponse {
@@ -97,6 +109,8 @@ pub struct ChatResponse {
     pub completion_tokens: u32,
     /// Durée totale de l'appel côté moteur, chargement du modèle compris.
     pub duration: Duration,
+    /// Pourquoi la réponse s'est arrêtée.
+    pub stop: StopReason,
 }
 
 /// Un moteur capable de faire répondre des modèles.
