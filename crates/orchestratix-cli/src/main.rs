@@ -20,7 +20,7 @@ use orchestratix_core::{
 };
 use orchestratix_forgejo::{ForgejoClient, RepoRef, ReviewPosted};
 use orchestratix_ollama::OllamaClient;
-use orchestratix_scheduler::{GpuQueue, QueueConfig};
+use orchestratix_scheduler::{GpuQueue, QueueConfig, QueueEvent};
 use orchestratix_store::{NewTicket, Store};
 
 /// Pilote l'entreprise d'agents locaux Orchestratix.
@@ -233,6 +233,13 @@ enum Command {
     },
     /// Affiche les métriques du projet.
     Metriques,
+    /// Montre qui travaille, la file GPU, les tickets et l'état de la
+    /// machine (ce que montre l'interface).
+    Etat {
+        /// Rafraîchit l'affichage toutes les 2 secondes (Ctrl+C pour sortir).
+        #[arg(long)]
+        suivre: bool,
+    },
     /// Synchronise les tickets avec Forgejo : publie ceux d'Orchestratix
     /// (état, journal), importe ceux ouverts à la main, abandonne ceux fermés
     /// à la main.
@@ -731,8 +738,9 @@ fn main() -> ExitCode {
                 // laisser orphelin.
                 forge
                     .token()
-                    .and_then(|_| open_store(cli.base.clone()))
-                    .and_then(|mut store| {
+                    .and_then(|_| db_path(cli.base.clone()))
+                    .and_then(|path| {
+                        let mut store = open_store(Some(path.clone()))?;
                         let id = orchestratix_agents::manager::create_goal(
                             &mut store,
                             &texte,
@@ -753,6 +761,7 @@ fn main() -> ExitCode {
                             &mut store,
                             id,
                             mode,
+                            gpu_observer(&path)?,
                         ))
                     })
             }
@@ -854,6 +863,7 @@ fn main() -> ExitCode {
             })
         }),
         Command::Metriques => open_store(cli.base).and_then(|store| metriques(&store)),
+        Command::Etat { suivre } => db_path(cli.base).and_then(|path| etat(&path, suivre)),
         Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
             let client = forge.accounts()?.integrator;
             runtime()
@@ -953,7 +963,16 @@ async fn demander(url: &str, request: ChatRequest) -> Result {
 }
 
 fn open_store(path: Option<PathBuf>) -> Result<Store> {
-    let path = match path {
+    let path = db_path(path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(Store::open(&path)?)
+}
+
+/// Emplacement de la base : `--base`, sinon ~/.local/share/orchestratix.
+fn db_path(path: Option<PathBuf>) -> Result<PathBuf> {
+    Ok(match path {
         Some(p) => p,
         None => {
             let data = std::env::var_os("XDG_DATA_HOME")
@@ -962,11 +981,159 @@ fn open_store(path: Option<PathBuf>) -> Result<Store> {
                 .ok_or("impossible de trouver le dossier personnel : utilisez --base")?;
             data.join("orchestratix").join("orchestratix.db")
         }
-    };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    })
+}
+
+/// Affiche l'état de l'équipe et de la machine, une fois ou en continu.
+fn etat(path: &std::path::Path, follow: bool) -> Result {
+    use orchestratix_view::{MachineSampler, Snapshot};
+    let store = Store::open(path)?;
+    let mut sampler = MachineSampler::new(path.parent().unwrap_or(path));
+    // La charge du processeur se mesure entre deux relevés.
+    sampler.sample();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    loop {
+        let snap = Snapshot::load(&store)?;
+        let machine = sampler.sample();
+        if follow {
+            // Efface l'écran du terminal.
+            print!("\x1b[2J\x1b[H");
+        }
+        print!("{}", render_state(&snap, &machine));
+        if !follow {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
-    Ok(Store::open(&path)?)
+}
+
+fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::MachineStats) -> String {
+    use orchestratix_store::Busy;
+    use orchestratix_view::{
+        AgentState,
+        machine::{gigabytes, megabytes},
+    };
+    use std::fmt::Write;
+    let mut o = String::new();
+    let t = &snap.team;
+    match (&t.running, &t.since) {
+        (true, since) => {
+            let _ = writeln!(
+                o,
+                "Équipe : au travail depuis {}",
+                since.as_deref().unwrap_or("?")
+            );
+        }
+        (false, _) => {
+            let _ = writeln!(o, "Équipe : arrêtée (orchestratix equipe pour la lancer)");
+        }
+    }
+    let gpu = if t.gpu_busy { "génère" } else { "libre" };
+    let model = t.model.as_deref().unwrap_or("aucun modèle utilisé");
+    let speed = t
+        .tokens_per_second
+        .map(|s| format!(", {s:.0} tokens/s au dernier appel"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        o,
+        "File GPU : {gpu}, {} en attente ; {model}{speed}",
+        t.gpu_waiting
+    );
+    let pair = |u: Option<u64>, tot: Option<u64>| match (u, tot) {
+        (Some(u), Some(t)) => format!(
+            "{} / {}",
+            gigabytes(u).trim_end_matches(" Go"),
+            gigabytes(t)
+        ),
+        _ => "?".into(),
+    };
+    let pct = |p: Option<f32>| p.map(|p| format!("{p:.0} %")).unwrap_or_else(|| "?".into());
+    let mut line = format!(
+        "Machine : CPU {} · RAM {}",
+        pct(m.cpu_percent),
+        pair(m.ram_used, m.ram_total)
+    );
+    if let Some(g) = &m.gpu {
+        let temp = g
+            .temperature
+            .map(|c| format!(" · {c:.0} °C"))
+            .unwrap_or_default();
+        let _ = write!(
+            line,
+            " · GPU {} · VRAM {}{temp}",
+            pct(g.busy_percent),
+            pair(g.vram_used, g.vram_total)
+        );
+    }
+    let _ = write!(line, " · disque {}", pair(m.disk_used, m.disk_total));
+    let _ = writeln!(o, "{line}\n\nAgents :");
+    for a in &snap.agents {
+        let what = match &a.state {
+            AgentState::Busy(act) => {
+                let verb = match act.busy {
+                    Busy::Working => "au bureau",
+                    Busy::Generating => "au bureau, le modèle génère",
+                };
+                let tokens = if act.tokens > 0 {
+                    format!(", {} tokens", act.tokens)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{verb} : {} (depuis {}{tokens})",
+                    act.step,
+                    orchestratix_agents::metrics::human_duration(act.seconds as f64)
+                )
+            }
+            AgentState::Waiting(steps) => {
+                let ids: Vec<String> = steps
+                    .iter()
+                    .map(|s| match s.ticket() {
+                        Some(id) => id.to_string(),
+                        None => "ménage".into(),
+                    })
+                    .collect();
+                format!(
+                    "à la machine à café, {} étape(s) en attente ({})",
+                    steps.len(),
+                    ids.join(", ")
+                )
+            }
+            AgentState::Free => "rien à faire".into(),
+        };
+        let _ = writeln!(o, "  {:<20} {what}", a.role.title());
+    }
+    let c = &snap.tickets;
+    let _ = writeln!(
+        o,
+        "\nTickets : {} à faire · {} en cours · {} bloqués · {} terminés",
+        c.todo, c.in_progress, c.blocked, c.done
+    );
+    if snap.requirements.total > 0 {
+        let _ = writeln!(
+            o,
+            "Exigences conformes : {} / {}",
+            snap.requirements.compliant, snap.requirements.total
+        );
+    }
+    if snap.open_questions > 0 {
+        let _ = writeln!(
+            o,
+            "{} question(s) du chef de projet attendent votre réponse (orchestratix questions).",
+            snap.open_questions
+        );
+    }
+    if !snap.feed.is_empty() {
+        let _ = writeln!(o, "\nFil d'actualité :");
+        for f in snap.feed.iter().take(8) {
+            let note = f.note.lines().next().unwrap_or("");
+            let _ = writeln!(o, "  {} {} {note}", f.time, f.ticket);
+        }
+    }
+    if let Some(rss) = m.self_rss {
+        let _ = writeln!(o, "\n(cette commande : {} de RAM)", megabytes(rss));
+    }
+    o
 }
 
 fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
@@ -1143,7 +1310,9 @@ fn agents(
     ticket: u64,
     mode: Mode,
 ) -> Result {
-    let mut store = open_store(base)?;
+    let path = db_path(base)?;
+    let mut store = open_store(Some(path.clone()))?;
+    let observer = gpu_observer(&path)?;
     runtime().block_on(run_agents(
         ollama,
         forge,
@@ -1151,7 +1320,29 @@ fn agents(
         &mut store,
         TicketId(ticket),
         mode,
+        observer,
     ))
+}
+
+/// Observateur de la file GPU : note son activité dans la base, par sa
+/// propre connexion, pour l'interface et `etat`.
+fn gpu_observer(path: &std::path::Path) -> Result<impl FnMut(&QueueEvent) + Send + 'static> {
+    let mut log = Store::open(path)?;
+    Ok(move |e: &QueueEvent| {
+        let r = match e {
+            QueueEvent::Started { model, waiting } => log.gpu_started(model, *waiting),
+            QueueEvent::Finished {
+                model,
+                waiting,
+                completion_tokens,
+                duration,
+                ..
+            } => log.gpu_finished(model, *waiting, *completion_tokens, duration.as_secs_f64()),
+        };
+        if let Err(err) = r {
+            eprintln!("Activité GPU non enregistrée : {err}");
+        }
+    })
 }
 
 /// L'équipe au complet, qui partage une seule file d'attente GPU : un seul
@@ -1175,12 +1366,14 @@ async fn run_agents(
     store: &mut Store,
     id: TicketId,
     mode: Mode,
+    observer: impl FnMut(&QueueEvent) + Send + 'static,
 ) -> Result {
     let accounts = forge.accounts()?;
     if matches!(mode, Mode::Team { .. }) {
         forge.show_accounts();
     }
     let (queue, worker) = GpuQueue::new(OllamaClient::new(ollama), QueueConfig::default());
+    let worker = worker.observe(observer);
     let work = async move {
         let crew = Crew {
             queue: &queue,
@@ -1355,7 +1548,20 @@ async fn unblock<E: orchestratix_core::Engine>(
 }
 
 /// Fait travailler l'équipe jusqu'à ce qu'il ne reste rien à faire sans Hugo.
+/// Qui travaille est noté dans la base, pour l'interface et `etat`.
 async fn run_team<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    limit: Option<usize>,
+    depots: &[String],
+) -> Result {
+    store.start_team(std::process::id())?;
+    let result = team_session(crew, store, limit, depots).await;
+    store.stop_team()?;
+    result
+}
+
+async fn team_session<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
     store: &mut Store,
     limit: Option<usize>,
@@ -1420,6 +1626,7 @@ async fn run_team<E: orchestratix_core::Engine>(
             }
         }
         println!("Chef de projet : {step}.");
+        store.begin_step(step.role(), step.ticket(), &step.to_string())?;
         let before = step.ticket().map(|id| store.ticket(id)).transpose()?;
         let result = match &step {
             Step::Tidy(repo) => {
@@ -1450,6 +1657,7 @@ async fn run_team<E: orchestratix_core::Engine>(
                 .await
                 .map(|_| ()),
         };
+        store.end_step()?;
         let Some(before) = before else {
             continue;
         };
