@@ -41,6 +41,7 @@ pub enum StoreError {
     Corrupt(String),
 }
 
+mod links;
 mod questions;
 mod releases;
 mod requirements;
@@ -86,7 +87,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -278,6 +279,23 @@ impl Store {
                 PRAGMA user_version = 10;
                 COMMIT;"
             ))?;
+        }
+        if version < 11 {
+            conn.execute_batch(
+                "BEGIN;
+                CREATE TABLE test_issues (
+                    ticket_id INTEGER PRIMARY KEY REFERENCES tickets(id),
+                    number    INTEGER NOT NULL
+                );
+                CREATE TABLE issue_dependencies (
+                    repository TEXT NOT NULL,
+                    blocked    INTEGER NOT NULL,
+                    blocker    INTEGER NOT NULL,
+                    PRIMARY KEY (repository, blocked, blocker)
+                );
+                PRAGMA user_version = 11;
+                COMMIT;",
+            )?;
         }
         Ok(Self { conn })
     }
