@@ -90,8 +90,8 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Fait écrire des tests GUT par l'agent testeur sur une PR approuvée, puis
-    /// attend le verdict de la CI.
+    /// Testeur (TDD) : écrit les tests GUT du ticket avant le code, ou, si la
+    /// PR existe, attend le verdict de la CI.
     Tester {
         /// Numéro du ticket.
         ticket: u64,
@@ -882,9 +882,13 @@ async fn cycle<E: orchestratix_core::Engine>(
     id: TicketId,
     merge: bool,
 ) -> Result {
-    // Chaque renvoi (relecture ou tests) compte : au-delà du maximum, le
-    // ticket est déjà escaladé au chef de projet.
-    for _ in 0..=Ticket::MAX_REVIEW_REJECTIONS {
+    // TDD : tests d'abord, puis le code, la CI, la relecture, et la fusion
+    // dès que tout est vert. Chaque renvoi (CI ou relecture) compte : au-delà
+    // du maximum, le ticket est déjà escaladé au chef de projet.
+    for _ in 0..=Ticket::MAX_REVIEW_REJECTIONS + 1 {
+        if orchestratix_agents::needs_tests_first(&store.ticket(id)?) {
+            write_tests(crew, store, id).await?;
+        }
         if store.ticket(id)?.status() != TicketStatus::InReview {
             develop(crew, store, id).await?;
         }
@@ -893,18 +897,18 @@ async fn cycle<E: orchestratix_core::Engine>(
             println!("Ticket {id} terminé.");
             break;
         }
-        if t.tested_commit.is_some() && t.tested_commit == t.approved_commit {
-            if !merge {
-                println!("Ticket {id} : pull request approuvée et testée, prête à être fusionnée.");
+        if t.tested_commit.is_none() {
+            let Some(o) = test(crew, store, id).await? else {
+                continue;
+            };
+            if o.escalated {
                 break;
             }
-            if integrate(&crew.forge.integrator, store, id).await? {
-                break;
+            if o.verdict != TestVerdict::Passed {
+                continue;
             }
-            // La CI a échoué après mise à jour : nouveau tour.
-            continue;
         }
-        if t.approved_commit.is_none() {
+        if store.ticket(id)?.approved_commit.is_none() {
             let r = review(crew, store, id).await?;
             if r.escalated {
                 break;
@@ -913,17 +917,13 @@ async fn cycle<E: orchestratix_core::Engine>(
                 continue;
             }
         }
-        let o = test(crew, store, id).await?;
-        if o.escalated {
+        if !merge {
+            println!("Ticket {id} : pull request testée et approuvée, prête à être fusionnée.");
             break;
         }
-        if o.verdict == TestVerdict::Passed {
-            if !merge {
-                break;
-            }
-            if integrate(&crew.forge.integrator, store, id).await? {
-                break;
-            }
+        // Intégration au fil de l'eau : chaque ticket vert part dans main.
+        if integrate(&crew.forge.integrator, store, id).await? {
+            break;
         }
     }
     Ok(())
@@ -1337,25 +1337,26 @@ donnez au relecteur son propre compte avec ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR)
     Ok(outcome)
 }
 
+/// Testeur : écrit les tests d'abord si le ticket n'en a pas encore, sinon
+/// attend le verdict de la CI sur sa pull request.
 async fn test<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
     store: &mut Store,
     id: TicketId,
-) -> Result<orchestratix_agents::TestOutcome> {
-    let (queue, forge, config) = (crew.queue, &crew.forge.tester, &crew.tester);
-    eprintln!(
-        "Le testeur ({}) écrit des tests pour le ticket {id}…",
-        config.model
-    );
-    let outcome = orchestratix_agents::test_ticket(queue, forge, store, id, config).await?;
-    println!("Testeur : {}", outcome.summary);
-    println!("  Fichiers : {}", outcome.test_files.join(", "));
+) -> Result<Option<orchestratix_agents::TestOutcome>> {
+    if orchestratix_agents::needs_tests_first(&store.ticket(id)?) {
+        write_tests(crew, store, id).await?;
+        return Ok(None);
+    }
+    let (forge, config) = (&crew.forge.tester, &crew.tester);
+    eprintln!("Le testeur attend la CI du ticket {id}…");
+    let outcome = orchestratix_agents::check_ci(forge, store, id, config).await?;
     match outcome.verdict {
         TestVerdict::Passed => {
-            println!("  CI au vert : la pull request est prête à être fusionnée.")
+            println!("Testeur : CI au vert, les critères d'acceptation sont vérifiés.")
         }
         TestVerdict::Failed => {
-            println!("  CI en échec : retour au développeur.");
+            println!("Testeur : CI en échec, retour au développeur.");
             for c in outcome.checks.iter().filter(|c| c.status != "success") {
                 println!("  - {} : {} {}", c.context, c.description, c.target_url);
             }
@@ -1364,11 +1365,32 @@ async fn test<E: orchestratix_core::Engine>(
     if outcome.escalated {
         println!("  Ticket bloqué après trop de renvois : à reprendre par le chef de projet.");
     }
+    Ok(Some(outcome))
+}
+
+/// TDD : le testeur écrit les tests du ticket avant le code.
+async fn write_tests<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result {
+    let (queue, forge, config) = (crew.queue, &crew.forge.tester, &crew.tester);
+    eprintln!(
+        "Le testeur ({}) écrit d'abord les tests du ticket {id}…",
+        config.model
+    );
+    let w = orchestratix_agents::write_tests(queue, forge, store, id, config).await?;
+    println!("Testeur : {}", w.summary);
+    println!(
+        "  Tests : {} (branche {})",
+        w.test_files.join(", "),
+        w.branch
+    );
     eprintln!(
         "  [{} tokens lus, {} générés]",
-        outcome.prompt_tokens, outcome.completion_tokens
+        w.prompt_tokens, w.completion_tokens
     );
-    Ok(outcome)
+    Ok(())
 }
 
 /// Lance l'intégrateur. Renvoie vrai si le cycle est fini (fusion, conflit

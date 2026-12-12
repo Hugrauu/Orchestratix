@@ -245,7 +245,12 @@ async fn review<E: Engine>(
 
     let messages = vec![
         ChatMessage::system(system_prompt(is_godot)),
-        ChatMessage::user(review_prompt(ticket, number, &diff)),
+        ChatMessage::user(review_prompt(
+            ticket,
+            number,
+            &diff,
+            ticket.tested_commit.as_deref() == Some(pr.head_sha.as_str()),
+        )),
     ];
     let answer = llm::ask(
         queue,
@@ -331,13 +336,16 @@ corriger et dans quel fichier. Avec \"approve\", problems peut contenir des rema
         s.push_str(
             "
 - C'est un projet Godot 4 : signale comme bloquante toute syntaxe Godot 3 (export sans @, \
-onready sans @, yield, emit_signal avec chaîne, move_and_slide avec arguments, KinematicBody2D).",
+onready sans @, yield, emit_signal avec chaîne, move_and_slide avec arguments, KinematicBody2D).
+- En GDScript, un fichier .gd EST une classe : « class_name Nom » en tête du fichier suffit à \
+la déclarer, et ses fonctions sont les méthodes de cette classe. Ne demande pas de « class Nom: » \
+en plus.",
         );
     }
     s
 }
 
-fn review_prompt(ticket: &Ticket, number: u64, diff: &str) -> String {
+fn review_prompt(ticket: &Ticket, number: u64, diff: &str, ci_green: bool) -> String {
     let mut s = format!("# Ticket {} : {}\n\n", ticket.id, ticket.title);
     if !ticket.description.is_empty() {
         s.push_str(&ticket.description);
@@ -349,6 +357,13 @@ fn review_prompt(ticket: &Ticket, number: u64, diff: &str) -> String {
             s.push_str(&format!("- {c}\n"));
         }
         s.push('\n');
+    }
+    if ci_green {
+        s.push_str(
+            "La CI est au vert : les tests écrits par le testeur avant le code, qui vérifient les \
+critères d'acceptation, passent. Ne demande des changements que pour un vrai bug ou du code sans \
+rapport avec le ticket.\n\n",
+        );
     }
     s.push_str(&format!(
         "# Pull request n° {number} (diff)\n\n```diff\n{diff}\n```\n"

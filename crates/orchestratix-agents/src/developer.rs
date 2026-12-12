@@ -28,6 +28,7 @@ use orchestratix_store::{Store, StoreError};
 use serde::Deserialize;
 use tracing::{info, warn};
 
+use crate::godot_ci::{EXAMPLE_TEST_PATH, TEST_DIR};
 use crate::guard::{check_path, is_probably_text};
 use crate::llm;
 
@@ -225,27 +226,51 @@ async fn develop<E: Engine>(
         }
         None => None,
     };
-    let base = match &existing_pr {
-        Some(pr) => pr.head_branch.clone(),
-        None => {
-            let info = forge.repository(repo).await?;
-            if info.empty {
-                return Err(DeveloperError::NotReady(
-                    "le dépôt est vide : il faut au moins un premier commit".into(),
-                ));
-            }
-            info.default_branch
-        }
+    // En TDD, le testeur a déjà poussé les tests sur la branche du ticket :
+    // le développeur y ajoute le code et ouvre la PR.
+    let tests_branch = match (&existing_pr, &ticket.branch) {
+        (None, Some(b)) => forge
+            .branch_head(repo, b)
+            .await?
+            .map(|sha| (b.clone(), sha)),
+        _ => None,
+    };
+    let info = forge.repository(repo).await?;
+    if info.empty {
+        return Err(DeveloperError::NotReady(
+            "le dépôt est vide : il faut au moins un premier commit".into(),
+        ));
+    }
+    let base = match (&existing_pr, &tests_branch) {
+        (Some(pr), _) => pr.head_branch.clone(),
+        (None, Some((b, _))) => b.clone(),
+        (None, None) => info.default_branch.clone(),
     };
     // L'arborescence se lit par empreinte de commit : l'API refuse les noms
     // de branche qui contiennent « / », comme orchestratix/ticket-1-1.
-    let tree_ref = match &existing_pr {
-        Some(pr) => pr.head_sha.clone(),
-        None => base.clone(),
+    let tree_ref = match (&existing_pr, &tests_branch) {
+        (Some(pr), _) => pr.head_sha.clone(),
+        (None, Some((_, sha))) => sha.clone(),
+        (None, None) => base.clone(),
     };
     let tree = forge.tree(repo, &tree_ref).await?;
-    let mut context =
-        repository_context(forge, repo, &tree_ref, &tree, config.max_context_chars).await?;
+    let tests = tests_to_pass(forge, repo, &tree_ref, &tree, config.max_context_chars / 3).await?;
+    let mut context = repository_context(
+        forge,
+        repo,
+        &tree_ref,
+        &tree,
+        config.max_context_chars.saturating_sub(tests.len()),
+    )
+    .await?;
+    let protect_tests = !tests.is_empty();
+    if protect_tests {
+        context = format!(
+            "# Tests à faire passer\n\nÉcrits par le testeur avant le code (TDD). Ton code doit les faire passer : \
+respecte exactement les chemins de scripts, les noms de classes, de fonctions et de signaux qu'ils utilisent. \
+Ne modifie pas les fichiers de test/.\n\n{tests}\n{context}"
+        );
+    }
     if let Some(feedback) = &ticket.review_feedback {
         context.push_str(&format!(
             "\n# Changements demandés (relecture ou tests)\n\n{feedback}\n\n\
@@ -272,7 +297,18 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
             ticket: ticket.id,
         },
         messages,
-        |raw| parse_proposal(raw, &tree, config),
+        |raw| {
+            let (summary, changes) = parse_proposal(raw, &tree, config)?;
+            if protect_tests
+                && let Some(c) = changes.iter().find(|c| c.path().starts_with(TEST_DIR))
+            {
+                return Err(format!(
+                    "{} : ne modifie pas les tests écrits par le testeur, change le code pour qu'ils passent",
+                    c.path()
+                ));
+            }
+            Ok((summary, changes))
+        },
     )
     .await
     .map_err(|e| match e {
@@ -332,32 +368,37 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
         });
     }
 
-    let attempt_no = ticket
-        .history()
-        .iter()
-        .filter(|s| **s == TicketStatus::InProgress)
-        .count();
-    // Une branche du même nom peut rester d'une ancienne base de données :
-    // on prend le premier numéro libre.
-    let mut n = attempt_no;
-    let branch = loop {
-        let candidate = format!("orchestratix/ticket-{}-{n}", ticket.id.0);
-        if !forge.branch_exists(repo, &candidate).await? {
-            break candidate;
+    let branch = match tests_branch {
+        Some((b, _)) => {
+            forge
+                .commit(
+                    repo,
+                    &Commit {
+                        branch: b.clone(),
+                        new_branch: None,
+                        message,
+                        changes,
+                    },
+                )
+                .await?;
+            b
         }
-        n += 1;
+        None => {
+            let branch = free_branch(forge, repo, ticket).await?;
+            forge
+                .commit(
+                    repo,
+                    &Commit {
+                        branch: base.clone(),
+                        new_branch: Some(branch.clone()),
+                        message,
+                        changes,
+                    },
+                )
+                .await?;
+            branch
+        }
     };
-    forge
-        .commit(
-            repo,
-            &Commit {
-                branch: base.clone(),
-                new_branch: Some(branch.clone()),
-                message,
-                changes,
-            },
-        )
-        .await?;
 
     let mut body = format!("{summary}\n\n## Ticket {}\n\n", ticket.id);
     if let Some(issue) = ticket.issue {
@@ -385,7 +426,7 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
             &format!("{} {}", ticket.id, ticket.title),
             &body,
             &branch,
-            &base,
+            &info.default_branch,
         )
         .await?;
 
@@ -398,6 +439,50 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
         prompt_tokens,
         completion_tokens,
     })
+}
+
+/// Premier nom de branche libre pour un ticket.
+pub(crate) async fn free_branch(
+    forge: &ForgejoClient,
+    repo: &RepoRef,
+    ticket: &Ticket,
+) -> Result<String, ForgejoError> {
+    let mut n = ticket
+        .history()
+        .iter()
+        .filter(|s| **s == TicketStatus::InProgress)
+        .count()
+        .max(1);
+    // Une branche du même nom peut rester d'une ancienne base de données :
+    // on prend le premier numéro libre.
+    loop {
+        let candidate = format!("orchestratix/ticket-{}-{n}", ticket.id.0);
+        if !forge.branch_exists(repo, &candidate).await? {
+            return Ok(candidate);
+        }
+        n += 1;
+    }
+}
+
+/// Contenu des tests du dépôt (hors test d'exemple), dans la limite du budget.
+async fn tests_to_pass(
+    forge: &ForgejoClient,
+    repo: &RepoRef,
+    tree_ref: &str,
+    tree: &[TreeFile],
+    budget: usize,
+) -> Result<String, ForgejoError> {
+    let mut out = String::new();
+    for f in tree.iter().filter(|f| {
+        f.path.starts_with(TEST_DIR) && f.path.ends_with(".gd") && f.path != EXAMPLE_TEST_PATH
+    }) {
+        if out.len() + f.size as usize > budget {
+            break;
+        }
+        let text = forge.read_file(repo, &f.path, tree_ref).await?;
+        out.push_str(&format!("### {}\n```gdscript\n{text}\n```\n", f.path));
+    }
+    Ok(out)
 }
 
 /// Liste des fichiers puis contenu des fichiers texte, dans la limite du budget.
@@ -467,7 +552,8 @@ Règles :
             "
 - C'est un projet Godot 4 : écris du GDScript pour Godot 4 uniquement. Pas de syntaxe Godot 3 : \
 utilise @export, @onready, signal.emit(), await, super(), les types statiques \
-(var vitesse: float = 200.0, func _ready() -> void), CharacterBody2D avec velocity et move_and_slide() sans argument.",
+(var vitesse: float = 200.0, func _ready() -> void), CharacterBody2D avec velocity et move_and_slide() sans argument. Un fichier .gd est une classe : \
+déclare son nom avec « class_name Nom » en tête du fichier.",
         );
     }
     s

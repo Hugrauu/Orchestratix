@@ -297,7 +297,8 @@ fn render(
     }
     if !ticket.acceptance_criteria.is_empty() {
         s.push_str("**Critères d'acceptation**\n\n");
-        let done = ticket.status() == TicketStatus::Done;
+        // Cochés dès que la CI passe : les tests du testeur les vérifient.
+        let done = ticket.status() == TicketStatus::Done || ticket.tested_commit.is_some();
         for c in &ticket.acceptance_criteria {
             s.push_str(&format!("- [{}] {c}\n", if done { "x" } else { " " }));
         }
