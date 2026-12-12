@@ -343,6 +343,66 @@ impl ForgejoClient {
         self.send(self.http.get(self.url(repo, ""))).await
     }
 
+    /// Dépôts accessibles au compte du jeton (`proprietaire/nom`), triés.
+    pub async fn user_repositories(&self) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            full_name: String,
+        }
+        let mut out = Vec::new();
+        for page in 1.. {
+            let list: Vec<Raw> = self
+                .send(
+                    self.http
+                        .get(format!("{}/user/repos", self.api))
+                        .query(&[("limit", "50"), ("page", &page.to_string())]),
+                )
+                .await?;
+            let last = list.len() < 50;
+            out.extend(list.into_iter().map(|r| r.full_name));
+            if last || page >= 40 {
+                break;
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Crée un dépôt privé au nom du compte du jeton, avec un premier
+    /// commit sur `main`.
+    pub async fn create_repository(&self, name: &str, description: &str) -> Result<Repository> {
+        let req = self
+            .http
+            .post(format!("{}/user/repos", self.api))
+            .json(&serde_json::json!({
+                "name": name,
+                "description": description,
+                "private": true,
+                "auto_init": true,
+                "default_branch": "main",
+            }));
+        self.send(req).await
+    }
+
+    /// Active Forgejo Actions (la CI) sur un dépôt.
+    pub async fn enable_actions(&self, repo: &RepoRef) -> Result<()> {
+        let req = self
+            .http
+            .patch(self.url(repo, ""))
+            .json(&serde_json::json!({ "has_actions": true }));
+        self.send_no_content(req).await
+    }
+
+    /// Donne à un compte le droit d'écriture sur un dépôt.
+    pub async fn add_collaborator(&self, repo: &RepoRef, user: &str) -> Result<()> {
+        let req = self
+            .http
+            .put(self.url(repo, &format!("/collaborators/{user}")))
+            .json(&serde_json::json!({ "permission": "write" }));
+        self.send_no_content(req).await
+    }
+
     /// Liste tous les fichiers d'une branche (les dossiers sont omis).
     pub async fn tree(&self, repo: &RepoRef, branch: &str) -> Result<Vec<TreeFile>> {
         #[derive(Deserialize)]
@@ -1150,6 +1210,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.default_branch, "main");
+    }
+
+    #[tokio::test]
+    async fn creates_a_private_repository_and_lists_user_repositories() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/user/repos"))
+            .and(body_partial_json(json!({
+                "name": "briques", "private": true, "auto_init": true, "default_branch": "main"
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "full_name": "hugo/briques", "default_branch": "main", "empty": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/repos"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"full_name": "hugo/jeu"}, {"full_name": "hugo/briques"}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v1/repos/hugo/briques/collaborators/testeur"))
+            .and(body_json(json!({"permission": "write"})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let forge = ForgejoClient::new(&server.uri(), "secret");
+        let r = forge.create_repository("briques", "Projet").await.unwrap();
+        assert_eq!(r.full_name, "hugo/briques");
+        assert_eq!(
+            forge.user_repositories().await.unwrap(),
+            vec!["hugo/briques".to_string(), "hugo/jeu".into()]
+        );
+        let repo = RepoRef::parse("hugo/briques").unwrap();
+        forge.add_collaborator(&repo, "testeur").await.unwrap();
     }
 
     #[tokio::test]
