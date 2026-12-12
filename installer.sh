@@ -33,7 +33,11 @@ UTILISATEUR=${USER:-$(id -un)}
 AGENTS=(developpeur:DEVELOPPEUR relecteur:RELECTEUR testeur:TESTEUR integrateur:INTEGRATEUR
     chef-de-projet:CHEF responsable-dev:RESPONSABLE_DEV menage:MENAGE)
 DEPOT=jeu
-MODELE=qwen2.5-coder:7b
+# Qwen3.6 35B-A3B (mélange d'experts, ~24 Go) : Ollama met les couches
+# communes sur la carte et les experts en mémoire vive.
+MODELE=qwen3.6:35b-a3b
+# Ollama place les experts en mémoire vive depuis la 0.30.
+OLLAMA_MINI=0.30.0
 AVEC_OLLAMA=1
 AVEC_MODELE=1
 AVEC_FORGEJO=1
@@ -178,9 +182,16 @@ esac
 # ---------------------------------------------------------------- Ollama
 if [ "$AVEC_OLLAMA" = 1 ]; then
     etape "Ollama"
+    version_ollama() { ollama -v 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -n 1; }
     if ! command -v ollama >/dev/null; then
         info "Installation d'Ollama (script officiel)…"
         curl -fsSL https://ollama.com/install.sh | sh
+    else
+        actuelle=$(version_ollama)
+        if [ -n "$actuelle" ] && [ "$(printf '%s\n%s\n' "$OLLAMA_MINI" "$actuelle" | sort -V | head -n 1)" != "$OLLAMA_MINI" ]; then
+            info "Ollama $actuelle est trop ancien pour garder les experts en mémoire vive : mise à jour…"
+            curl -fsSL https://ollama.com/install.sh | sh
+        fi
     fi
     # Un seul modèle en mémoire à la fois : la carte n'a que 8 Go.
     reglage=/etc/systemd/system/ollama.service.d/orchestratix.conf
@@ -197,8 +208,22 @@ if [ "$AVEC_OLLAMA" = 1 ]; then
         if ollama list | awk 'NR > 1 {print $1}' | grep -x "$MODELE" >/dev/null; then
             info "Modèle $MODELE déjà présent."
         else
-            info "Téléchargement de $MODELE (plusieurs Go)…"
+            # Le modèle va dans le dossier d'Ollama (service systemd) ou dans ~/.ollama.
+            dossier=/usr/share/ollama/.ollama
+            [ -d "$dossier" ] || dossier=$HOME
+            libre=$(df -Pk "$dossier" | awk 'NR == 2 {print int($4 / 1048576)}')
+            info "Espace libre pour les modèles : $libre Go."
+            [ "$libre" -ge 28 ] || attention "il faut environ 28 Go libres pour $MODELE (24 Go plus une marge) ; libérez de la place (ollama list, ollama rm …) si le téléchargement échoue."
+            info "Téléchargement de $MODELE (environ 24 Go)…"
             ollama pull "$MODELE"
+        fi
+        memoire=$(awk '/^MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
+        [ "$memoire" -ge 28 ] || [ "$MODELE" != qwen3.6:35b-a3b ] \
+            || attention "$MODELE garde ses experts en mémoire vive : prévoir 32 Go (ici $memoire Go)."
+        anciens=$(ollama list | awk 'NR > 1 {print $1}' | grep -vx "$MODELE" || true)
+        if [ -n "$anciens" ]; then
+            info "Autres modèles installés, à supprimer s'ils ne servent plus (ollama rm NOM) :"
+            printf '%s\n' "$anciens" | sed 's/^/      /'
         fi
     fi
 fi

@@ -180,7 +180,7 @@ pub struct AgentProfile {
     pub name: String,
     /// Poste occupé.
     pub role: Role,
-    /// Modèle utilisé, tel que le connaît le moteur (par exemple `qwen2.5-coder:7b`).
+    /// Modèle utilisé, tel que le connaît le moteur (par exemple `qwen3.6:35b-a3b`).
     pub model: String,
     /// Responsable direct dans l'organigramme ; `None` si l'agent rend compte à Hugo.
     pub manager: Option<AgentId>,
