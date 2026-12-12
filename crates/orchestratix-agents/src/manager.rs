@@ -30,6 +30,8 @@ use crate::llm;
 
 /// Début de la note laissée à chaque relance : sert à compter les relances.
 const RESTART_NOTE: &str = "Chef de projet : ticket relancé";
+/// Hugo relance un ticket : le compte des relances repart de zéro.
+const HUGO_RELAUNCH_NOTE: &str = "Hugo relance le ticket";
 /// Début de la note laissée quand le chef de projet passe la main à Hugo.
 const NEEDS_HUGO_NOTE: &str = "Chef de projet : à arbitrer par Hugo";
 
@@ -115,6 +117,13 @@ pub enum Resolution {
     },
     /// Objectif bloqué au découpage, découpé à nouveau.
     Planned(GoalPlan),
+    /// Plus rien à tenter sur une tâche liée à des exigences : elle est
+    /// abandonnée, la campagne de vérification rouvrira une anomalie si une
+    /// exigence n'est pas tenue.
+    Abandoned {
+        /// Pourquoi.
+        reason: String,
+    },
     /// Le chef de projet ne peut plus rien tenter : le ticket reste bloqué.
     NeedsHugo {
         /// Pourquoi.
@@ -372,15 +381,16 @@ pub async fn resolve_blocked<E: Engine>(
         });
     }
     let repo = repo_of(&ticket)?;
-    let restarts = events
+    let since_hugo = events
+        .iter()
+        .rposition(|e| e.note.starts_with(HUGO_RELAUNCH_NOTE))
+        .map_or(0, |i| i + 1);
+    let restarts = events[since_hugo..]
         .iter()
         .filter(|e| e.note.starts_with(RESTART_NOTE))
         .count();
     let can_restart = restarts < config.max_restarts;
-    let from_split = match ticket.parent {
-        Some(p) => !store.ticket(p)?.goal,
-        None => false,
-    };
+    let can_split = split_depth(store, &ticket)? < MAX_SPLIT_DEPTH;
 
     // Conflit de fusion : pas besoin du modèle, on repart de zéro.
     if let Some(n) = ticket.pull_request
@@ -404,18 +414,15 @@ pub async fn resolve_blocked<E: Engine>(
         .take(12)
         .any(|e| e.note.contains(llm::CUT_ANSWER));
     let mut allowed = Vec::new();
-    if can_restart && !(too_long && !from_split) {
+    if can_restart && !(too_long && can_split) {
         allowed.push("retry");
     }
-    if !from_split {
+    if can_split {
         allowed.push("split");
     }
     if allowed.is_empty() {
-        return needs_hugo(
-            store,
-            id,
-            &format!("déjà relancé {restarts} fois et issu d'un redécoupage"),
-        );
+        let reason = format!("déjà relancé {restarts} fois et déjà redécoupé");
+        return give_up(forge, store, &mut ticket, &repo, &reason).await;
     }
 
     info!(ticket = %id, "chef de projet : reprise d'un ticket bloqué");
@@ -475,12 +482,22 @@ Le travail demandé doit être nettement plus petit : moins de fichiers, des fic
             ChatMessage::user(prompt),
         ],
         |raw| {
-            let (decision, reason, tasks) = parse_decision(raw, &allowed)?;
-            match decision.as_str() {
-                "retry" => check_tasks(&tasks, 1, 1)?,
-                _ => check_tasks(&tasks, 2, 4)?,
+            // Le nombre de tickets décide, pas le mot choisi : un petit modèle
+            // annonce souvent « split » avec un seul ticket réécrit.
+            let (_, reason, tasks) = parse_decision(raw, &["retry", "split"])?;
+            let decision = match (tasks.len(), allowed.contains(&"retry")) {
+                (1, true) => "retry",
+                _ => "split",
+            };
+            if decision == "split" && !allowed.contains(&"split") {
+                return Err(format!(
+                    "{} ticket(s) proposé(s) : ce ticket ne peut plus être redécoupé, \
+réécris-le en un seul ticket",
+                    tasks.len()
+                ));
             }
-            Ok((decision, reason, tasks))
+            check_tasks(&tasks, 1, if decision == "retry" { 1 } else { 4 })?;
+            Ok((decision.to_string(), reason, tasks))
         },
     )
     .await;
@@ -845,11 +862,86 @@ pub fn blocked_tickets(store: &Store) -> Result<Vec<TicketId>, StoreError> {
     Ok(out)
 }
 
+/// Redécoupages successifs au-delà desquels un ticket n'est plus redécoupé.
+const MAX_SPLIT_DEPTH: usize = 2;
+
+/// Nombre de redécoupages dont le ticket est issu (ancêtres qui ne sont pas
+/// des objectifs).
+fn split_depth(store: &Store, ticket: &Ticket) -> Result<usize, StoreError> {
+    let mut depth = 0;
+    let mut parent = ticket.parent;
+    while let Some(p) = parent {
+        let t = store.ticket(p)?;
+        if t.goal {
+            break;
+        }
+        depth += 1;
+        parent = t.parent;
+    }
+    Ok(depth)
+}
+
+/// Plus rien à tenter. Une tâche qui sert des exigences est abandonnée :
+/// la campagne de vérification rouvrira une anomalie si l'exigence n'est
+/// pas tenue, sans attendre Hugo. Les autres attendent sa décision.
+async fn give_up(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    ticket: &mut Ticket,
+    repo: &RepoRef,
+    reason: &str,
+) -> Result<Resolution, ManagerError> {
+    if store.ticket_requirements(ticket.id)?.is_empty() {
+        return needs_hugo(store, ticket.id, reason);
+    }
+    close_pull_request(
+        forge,
+        ticket,
+        repo,
+        &format!(
+            "Le chef de projet abandonne le ticket {} : {reason}",
+            ticket.id
+        ),
+    )
+    .await?;
+    store.transition(
+        ticket,
+        TicketStatus::Abandoned,
+        &format!(
+            "Chef de projet : abandonné ({reason}) ; la campagne de vérification rouvrira une \
+anomalie si une exigence n'est pas tenue"
+        ),
+    )?;
+    Ok(Resolution::Abandoned {
+        reason: reason.to_string(),
+    })
+}
+
 fn needs_hugo(store: &mut Store, id: TicketId, reason: &str) -> Result<Resolution, ManagerError> {
     store.add_note(id, &format!("{NEEDS_HUGO_NOTE} ({reason})"))?;
     Ok(Resolution::NeedsHugo {
         reason: reason.to_string(),
     })
+}
+
+/// Décision d'Hugo sur un ticket bloqué : il repart de zéro depuis la
+/// branche principale (PR fermée), avec de nouveau deux relances possibles.
+pub async fn relaunch_by_hugo(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    id: TicketId,
+) -> Result<Resolution, ManagerError> {
+    let mut ticket = store.ticket(id)?;
+    if ticket.status() != TicketStatus::Blocked {
+        return Err(ManagerError::NotReady(format!(
+            "état « {} »",
+            ticket.status()
+        )));
+    }
+    let repo = repo_of(&ticket)?;
+    let r = restart(forge, store, &mut ticket, &repo, "décision d'Hugo", None).await?;
+    store.add_note(id, HUGO_RELAUNCH_NOTE)?;
+    Ok(r)
 }
 
 async fn restart(
@@ -1039,7 +1131,34 @@ pub(crate) fn parse_decision(
                 .collect(),
         })
         .collect();
-    Ok((r.decision, r.reason.trim().to_string(), tasks))
+    Ok((
+        r.decision,
+        r.reason.trim().to_string(),
+        without_test_tasks(tasks),
+    ))
+}
+
+/// Retire les tickets qui ne font qu'écrire des tests (le testeur le fait
+/// déjà pour chaque ticket), tant qu'il en reste un autre : un petit modèle
+/// en propose souvent malgré la consigne.
+fn without_test_tasks(tasks: Vec<Task>) -> Vec<Task> {
+    const TEST_ONLY: [&str; 7] = [
+        "écrire les tests",
+        "écrire des tests",
+        "écrire un test",
+        "écrire le test",
+        "ajouter des tests",
+        "ajouter les tests",
+        "tester ",
+    ];
+    let is_test = |t: &Task| {
+        let title = t.title.to_lowercase();
+        TEST_ONLY.iter().any(|p| title.starts_with(p))
+    };
+    if tasks.iter().all(is_test) {
+        return tasks;
+    }
+    tasks.into_iter().filter(|t| !is_test(t)).collect()
 }
 
 /// Garde-fous sur les tickets proposés.
@@ -1142,7 +1261,8 @@ dans tickets), en levant l'ambiguïté qui a provoqué les renvois ; il repartir
         s.push_str(
             "
 - \"split\" : le ticket est trop gros. Remplace-le par 2 à 4 tickets plus petits, dans l'ordre \
-de réalisation.",
+de réalisation. S'il ne se découpe pas (renommer un fichier, une seule fonction…), donne un seul \
+ticket réécrit plus simplement.",
         );
     }
     s.push_str(&format!(
@@ -1582,19 +1702,22 @@ mod tests {
         assert!(matches!(r, Resolution::Split { .. }), "{r:?}");
     }
 
-    #[tokio::test]
-    async fn split_child_after_two_restarts_waits_for_hugo() {
-        let forge = forge_mock().await;
-        let client = ForgejoClient::new(&forge.uri(), "t");
-        let mut store = Store::open_in_memory().unwrap();
-        let parent = store
-            .create_ticket(NewTicket {
-                title: "Ancien ticket".into(),
-                ..Default::default()
-            })
-            .unwrap()
-            .id;
-        let id = blocked_task(&mut store, Some(parent));
+    /// Tâche bloquée, issue de `depth` redécoupages, déjà relancée deux fois.
+    fn exhausted_task(store: &mut Store, depth: usize) -> TicketId {
+        let mut parent = None;
+        for i in 0..depth {
+            parent = Some(
+                store
+                    .create_ticket(NewTicket {
+                        title: format!("Ancien ticket {i}"),
+                        parent,
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .id,
+            );
+        }
+        let id = blocked_task(store, parent);
         let mut t = store.ticket(id).unwrap();
         t.pull_request = None;
         store.update(&t).unwrap();
@@ -1610,6 +1733,15 @@ mod tests {
                 .transition(&mut t, TicketStatus::Blocked, "encore")
                 .unwrap();
         }
+        id
+    }
+
+    #[tokio::test]
+    async fn twice_split_task_after_two_restarts_waits_for_hugo() {
+        let forge = forge_mock().await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let id = exhausted_task(&mut store, 2);
         let r = with_queue(&[], async |q| {
             resolve_blocked(q, &client, &mut store, id, &cfg()).await
         })
@@ -1617,6 +1749,83 @@ mod tests {
         .unwrap();
         assert!(matches!(r, Resolution::NeedsHugo { .. }));
         assert!(blocked_tickets(&store).unwrap().is_empty());
+
+        // Décision d'Hugo : le ticket repart, avec de nouveau deux relances.
+        relaunch_by_hugo(&client, &mut store, id).await.unwrap();
+        let mut t = store.ticket(id).unwrap();
+        assert_eq!(t.status(), TicketStatus::Planned);
+        store
+            .transition(&mut t, TicketStatus::Blocked, "encore")
+            .unwrap();
+        let retry =
+            json!({"decision": "retry", "reason": "Plus clair", "tickets": [task("Petit")]})
+                .to_string();
+        let r = with_queue(&[&retry], async |q| {
+            resolve_blocked(q, &client, &mut store, id, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                r,
+                Resolution::Restarted {
+                    rewritten: true,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_task_with_requirements_is_abandoned() {
+        let forge = forge_mock().await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let id = exhausted_task(&mut store, 2);
+        let req = store
+            .create_requirement(orchestratix_store::NewRequirement {
+                repository: "hugo/jeu".into(),
+                statement: "Le jeu doit marcher".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.link_ticket_requirements(id, &[req.id]).unwrap();
+        let r = with_queue(&[], async |q| {
+            resolve_blocked(q, &client, &mut store, id, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(r, Resolution::Abandoned { .. }), "{r:?}");
+        assert_eq!(store.ticket(id).unwrap().status(), TicketStatus::Abandoned);
+    }
+
+    #[tokio::test]
+    async fn single_rewritten_ticket_replaces_a_task_that_cannot_restart() {
+        // Le cas « Renommer balle.gd » : plus de relance possible, le modèle
+        // propose un seul ticket au lieu de 2 à 4.
+        let forge = forge_mock().await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let id = exhausted_task(&mut store, 0);
+        let one = json!({"decision": "split", "reason": "Rien à découper", "tickets": [
+            task("Renommer balle.gd en ball.gd"), task("Écrire les tests du renommage")
+        ]})
+        .to_string();
+        let r = with_queue(&[&one], async |q| {
+            resolve_blocked(q, &client, &mut store, id, &cfg()).await
+        })
+        .await
+        .unwrap();
+        let Resolution::Split { into, .. } = r else {
+            panic!("{r:?}")
+        };
+        // Le ticket de tests seul est retiré : le testeur s'en charge déjà.
+        assert_eq!(into.len(), 1);
+        assert_eq!(
+            store.ticket(into[0]).unwrap().title,
+            "Renommer balle.gd en ball.gd"
+        );
     }
 
     #[test]

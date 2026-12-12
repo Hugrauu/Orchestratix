@@ -861,14 +861,19 @@ fn parse_questions(
         if q.chars().count() > 300 {
             return Err("une question dépasse 300 caractères : fais plus court".into());
         }
-        if known.contains(&norm(&q)) {
-            return Err(format!("la question « {q} » a déjà été posée"));
-        }
-        if seen.insert(norm(&q)) {
+        // Question déjà posée : ignorée plutôt que de refuser toute la
+        // réponse (un petit modèle la repropose souvent tour après tour).
+        if !known.contains(&norm(&q)) && seen.insert(norm(&q)) {
             out.push(q);
         }
     }
-    if out.is_empty() || out.len() > max {
+    // Rien de neuf à demander : les réponses suffisent, on écrit.
+    if out.is_empty() && allowed.contains(&"ready") {
+        return Ok(None);
+    }
+    // Trop de questions : on garde les premières.
+    out.truncate(max);
+    if out.is_empty() {
         return Err(format!(
             "{} question(s), il en faut entre 1 et {max}",
             out.len()
@@ -1155,6 +1160,40 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn questions_already_asked_are_dropped_not_refused() {
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = crate::manager::create_goal(
+            &mut store,
+            "Un casse-briques",
+            "hugo/cb",
+            Priority::Normal,
+        )
+        .unwrap();
+        store
+            .ask_questions(goal, 1, &["Quelle taille pour le score ?".to_string()])
+            .unwrap();
+        let asked = store.questions(Some(goal)).unwrap();
+        let raw = |qs: &[&str]| json!({"decision": "ask", "questions": qs}).to_string();
+        // Rien de neuf : les réponses suffisent, on passe aux exigences.
+        let only_old = raw(&["Quelle taille pour le score ?"]);
+        assert_eq!(
+            parse_questions(&only_old, &["ask", "ready"], 3, &asked).unwrap(),
+            None
+        );
+        let mixed = raw(&["quelle taille pour le SCORE", "Combien de vies ?"]);
+        assert_eq!(
+            parse_questions(&mixed, &["ask", "ready"], 3, &asked).unwrap(),
+            Some(vec!["Combien de vies ?".to_string()])
+        );
+        // Trop de questions : on garde les premières.
+        let many = raw(&["A ?", "B ?", "C ?", "D ?"]);
+        assert_eq!(
+            parse_questions(&many, &["ask"], 2, &[]).unwrap(),
+            Some(vec!["A ?".to_string(), "B ?".to_string()])
+        );
+    }
 
     fn cfg() -> ManagerConfig {
         ManagerConfig {
