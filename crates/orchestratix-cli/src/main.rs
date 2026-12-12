@@ -206,6 +206,10 @@ enum Command {
     Debloquer {
         /// Numéro du ticket.
         ticket: u64,
+        /// Votre décision sur un ticket qui vous attend : il repart de zéro
+        /// depuis la branche principale (sans appel au modèle).
+        #[arg(long)]
+        relancer: bool,
         #[command(flatten)]
         equipe: TeamArgs,
         #[command(flatten)]
@@ -755,8 +759,27 @@ fn main() -> ExitCode {
         }
         Command::Debloquer {
             ticket,
+            relancer: true,
+            forge,
+            ..
+        } => open_store(cli.base).and_then(|mut store| {
+            let client = forge.accounts()?.manager;
+            runtime().block_on(async {
+                orchestratix_agents::manager::relaunch_by_hugo(
+                    &client,
+                    &mut store,
+                    TicketId(ticket),
+                )
+                .await?;
+                println!("Ticket {ticket} relancé depuis la branche principale.");
+                Ok(())
+            })
+        }),
+        Command::Debloquer {
+            ticket,
             equipe,
             forge,
+            ..
         } => agents(
             cli.base,
             &cli.ollama,
@@ -1319,6 +1342,11 @@ async fn unblock<E: orchestratix_core::Engine>(
             println!("Chef de projet : objectif {id} découpé. {}", plan.summary);
             print_tickets(store, &plan.tickets)?;
         }
+        Resolution::Abandoned { reason } => {
+            println!(
+                "Chef de projet : ticket {id} abandonné ({reason}) ; la campagne de vérification rouvrira une anomalie si une exigence n'est pas tenue."
+            );
+        }
         Resolution::NeedsHugo { reason } => {
             println!("Chef de projet : le ticket {id} attend votre décision ({reason}).");
         }
@@ -1486,11 +1514,14 @@ async fn run_team<E: orchestratix_core::Engine>(
     }
     synchronize(&crew.forge.manager, store, depots, false).await;
     tidy(&crew.forge.janitor, store, depots, false, false).await;
-    let waiting: Vec<Ticket> = store
+    // Bloqués : ceux que le chef de projet reprendra lui-même, et ceux qui
+    // attendent vraiment Hugo.
+    let retry_later: HashSet<TicketId> = manager::blocked_tickets(store)?.into_iter().collect();
+    let (later, waiting): (Vec<Ticket>, Vec<Ticket>) = store
         .tickets()?
         .into_iter()
         .filter(|t| t.status() == TicketStatus::Blocked)
-        .collect();
+        .partition(|t| retry_later.contains(&t.id));
     let framing = orchestratix_agents::framing::framed_goals(store)?;
     for (id, phase) in &framing {
         use orchestratix_agents::framing::Phase;
@@ -1514,14 +1545,29 @@ async fn run_team<E: orchestratix_core::Engine>(
             );
         }
     }
-    if waiting.is_empty() && framing.iter().all(|(_, p)| !p.waits_for_hugo()) {
-        println!("\nPlus rien à faire : tous les tickets sont terminés.");
-    } else if waiting.is_empty() {
-    } else {
-        println!("\nTickets qui attendent votre décision :");
-        for t in waiting {
+    if !later.is_empty() {
+        println!(
+            "\nTickets bloqués que le chef de projet reprendra à la prochaine séance (orchestratix equipe) :"
+        );
+        for t in &later {
             println!("  {} {}", t.id, t.title);
         }
+    }
+    if !waiting.is_empty() {
+        println!(
+            "\nTickets qui attendent votre décision (relancer : orchestratix debloquer N --relancer, ou abandonner : orchestratix ticket abandonner N) :"
+        );
+        for t in &waiting {
+            let reason = store
+                .events(t.id)?
+                .last()
+                .map(|e| e.note.clone())
+                .unwrap_or_default();
+            println!("  {} {} — {reason}", t.id, t.title);
+        }
+    }
+    if later.is_empty() && waiting.is_empty() && framing.iter().all(|(_, p)| !p.waits_for_hugo()) {
+        println!("\nPlus rien à faire : tous les tickets sont terminés.");
     }
     Ok(())
 }
