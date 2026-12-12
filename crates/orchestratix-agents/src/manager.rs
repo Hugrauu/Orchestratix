@@ -198,6 +198,11 @@ pub async fn plan_goal<E: Engine>(
             "le ticket {id} n'est pas un objectif"
         )));
     }
+    if goal.parent.is_some() {
+        // Ticket global issu du cadrage : c'est le responsable dev qui le
+        // découpe en tâches.
+        return crate::dev_lead::split_global(queue, forge, store, id, config).await;
+    }
     if !matches!(goal.status(), TicketStatus::Planned | TicketStatus::Blocked)
         || !store.children(id)?.is_empty()
     {
@@ -612,7 +617,15 @@ pub fn next_ticket(
                     | TicketStatus::InReview
             )
         })
-        .min_by_key(|t| (std::cmp::Reverse(t.priority), path(t.id)))
+        // Priorité d'abord ; à priorité égale, les anomalies passent avant
+        // les nouvelles tâches (choix du responsable dev).
+        .min_by_key(|t| {
+            (
+                std::cmp::Reverse(t.priority),
+                std::cmp::Reverse(t.anomaly),
+                path(t.id),
+            )
+        })
         .map(|t| t.id))
 }
 
@@ -632,6 +645,9 @@ pub enum Step {
     Frame(TicketId),
     /// Découper un objectif en tickets (chef de projet, avec le modèle).
     Plan(TicketId),
+    /// Découper un ticket global en tâches liées aux exigences (responsable
+    /// dev, avec le modèle).
+    Split(TicketId),
     /// Écrire les tests du ticket avant le code (testeur).
     WriteTests(TicketId),
     /// Écrire ou corriger le code (développeur).
@@ -652,6 +668,7 @@ impl Step {
             Step::Unblock(id)
             | Step::Frame(id)
             | Step::Plan(id)
+            | Step::Split(id)
             | Step::WriteTests(id)
             | Step::Develop(id)
             | Step::CheckCi(id)
@@ -668,6 +685,10 @@ impl fmt::Display for Step {
             Step::Unblock(id) => write!(f, "ticket {id} bloqué, je le reprends"),
             Step::Frame(id) => write!(f, "objectif {id} à cadrer"),
             Step::Plan(id) => write!(f, "objectif {id} à découper"),
+            Step::Split(id) => write!(
+                f,
+                "ticket global {id} → responsable dev (découpage en tâches)"
+            ),
             Step::WriteTests(id) => write!(f, "ticket {id} → testeur (tests d'abord)"),
             Step::Develop(id) => write!(f, "ticket {id} → développeur"),
             Step::CheckCi(id) => write!(f, "ticket {id} → testeur (verdict de la CI)"),
@@ -739,7 +760,11 @@ pub fn next_step(
         .into_iter()
         .find(|id| !skip.contains(id))
     {
-        return Ok(Some(Step::Plan(id)));
+        return Ok(Some(if store.ticket(id)?.parent.is_some() {
+            Step::Split(id)
+        } else {
+            Step::Plan(id)
+        }));
     }
     Ok(match next_ticket(store, skip)? {
         Some(id) => Some(step_of(&store.ticket(id)?)),
@@ -835,7 +860,7 @@ async fn close_pull_request(
     Ok(Some(n))
 }
 
-fn create_tasks(
+pub(crate) fn create_tasks(
     store: &mut Store,
     parent: &Ticket,
     tasks: &[Task],
@@ -851,6 +876,7 @@ fn create_tasks(
             repository: parent.repository.clone(),
             parent: Some(parent.id),
             goal: false,
+            anomaly: parent.anomaly,
         })?;
         store.transition(&mut t, TicketStatus::Planned, note)?;
         ids.push(t.id);
@@ -858,7 +884,7 @@ fn create_tasks(
     Ok(ids)
 }
 
-fn repo_of(ticket: &Ticket) -> Result<RepoRef, ManagerError> {
+pub(crate) fn repo_of(ticket: &Ticket) -> Result<RepoRef, ManagerError> {
     ticket
         .repository
         .as_deref()
@@ -866,14 +892,14 @@ fn repo_of(ticket: &Ticket) -> Result<RepoRef, ManagerError> {
         .ok_or_else(|| ManagerError::NotReady("aucun dépôt « proprietaire/nom » associé".into()))
 }
 
-fn list_ids(ids: &[TicketId]) -> String {
+pub(crate) fn list_ids(ids: &[TicketId]) -> String {
     ids.iter()
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn cut(s: &str, max: usize) -> String {
+pub(crate) fn cut(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -886,12 +912,15 @@ fn cut(s: &str, max: usize) -> String {
 
 /// Une tâche proposée par le modèle.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-struct Task {
-    title: String,
+pub(crate) struct Task {
+    pub(crate) title: String,
     #[serde(default)]
-    description: String,
+    pub(crate) description: String,
     #[serde(default)]
-    acceptance_criteria: Vec<String>,
+    pub(crate) acceptance_criteria: Vec<String>,
+    /// Exigences servies (`EXG-…`), demandées au responsable dev.
+    #[serde(default)]
+    pub(crate) requirements: Vec<String>,
 }
 
 fn tasks_schema(decisions: &[&str]) -> String {
@@ -921,7 +950,10 @@ fn tasks_schema(decisions: &[&str]) -> String {
 }
 
 /// Lit la réponse du modèle. Renvoie la raison du refus.
-fn parse_decision(raw: &str, allowed: &[&str]) -> Result<(String, String, Vec<Task>), String> {
+pub(crate) fn parse_decision(
+    raw: &str,
+    allowed: &[&str],
+) -> Result<(String, String, Vec<Task>), String> {
     #[derive(Deserialize)]
     struct Raw {
         decision: String,
@@ -943,6 +975,7 @@ fn parse_decision(raw: &str, allowed: &[&str]) -> Result<(String, String, Vec<Ta
         .tickets
         .into_iter()
         .map(|t| Task {
+            requirements: t.requirements,
             title: t.title.trim().to_string(),
             description: t.description.trim().to_string(),
             acceptance_criteria: t
@@ -956,7 +989,7 @@ fn parse_decision(raw: &str, allowed: &[&str]) -> Result<(String, String, Vec<Ta
 }
 
 /// Garde-fous sur les tickets proposés.
-fn check_tasks(tasks: &[Task], min: usize, max: usize) -> Result<(), String> {
+pub(crate) fn check_tasks(tasks: &[Task], min: usize, max: usize) -> Result<(), String> {
     if tasks.len() < min || tasks.len() > max {
         return Err(if min == max {
             format!(
@@ -995,7 +1028,7 @@ fn check_tasks(tasks: &[Task], min: usize, max: usize) -> Result<(), String> {
     Ok(())
 }
 
-const TASK_RULES: &str = "\
+pub(crate) const TASK_RULES: &str = "\
 - Chaque ticket est réalisable par un seul développeur en une pull request qui touche peu de \
 fichiers (idéalement 1 à 3).
 - title : court, à l'infinitif (« Afficher le score »). description : ce qu'il faut faire et où, \
@@ -1299,6 +1332,7 @@ mod tests {
                     title: format!("T{i}"),
                     description: String::new(),
                     acceptance_criteria: vec!["c".into()],
+                    requirements: Vec::new(),
                 })
                 .collect()
         };

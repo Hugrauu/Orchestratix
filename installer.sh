@@ -30,7 +30,7 @@ UTILISATEUR=${USER:-$(id -un)}
 # Un compte Forgejo par agent : « compte:SUFFIXE » où SUFFIXE complète
 # ORCHESTRATIX_FORGEJO_TOKEN_SUFFIXE.
 AGENTS=(developpeur:DEVELOPPEUR relecteur:RELECTEUR testeur:TESTEUR integrateur:INTEGRATEUR
-    chef-de-projet:CHEF menage:MENAGE)
+    chef-de-projet:CHEF responsable-dev:RESPONSABLE_DEV menage:MENAGE)
 DEPOT=jeu
 MODELE=qwen2.5-coder:7b
 AVEC_OLLAMA=1

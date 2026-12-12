@@ -606,6 +606,7 @@ async fn plan_versions<E: Engine>(
             repository: goal.repository.clone(),
             parent: Some(goal.id),
             goal: true,
+            anomaly: false,
         })?;
         store.link_ticket_requirements(t.id, &g.requirements)?;
         store.transition(
