@@ -1,19 +1,19 @@
-//! Agent testeur : écrit des tests GUT pour une pull request approuvée et
-//! juge la PR sur le résultat de la CI.
+//! Agent testeur, en TDD : il écrit les tests d'un ticket avant le code,
+//! puis juge la pull request sur le résultat de la CI.
 //!
 //! Déroulé :
 //!
-//! 1. le ticket doit être « En revue », avec une pull request ouverte dont
-//!    l'état actuel a été approuvé par le relecteur, et un dépôt équipé du
-//!    workflow de tests (`orchestratix depot preparer`) ;
-//! 2. le modèle écrit des tests GUT qui vérifient les critères d'acceptation,
-//!    uniquement dans `test/` (il ne peut pas toucher au code du jeu) ;
-//! 3. les tests sont poussés sur la branche de la PR, ce qui lance la CI ;
-//! 4. l'agent attend le résultat de la CI dans Forgejo. Le code n'est jamais
-//!    exécuté par Orchestratix lui-même, seulement dans les conteneurs de la CI ;
-//! 5. si la CI réussit, le ticket est prêt à être fusionné ; sinon, le journal
-//!    des tests est transmis au développeur et le ticket repasse « En cours »
-//!    (au troisième renvoi, il est escaladé au chef de projet).
+//! 1. ticket sans branche ni PR : le modèle écrit des tests GUT qui vérifient
+//!    les critères d'acceptation, uniquement dans `test/`, sur une nouvelle
+//!    branche partie de la branche principale (qui doit avoir le workflow de
+//!    tests, `orchestratix depot preparer`) ;
+//! 2. le développeur ajoute le code sur cette branche et ouvre la PR ;
+//! 3. le testeur attend le résultat de la CI dans Forgejo, sans modèle. Le
+//!    code n'est jamais exécuté par Orchestratix lui-même, seulement dans les
+//!    conteneurs de la CI ;
+//! 4. CI verte : le commit est marqué testé (critères vérifiés) ; rouge : le
+//!    journal des tests est transmis au développeur et le ticket repasse
+//!    « En cours » (au troisième renvoi, il est escaladé au chef de projet).
 
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::ci;
-use crate::developer::repository_context;
+use crate::developer::{free_branch, repository_context};
 use crate::godot_ci::{TEST_DIR, WORKFLOW_PATH};
 use crate::guard::check_path;
 use crate::llm;
@@ -83,15 +83,26 @@ pub enum TestVerdict {
     Failed,
 }
 
-/// Résultat du travail du testeur.
+/// Tests écrits avant le code.
+#[derive(Debug, Clone)]
+pub struct TestsWritten {
+    /// Résumé des tests.
+    pub summary: String,
+    /// Fichiers de test écrits.
+    pub test_files: Vec<String>,
+    /// Branche du ticket, où le développeur ajoutera le code.
+    pub branch: String,
+    /// Tokens lus, tous essais compris.
+    pub prompt_tokens: u32,
+    /// Tokens générés, tous essais compris.
+    pub completion_tokens: u32,
+}
+
+/// Verdict de la CI sur la pull request d'un ticket.
 #[derive(Debug, Clone)]
 pub struct TestOutcome {
     /// Verdict.
     pub verdict: TestVerdict,
-    /// Résumé des tests écrits.
-    pub summary: String,
-    /// Fichiers de test écrits.
-    pub test_files: Vec<String>,
     /// Commit testé.
     pub commit: String,
     /// Détail des vérifications de la CI.
@@ -100,13 +111,9 @@ pub struct TestOutcome {
     pub failure_report: Option<String>,
     /// Vrai si le ticket a été renvoyé trop de fois et passe au chef de projet.
     pub escalated: bool,
-    /// Tokens lus, tous essais compris.
-    pub prompt_tokens: u32,
-    /// Tokens générés, tous essais compris.
-    pub completion_tokens: u32,
 }
 
-/// Échec du testeur. Le ticket reste « En revue ».
+/// Échec du testeur. Le ticket ne change pas d'état.
 #[derive(Debug, thiserror::Error)]
 pub enum TesterError {
     /// Le ticket ne peut pas être testé maintenant.
@@ -129,117 +136,104 @@ pub enum TesterError {
     Ci(String),
 }
 
-/// Fait tester la pull request d'un ticket.
-pub async fn test_ticket<E: Engine>(
+/// Vrai si le testeur doit écrire les tests du ticket avant le code : pas
+/// encore de branche ni de pull request.
+pub fn needs_tests_first(ticket: &Ticket) -> bool {
+    !ticket.goal
+        && ticket.branch.is_none()
+        && ticket.pull_request.is_none()
+        && matches!(
+            ticket.status(),
+            TicketStatus::New | TicketStatus::Planned | TicketStatus::InProgress
+        )
+}
+
+/// TDD, première étape : le testeur écrit les tests GUT du ticket, avant le
+/// code, sur une nouvelle branche partie de la branche principale.
+pub async fn write_tests<E: Engine>(
     queue: &GpuQueue<E>,
     forge: &ForgejoClient,
     store: &mut Store,
     id: TicketId,
     config: &TesterConfig,
-) -> Result<TestOutcome, TesterError> {
+) -> Result<TestsWritten, TesterError> {
     let mut ticket = store.ticket(id)?;
-    if ticket.status() != TicketStatus::InReview {
-        return Err(TesterError::NotReady(format!(
-            "état « {} »",
-            ticket.status()
-        )));
+    if !needs_tests_first(&ticket) {
+        return Err(TesterError::NotReady(
+            "les tests sont déjà écrits ou le ticket n'est pas à faire".into(),
+        ));
     }
-    let number = ticket
-        .pull_request
-        .ok_or_else(|| TesterError::NotReady("aucune pull request".into()))?;
     let repo = ticket
         .repository
         .as_deref()
         .and_then(RepoRef::parse)
         .ok_or_else(|| TesterError::NotReady("aucun dépôt associé".into()))?;
-    info!(ticket = %id, pr = number, "testeur au travail");
-
-    let mut outcome = match run(queue, forge, store, &ticket, &repo, number, config).await {
-        Ok(o) => o,
-        Err(e) => {
-            warn!(ticket = %id, error = %e, "tests impossibles");
-            store.add_note(id, &format!("Tests impossibles : {e}"))?;
-            return Err(e);
-        }
-    };
-
-    match outcome.verdict {
-        TestVerdict::Passed => {
-            // Le testeur n'a ajouté que des tests : l'approbation du relecteur tient.
-            ticket.approved_commit = Some(outcome.commit.clone());
-            ticket.tested_commit = Some(outcome.commit.clone());
-            store.update(&ticket)?;
-            store.add_note(
-                id,
-                &format!(
-                    "Testeur ({}) : la CI réussit sur la pull request n° {number} (commit {}). Prête à fusionner.",
-                    config.model,
-                    short(&outcome.commit)
-                ),
-            )?;
-        }
-        TestVerdict::Failed => {
-            let report = outcome.failure_report.clone().unwrap_or_default();
-            ticket.review_feedback = Some(format!(
-                "Les tests de la CI échouent sur la pull request (commit {}). \
-Corrige le code pour que les tests passent ; si un test est faux par rapport au ticket, corrige le test.\n\n{report}",
-                short(&outcome.commit)
-            ));
-            ticket.approved_commit = None;
-            ticket.tested_commit = None;
+    info!(ticket = %id, "testeur : tests d'abord");
+    let result = write(queue, forge, store, &ticket, &repo, config).await;
+    match result {
+        Ok(written) => {
+            ticket.branch = Some(written.branch.clone());
             store.update(&ticket)?;
             let note = format!(
-                "Testeur ({}) : la CI échoue sur la pull request n° {number} (commit {})",
+                "Testeur ({}) : tests écrits avant le code sur {} ({})",
                 config.model,
-                short(&outcome.commit)
+                written.branch,
+                written.test_files.join(", ")
             );
-            outcome.escalated = llm::send_back(store, &mut ticket, &note)?;
+            if ticket.status() == TicketStatus::InProgress {
+                store.add_note(id, &note)?;
+            } else {
+                if ticket.status() == TicketStatus::New {
+                    store.transition(&mut ticket, TicketStatus::Planned, "Pris en charge")?;
+                }
+                store.transition(&mut ticket, TicketStatus::InProgress, &note)?;
+            }
+            Ok(written)
+        }
+        Err(e) => {
+            warn!(ticket = %id, error = %e, "tests impossibles");
+            store.add_note(id, &format!("Testeur : tests impossibles ({e})"))?;
+            if matches!(e, TesterError::Rejected(_)) && ticket.status() != TicketStatus::New {
+                if ticket.status() == TicketStatus::Planned {
+                    store.transition(&mut ticket, TicketStatus::InProgress, "Testeur au travail")?;
+                }
+                store.transition(
+                    &mut ticket,
+                    TicketStatus::Blocked,
+                    &format!("Bloqué : le testeur n'arrive pas à écrire les tests ({e})"),
+                )?;
+            }
+            Err(e)
         }
     }
-    Ok(outcome)
 }
 
-async fn run<E: Engine>(
+async fn write<E: Engine>(
     queue: &GpuQueue<E>,
     forge: &ForgejoClient,
     store: &mut Store,
     ticket: &Ticket,
     repo: &RepoRef,
-    number: u64,
     config: &TesterConfig,
-) -> Result<TestOutcome, TesterError> {
-    let pr = forge.pull_request(repo, number).await?;
-    if !pr.open {
-        return Err(TesterError::NotReady(format!(
-            "la pull request n° {number} est fermée ou fusionnée"
-        )));
-    }
-    if ticket.approved_commit.as_deref() != Some(pr.head_sha.as_str()) {
-        return Err(TesterError::NotReady(
-            "l'état actuel de la pull request n'est pas approuvé par le relecteur".into(),
-        ));
-    }
-    let tree = forge.tree(repo, &pr.head_sha).await?;
+) -> Result<TestsWritten, TesterError> {
+    let info = forge.repository(repo).await?;
+    let tree = forge.tree(repo, &info.default_branch).await?;
     if !tree.iter().any(|f| f.path == WORKFLOW_PATH) {
         return Err(TesterError::NotReady(format!(
             "le dépôt n'a pas de CI de tests ({WORKFLOW_PATH}) : lancez « orchestratix depot preparer {repo} »"
         )));
     }
-
-    // 1. Écrire les tests.
-    let mut diff = forge.pull_request_diff(repo, number).await?;
-    truncate(&mut diff, config.max_context_chars / 2);
     let context = repository_context(
         forge,
         repo,
-        &pr.head_sha,
+        &info.default_branch,
         &tree,
-        config.max_context_chars / 2,
+        config.max_context_chars,
     )
     .await?;
     let messages = vec![
         ChatMessage::system(system_prompt(config.max_test_files)),
-        ChatMessage::user(tester_prompt(ticket, number, &diff, &context)),
+        ChatMessage::user(tester_prompt(ticket, &context)),
     ];
     let answer = llm::ask(
         queue,
@@ -265,14 +259,13 @@ async fn run<E: Engine>(
     })?;
     let (summary, changes) = answer.value;
     let test_files: Vec<String> = changes.iter().map(|c| c.path().to_owned()).collect();
-
-    // 2. Les pousser sur la PR, ce qui lance la CI.
-    let commit = forge
+    let branch = free_branch(forge, repo, ticket).await?;
+    forge
         .commit(
             repo,
             &Commit {
-                branch: pr.head_branch.clone(),
-                new_branch: None,
+                branch: info.default_branch,
+                new_branch: Some(branch.clone()),
                 message: format!(
                     "{} Tests : {}\n\n{summary}\n\nAgent : testeur ({})",
                     ticket.id, ticket.title, config.model
@@ -281,50 +274,102 @@ async fn run<E: Engine>(
             },
         )
         .await?;
-    store.add_note(
-        ticket.id,
-        &format!(
-            "Testeur ({}) : tests ajoutés ({}), attente de la CI sur le commit {}",
-            config.model,
-            test_files.join(", "),
-            short(&commit)
-        ),
-    )?;
+    Ok(TestsWritten {
+        summary,
+        test_files,
+        branch,
+        prompt_tokens: answer.prompt_tokens,
+        completion_tokens: answer.completion_tokens,
+    })
+}
 
-    // 3. Attendre le verdict de la CI.
+/// Attend le verdict de la CI sur la pull request d'un ticket « En revue ».
+/// Verte : le commit est marqué testé. Rouge : le journal des tests part
+/// chez le développeur et le ticket repasse « En cours ».
+pub async fn check_ci(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    id: TicketId,
+    config: &TesterConfig,
+) -> Result<TestOutcome, TesterError> {
+    let mut ticket = store.ticket(id)?;
+    if ticket.status() != TicketStatus::InReview {
+        return Err(TesterError::NotReady(format!(
+            "état « {} »",
+            ticket.status()
+        )));
+    }
+    let number = ticket
+        .pull_request
+        .ok_or_else(|| TesterError::NotReady("aucune pull request".into()))?;
+    let repo = ticket
+        .repository
+        .as_deref()
+        .and_then(RepoRef::parse)
+        .ok_or_else(|| TesterError::NotReady("aucun dépôt associé".into()))?;
+    let pr = forge.pull_request(&repo, number).await?;
+    if !pr.open {
+        return Err(TesterError::NotReady(format!(
+            "la pull request n° {number} est fermée ou fusionnée"
+        )));
+    }
+    let commit = pr.head_sha;
+    info!(ticket = %id, pr = number, commit = short(&commit), "testeur : attente de la CI");
     let wait = ci::CiWait {
         start_timeout: config.ci_start_timeout,
         timeout: config.ci_timeout,
         poll_interval: config.poll_interval,
     };
-    let (passed, checks) = ci::wait(forge, repo, &commit, &wait)
-        .await
-        .map_err(|e| match e {
-            ci::WaitError::Forge(e) => TesterError::Forge(e),
-            ci::WaitError::Timeout(m) => TesterError::Ci(m),
-        })?;
-    let verdict = if passed {
-        TestVerdict::Passed
-    } else {
-        TestVerdict::Failed
-    };
-    let failure_report = match verdict {
-        TestVerdict::Passed => None,
-        TestVerdict::Failed => {
-            Some(ci::failure_report(forge, repo, number, &commit, &checks).await?)
+    let (passed, checks) = match ci::wait(forge, &repo, &commit, &wait).await {
+        Ok(r) => r,
+        Err(e) => {
+            let e = match e {
+                ci::WaitError::Forge(e) => TesterError::Forge(e),
+                ci::WaitError::Timeout(m) => TesterError::Ci(m),
+            };
+            warn!(ticket = %id, error = %e, "CI sans verdict");
+            store.add_note(id, &format!("Tests impossibles : {e}"))?;
+            return Err(e);
         }
     };
-
+    if passed {
+        ticket.tested_commit = Some(commit.clone());
+        store.update(&ticket)?;
+        store.add_note(
+            id,
+            &format!(
+                "Testeur : la CI réussit sur la pull request n° {number} (commit {}), les critères sont vérifiés",
+                short(&commit)
+            ),
+        )?;
+        return Ok(TestOutcome {
+            verdict: TestVerdict::Passed,
+            commit,
+            checks,
+            failure_report: None,
+            escalated: false,
+        });
+    }
+    let report = ci::failure_report(forge, &repo, number, &commit, &checks).await?;
+    ticket.review_feedback = Some(format!(
+        "Les tests de la CI échouent sur la pull request (commit {}). \
+Corrige le code pour que les tests passent, sans modifier les tests.\n\n{report}",
+        short(&commit)
+    ));
+    ticket.approved_commit = None;
+    ticket.tested_commit = None;
+    store.update(&ticket)?;
+    let note = format!(
+        "Testeur : la CI échoue sur la pull request n° {number} (commit {})",
+        short(&commit)
+    );
+    let escalated = llm::send_back(store, &mut ticket, &note)?;
     Ok(TestOutcome {
-        verdict,
-        summary,
-        test_files,
+        verdict: TestVerdict::Failed,
         commit,
         checks,
-        failure_report,
-        escalated: false,
-        prompt_tokens: answer.prompt_tokens,
-        completion_tokens: answer.completion_tokens,
+        failure_report: Some(report),
+        escalated,
     })
 }
 
@@ -332,22 +377,11 @@ pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(8)]
 }
 
-fn truncate(text: &mut String, max: usize) {
-    if text.len() > max {
-        let mut cut = max;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        text.push_str("\n[… tronqué]\n");
-    }
-}
-
 fn system_prompt(max_files: usize) -> String {
     format!(
-        "Tu es testeur dans une équipe qui développe un jeu avec Godot 4. Une pull request a été \
-approuvée par le relecteur ; tu écris des tests automatiques GUT qui vérifient les critères \
-d'acceptation du ticket.
+        "Tu es testeur dans une équipe qui développe un jeu avec Godot 4 en TDD : tu écris les tests \
+automatiques GUT d'un ticket AVANT que le code existe. Le développeur écrira ensuite le code pour \
+les faire passer.
 
 Règles :
 - Réponds uniquement avec un objet JSON de la forme \
@@ -361,11 +395,14 @@ ou par leur class_name. Pour un nœud, crée-le avec .new() et ajoute-le avec ad
 assert_almost_eq.
 - Teste la logique (valeurs, signaux, fonctions), pas l'affichage. Les tests tournent sans écran.
 - Un test par critère d'acceptation au minimum, avec un message clair.
+- Le code du ticket n'existe pas encore : choisis toi-même des chemins de scripts (res://…), des \
+noms de fonctions et de signaux simples et évidents ; le développeur s'y conformera. Réutilise ce \
+qui existe déjà dans le dépôt. Garde peu de tests, courts et indépendants.
 - summary : une à deux phrases en français sur ce que vérifient les tests."
     )
 }
 
-fn tester_prompt(ticket: &Ticket, number: u64, diff: &str, context: &str) -> String {
+fn tester_prompt(ticket: &Ticket, context: &str) -> String {
     let mut s = format!("# Ticket {} : {}\n\n", ticket.id, ticket.title);
     if !ticket.description.is_empty() {
         s.push_str(&ticket.description);
@@ -378,9 +415,7 @@ fn tester_prompt(ticket: &Ticket, number: u64, diff: &str, context: &str) -> Str
         }
         s.push('\n');
     }
-    s.push_str(&format!(
-        "# Pull request n° {number} (diff)\n\n```diff\n{diff}\n```\n\n# Code de la pull request\n\n{context}"
-    ));
+    s.push_str(&format!("# Dépôt actuel (branche principale)\n\n{context}"));
     s
 }
 
@@ -506,8 +541,8 @@ mod tests {
         }
     }
 
-    /// Faux Forgejo : PR n° 5 approuvée sur le commit « h », workflow présent,
-    /// le commit des tests s'appelle « t ».
+    /// Faux Forgejo : branche principale avec (ou sans) le workflow, PR n° 5
+    /// dont le commit de tête est « h ».
     async fn forge(with_workflow: bool) -> MockServer {
         let server = MockServer::start().await;
         let get = |p: &str, body: serde_json::Value| {
@@ -515,6 +550,12 @@ mod tests {
                 .and(path(format!("/api/v1/repos/hugo/jeu{p}")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(body))
         };
+        get(
+            "",
+            json!({"full_name": "hugo/jeu", "default_branch": "main", "empty": false}),
+        )
+        .mount(&server)
+        .await;
         get(
             "/pulls/5",
             json!({"number": 5, "html_url": "http://f/5", "state": "open", "merged": false,
@@ -527,28 +568,25 @@ mod tests {
         if with_workflow {
             tree.push(json!({"path": WORKFLOW_PATH, "type": "blob", "size": 99999999, "sha": "w"}));
         }
-        get("/git/trees/h", json!({"tree": tree, "truncated": false}))
+        get("/git/trees/main", json!({"tree": tree, "truncated": false}))
             .mount(&server)
             .await;
         get("/contents/score.gd", json!({"content": "eA=="}))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/api/v1/repos/hugo/jeu/pulls/5.diff"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_string("diff --git a/score.gd b/score.gd\n"),
-            )
+            .and(path("/api/v1/repos/hugo/jeu/branches/orchestratix/ticket-1-1"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "absente"})))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v1/repos/hugo/jeu/contents"))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({"commit": {"sha": "t"}})))
-            .expect(if with_workflow { 1 } else { 0 })
             .mount(&server)
             .await;
         // La CI est d'abord en cours, puis rend son verdict.
         get(
-            "/commits/t/status",
+            "/commits/h/status",
             json!({"state": "pending", "statuses": [{"status": "pending", "context": "tests"}]}),
         )
         .up_to_n_times(1)
@@ -558,19 +596,22 @@ mod tests {
         server
     }
 
-    async fn run(
+    fn config() -> TesterConfig {
+        TesterConfig {
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        }
+    }
+
+    async fn write(
         forge: &MockServer,
         store: &mut Store,
         id: TicketId,
-    ) -> Result<TestOutcome, TesterError> {
+    ) -> Result<TestsWritten, TesterError> {
         let (queue, worker) = GpuQueue::new(Fixed, QueueConfig::default());
         let client = ForgejoClient::new(&forge.uri(), "jeton");
-        let config = TesterConfig {
-            poll_interval: Duration::from_millis(5),
-            ..Default::default()
-        };
         let work = async move {
-            let r = test_ticket(&queue, &client, store, id, &config).await;
+            let r = write_tests(&queue, &client, store, id, &config()).await;
             drop(queue);
             r
         };
@@ -578,7 +619,7 @@ mod tests {
         r
     }
 
-    fn approved_ticket(store: &mut Store) -> TicketId {
+    fn new_ticket(store: &mut Store) -> TicketId {
         let mut t = store
             .create_ticket(NewTicket {
                 title: "Score".into(),
@@ -588,24 +629,52 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        for s in [
-            TicketStatus::Planned,
-            TicketStatus::InProgress,
-            TicketStatus::InReview,
-        ] {
+        store.transition(&mut t, TicketStatus::Planned, "").unwrap();
+        t.id
+    }
+
+    fn ticket_in_review(store: &mut Store) -> TicketId {
+        let id = new_ticket(store);
+        let mut t = store.ticket(id).unwrap();
+        for s in [TicketStatus::InProgress, TicketStatus::InReview] {
             store.transition(&mut t, s, "").unwrap();
         }
         t.pull_request = Some(5);
-        t.approved_commit = Some("h".into());
+        t.branch = Some("orchestratix/ticket-1-1".into());
         store.update(&t).unwrap();
         t.id
     }
 
     #[tokio::test]
-    async fn green_ci_marks_the_ticket_ready() {
+    async fn tests_come_first_on_a_new_branch() {
+        let forge = forge(true).await;
+        let mut store = Store::open_in_memory().unwrap();
+        let id = new_ticket(&mut store);
+        assert!(needs_tests_first(&store.ticket(id).unwrap()));
+        let w = write(&forge, &mut store, id).await.unwrap();
+        assert_eq!(w.test_files, ["test/test_score.gd"]);
+        assert_eq!(w.branch, "orchestratix/ticket-1-1");
+        let t = store.ticket(id).unwrap();
+        assert_eq!(t.status(), TicketStatus::InProgress);
+        assert_eq!(t.branch.as_deref(), Some("orchestratix/ticket-1-1"));
+        assert!(!needs_tests_first(&t));
+    }
+
+    #[tokio::test]
+    async fn no_tests_without_ci_workflow() {
+        let forge = forge(false).await;
+        let mut store = Store::open_in_memory().unwrap();
+        let id = new_ticket(&mut store);
+        let err = write(&forge, &mut store, id).await.unwrap_err();
+        assert!(err.to_string().contains("depot preparer"), "{err}");
+        assert_eq!(store.ticket(id).unwrap().branch, None);
+    }
+
+    #[tokio::test]
+    async fn green_ci_marks_the_commit_tested() {
         let forge = forge(true).await;
         Mock::given(method("GET"))
-            .and(path("/api/v1/repos/hugo/jeu/commits/t/status"))
+            .and(path("/api/v1/repos/hugo/jeu/commits/h/status"))
             .respond_with(ResponseTemplate::new(200).set_body_json(
                 json!({"state": "success", "statuses": [{"status": "success", "context": "tests"}]}),
             ))
@@ -613,21 +682,20 @@ mod tests {
             .mount(&forge)
             .await;
         let mut store = Store::open_in_memory().unwrap();
-        let id = approved_ticket(&mut store);
-        let o = run(&forge, &mut store, id).await.unwrap();
+        let id = ticket_in_review(&mut store);
+        let client = ForgejoClient::new(&forge.uri(), "jeton");
+        let o = check_ci(&client, &mut store, id, &config()).await.unwrap();
         assert_eq!(o.verdict, TestVerdict::Passed);
-        assert_eq!(o.test_files, ["test/test_score.gd"]);
         let t = store.ticket(id).unwrap();
         assert_eq!(t.status(), TicketStatus::InReview);
-        assert_eq!(t.tested_commit.as_deref(), Some("t"));
-        assert_eq!(t.approved_commit.as_deref(), Some("t"));
+        assert_eq!(t.tested_commit.as_deref(), Some("h"));
     }
 
     #[tokio::test]
     async fn red_ci_sends_the_log_back_to_the_developer() {
         let forge = forge(true).await;
         Mock::given(method("GET"))
-            .and(path("/api/v1/repos/hugo/jeu/commits/t/status"))
+            .and(path("/api/v1/repos/hugo/jeu/commits/h/status"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "state": "failure",
                 "statuses": [{"status": "failure", "context": "tests", "target_url": "http://f/run/1"}]
@@ -639,41 +707,27 @@ mod tests {
             .and(path("/api/v1/repos/hugo/jeu/issues/5/comments"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                 {"body": "un autre commentaire"},
-                {"body": "<!-- orchestratix-ci sha=t -->\nLes tests Godot échouent.\n```\ntest_a: expected 1 got 2\n```"}
+                {"body": "<!-- orchestratix-ci sha=h -->\nLes tests Godot échouent.\n```\ntest_a: expected 1 got 2\n```"}
             ])))
             .mount(&forge)
             .await;
         let mut store = Store::open_in_memory().unwrap();
-        let id = approved_ticket(&mut store);
-        let o = run(&forge, &mut store, id).await.unwrap();
+        let id = ticket_in_review(&mut store);
+        let client = ForgejoClient::new(&forge.uri(), "jeton");
+        let o = check_ci(&client, &mut store, id, &config()).await.unwrap();
         assert_eq!(o.verdict, TestVerdict::Failed);
         let t = store.ticket(id).unwrap();
         assert_eq!(t.status(), TicketStatus::InProgress);
         assert_eq!(t.review_rejections, 1);
         assert!(t.review_feedback.unwrap().contains("expected 1 got 2"));
-        assert_eq!(t.approved_commit, None);
-    }
-
-    #[tokio::test]
-    async fn refuses_without_ci_or_approval() {
-        let forge = forge(false).await;
-        let mut store = Store::open_in_memory().unwrap();
-        let id = approved_ticket(&mut store);
-        let err = run(&forge, &mut store, id).await.unwrap_err();
-        assert!(err.to_string().contains("depot preparer"), "{err}");
-
-        let mut t = store.ticket(id).unwrap();
-        t.approved_commit = Some("ancien".into());
-        store.update(&t).unwrap();
-        let err = run(&forge, &mut store, id).await.unwrap_err();
-        assert!(err.to_string().contains("pas approuvé"), "{err}");
+        assert_eq!(t.tested_commit, None);
     }
 
     #[tokio::test]
     async fn no_ci_at_all_times_out() {
         let forge = forge(true).await;
         Mock::given(method("GET"))
-            .and(path("/api/v1/repos/hugo/jeu/commits/t/status"))
+            .and(path("/api/v1/repos/hugo/jeu/commits/h/status"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"state": "pending", "statuses": null})),
@@ -682,21 +736,14 @@ mod tests {
             .mount(&forge)
             .await;
         let mut store = Store::open_in_memory().unwrap();
-        let id = approved_ticket(&mut store);
-        let (queue, worker) = GpuQueue::new(Fixed, QueueConfig::default());
+        let id = ticket_in_review(&mut store);
         let client = ForgejoClient::new(&forge.uri(), "jeton");
         let config = TesterConfig {
             poll_interval: Duration::from_millis(5),
             ci_start_timeout: Duration::from_millis(30),
             ..Default::default()
         };
-        let store_ref = &mut store;
-        let work = async move {
-            let r = test_ticket(&queue, &client, store_ref, id, &config).await;
-            drop(queue);
-            r
-        };
-        let (r, ()) = tokio::join!(work, worker.run());
+        let r = check_ci(&client, &mut store, id, &config).await;
         assert!(matches!(r, Err(TesterError::Ci(ref m)) if m.contains("aucune CI")));
         assert_eq!(store.ticket(id).unwrap().status(), TicketStatus::InReview);
     }
