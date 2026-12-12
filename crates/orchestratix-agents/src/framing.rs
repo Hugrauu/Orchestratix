@@ -1345,7 +1345,9 @@ mod tests {
             next_step(&store, &none, &none_repos()).unwrap(),
             Some(Step::Frame(goal))
         );
-        store.ask_questions(goal, 1, &["Combien de vies ?".into()]).unwrap();
+        store
+            .ask_questions(goal, 1, &["Combien de vies ?".into()])
+            .unwrap();
         // En attente d'Hugo : rien pour le chef de projet, ni découpage direct.
         assert_eq!(next_step(&store, &none, &none_repos()).unwrap(), None);
         store.answer_question(QuestionId(1), "3").unwrap();
