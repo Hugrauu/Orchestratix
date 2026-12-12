@@ -173,6 +173,45 @@ pub struct PullRequestInfo {
     pub base_branch: String,
 }
 
+/// État global de la CI sur un commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiState {
+    /// Aucun résultat publié pour ce commit.
+    None,
+    /// Au moins une vérification est en cours.
+    Pending,
+    /// Toutes les vérifications ont réussi.
+    Success,
+    /// Au moins une vérification a échoué.
+    Failure,
+}
+
+/// Résultat d'une vérification de CI.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CiCheck {
+    /// Nom de la vérification (par exemple « Tests Godot / tests (pull_request) »).
+    #[serde(default)]
+    pub context: String,
+    /// État brut (`pending`, `success`, `failure`, `error`, `warning`).
+    #[serde(alias = "state", default)]
+    pub status: String,
+    /// Description courte.
+    #[serde(default)]
+    pub description: String,
+    /// Lien vers le détail (journal de la tâche).
+    #[serde(default)]
+    pub target_url: String,
+}
+
+/// État de la CI sur un commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiStatus {
+    /// État global.
+    pub state: CiState,
+    /// Détail de chaque vérification.
+    pub checks: Vec<CiCheck>,
+}
+
 /// Avis d'une relecture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewEvent {
@@ -386,6 +425,51 @@ impl ForgejoClient {
             base,
         });
         self.send(req).await
+    }
+
+    /// État de la CI sur un commit.
+    pub async fn ci_status(&self, repo: &RepoRef, sha: &str) -> Result<CiStatus> {
+        #[derive(Deserialize)]
+        struct Combined {
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            statuses: Option<Vec<CiCheck>>,
+        }
+        let c: Combined = self
+            .send(
+                self.http
+                    .get(self.url(repo, &format!("/commits/{sha}/status"))),
+            )
+            .await?;
+        let checks = c.statuses.unwrap_or_default();
+        let state = if checks.is_empty() {
+            CiState::None
+        } else {
+            match c.state.as_str() {
+                "success" | "warning" => CiState::Success,
+                "failure" | "error" => CiState::Failure,
+                _ => CiState::Pending,
+            }
+        };
+        Ok(CiStatus { state, checks })
+    }
+
+    /// Commentaires d'une pull request (ou d'un ticket Forgejo), du plus ancien au plus récent.
+    pub async fn comments(&self, repo: &RepoRef, number: u64) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Comment {
+            #[serde(default)]
+            body: String,
+        }
+        let list: Vec<Comment> = self
+            .send(
+                self.http
+                    .get(self.url(repo, &format!("/issues/{number}/comments")))
+                    .query(&[("limit", "50")]),
+            )
+            .await?;
+        Ok(list.into_iter().map(|c| c.body).collect())
     }
 
     /// Indique si une branche existe.
@@ -722,6 +806,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(posted, ReviewPosted::AsCommentOnOwnPull);
+    }
+
+    #[tokio::test]
+    async fn reads_ci_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/commits/aaa/status"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"state": "pending", "total_count": 0, "statuses": null})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/jeu/commits/bbb/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "state": "failure",
+                "statuses": [
+                    {"status": "success", "context": "lint", "description": "", "target_url": ""},
+                    {"status": "failure", "context": "tests", "description": "Failing after 12s", "target_url": "http://f/actions/runs/3"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        assert_eq!(
+            client.ci_status(&repo(), "aaa").await.unwrap().state,
+            CiState::None
+        );
+        let failed = client.ci_status(&repo(), "bbb").await.unwrap();
+        assert_eq!(failed.state, CiState::Failure);
+        assert_eq!(failed.checks[1].status, "failure");
+        assert_eq!(failed.checks[1].target_url, "http://f/actions/runs/3");
     }
 
     #[tokio::test]

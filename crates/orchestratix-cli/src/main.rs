@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use orchestratix_agents::{DeveloperConfig, ReviewerConfig, Verdict};
+use orchestratix_agents::{DeveloperConfig, ReviewerConfig, TestVerdict, TesterConfig, Verdict};
 use orchestratix_core::{ChatMessage, ChatRequest, Priority, Role, Ticket, TicketId, TicketStatus};
 use orchestratix_forgejo::{ForgejoClient, RepoRef, ReviewPosted};
 use orchestratix_ollama::OllamaClient;
@@ -64,6 +64,9 @@ enum Command {
     /// Gère les tickets.
     #[command(subcommand)]
     Ticket(TicketCommand),
+    /// Prépare les dépôts de la forge.
+    #[command(subcommand)]
+    Depot(DepotCommand),
     /// Fait travailler l'agent développeur sur un ticket, jusqu'à la pull request
     /// (ou corrige la PR si le relecteur a demandé des changements).
     Travailler {
@@ -83,13 +86,34 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Enchaîne développeur et relecteur jusqu'à l'approbation, au blocage ou
-    /// à l'escalade au chef de projet.
+    /// Fait écrire des tests GUT par l'agent testeur sur une PR approuvée, puis
+    /// attend le verdict de la CI.
+    Tester {
+        /// Numéro du ticket.
+        ticket: u64,
+        #[command(flatten)]
+        equipe: TeamArgs,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Enchaîne développeur, relecteur et testeur jusqu'à une PR approuvée et
+    /// testée, au blocage ou à l'escalade au chef de projet.
     Cycle {
         /// Numéro du ticket.
         ticket: u64,
         #[command(flatten)]
         equipe: TeamArgs,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DepotCommand {
+    /// Propose (par une PR) le workflow de tests Godot/GUT dont le testeur a besoin.
+    Preparer {
+        /// Dépôt Forgejo (proprietaire/nom).
+        depot: String,
         #[command(flatten)]
         forge: ForgeArgs,
     },
@@ -155,6 +179,9 @@ struct TeamArgs {
     /// Modèle du relecteur (par défaut celui du développeur).
     #[arg(long, env = "ORCHESTRATIX_MODELE_RELECTEUR")]
     modele_relecteur: Option<String>,
+    /// Modèle du testeur (par défaut celui du développeur).
+    #[arg(long, env = "ORCHESTRATIX_MODELE_TESTEUR")]
+    modele_testeur: Option<String>,
     /// Fenêtre de contexte, en tokens.
     #[arg(long, default_value_t = 16_384)]
     contexte: u32,
@@ -164,6 +191,17 @@ impl TeamArgs {
     fn developer(&self) -> DeveloperConfig {
         DeveloperConfig {
             model: self.modele.clone(),
+            context_tokens: self.contexte,
+            ..Default::default()
+        }
+    }
+
+    fn tester(&self) -> TesterConfig {
+        TesterConfig {
+            model: self
+                .modele_testeur
+                .clone()
+                .unwrap_or_else(|| self.modele.clone()),
             context_tokens: self.contexte,
             ..Default::default()
         }
@@ -240,11 +278,19 @@ fn main() -> ExitCode {
             equipe,
             forge,
         } => agents(cli.base, &cli.ollama, &forge, &equipe, ticket, Mode::Review),
+        Command::Tester {
+            ticket,
+            equipe,
+            forge,
+        } => agents(cli.base, &cli.ollama, &forge, &equipe, ticket, Mode::Test),
         Command::Cycle {
             ticket,
             equipe,
             forge,
         } => agents(cli.base, &cli.ollama, &forge, &equipe, ticket, Mode::Cycle),
+        Command::Depot(DepotCommand::Preparer { depot, forge }) => {
+            runtime().block_on(preparer(&depot, &forge))
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -419,6 +465,7 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
 enum Mode {
     Develop,
     Review,
+    Test,
     Cycle,
 }
 
@@ -457,7 +504,7 @@ async fn run_agents(
             .clone()
             .unwrap_or_else(|| forge.jeton.clone()),
     );
-    let (dev, reviewer) = (team.developer(), team.reviewer());
+    let (dev, reviewer, tester) = (team.developer(), team.reviewer(), team.tester());
     // Une seule file pour les deux agents : un seul modèle chargé à la fois.
     let (queue, worker) = GpuQueue::new(OllamaClient::new(ollama), QueueConfig::default());
     let work = async move {
@@ -467,15 +514,32 @@ async fn run_agents(
                 Mode::Review => review(&queue, &review_forge, store, id, &reviewer)
                     .await
                     .map(|_| ()),
+                Mode::Test => test(&queue, &dev_forge, store, id, &tester)
+                    .await
+                    .map(|_| ()),
                 Mode::Cycle => {
-                    // Au plus un tour de plus que le nombre de renvois toléré :
-                    // au-delà, le relecteur a déjà escaladé le ticket.
+                    // Chaque renvoi (relecture ou tests) compte : au-delà du
+                    // maximum, le ticket est déjà escaladé au chef de projet.
                     for _ in 0..=Ticket::MAX_REVIEW_REJECTIONS {
                         if store.ticket(id)?.status() != TicketStatus::InReview {
                             develop(&queue, &dev_forge, store, id, &dev).await?;
                         }
-                        let outcome = review(&queue, &review_forge, store, id, &reviewer).await?;
-                        if outcome.verdict == Verdict::Approved || outcome.escalated {
+                        let t = store.ticket(id)?;
+                        if t.tested_commit.is_some() && t.tested_commit == t.approved_commit {
+                            println!("Ticket {id} : pull request approuvée et testée, prête à être fusionnée.");
+                            break;
+                        }
+                        if t.approved_commit.is_none() {
+                            let r = review(&queue, &review_forge, store, id, &reviewer).await?;
+                            if r.escalated {
+                                break;
+                            }
+                            if r.verdict != Verdict::Approved {
+                                continue;
+                            }
+                        }
+                        let o = test(&queue, &dev_forge, store, id, &tester).await?;
+                        if o.verdict == TestVerdict::Passed || o.escalated {
                             break;
                         }
                     }
@@ -553,6 +617,59 @@ donnez au relecteur son propre compte avec ORCHESTRATIX_FORGEJO_TOKEN_RELECTEUR)
         outcome.prompt_tokens, outcome.completion_tokens
     );
     Ok(outcome)
+}
+
+async fn test<E: orchestratix_core::Engine>(
+    queue: &GpuQueue<E>,
+    forge: &ForgejoClient,
+    store: &mut Store,
+    id: TicketId,
+    config: &TesterConfig,
+) -> Result<orchestratix_agents::TestOutcome> {
+    eprintln!(
+        "Le testeur ({}) écrit des tests pour le ticket {id}…",
+        config.model
+    );
+    let outcome = orchestratix_agents::test_ticket(queue, forge, store, id, config).await?;
+    println!("Testeur : {}", outcome.summary);
+    println!("  Fichiers : {}", outcome.test_files.join(", "));
+    match outcome.verdict {
+        TestVerdict::Passed => {
+            println!("  CI au vert : la pull request est prête à être fusionnée.")
+        }
+        TestVerdict::Failed => {
+            println!("  CI en échec : retour au développeur.");
+            for c in outcome.checks.iter().filter(|c| c.status != "success") {
+                println!("  - {} : {} {}", c.context, c.description, c.target_url);
+            }
+        }
+    }
+    if outcome.escalated {
+        println!("  Ticket bloqué après trop de renvois : à reprendre par le chef de projet.");
+    }
+    eprintln!(
+        "  [{} tokens lus, {} générés]",
+        outcome.prompt_tokens, outcome.completion_tokens
+    );
+    Ok(outcome)
+}
+
+async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
+    let repo = RepoRef::parse(depot)
+        .ok_or_else(|| format!("dépôt « {depot} » invalide : attendu proprietaire/nom"))?;
+    let client = ForgejoClient::new(&forge.forgejo, forge.jeton.clone());
+    use orchestratix_agents::godot_ci::{Prepared, prepare_repository};
+    match prepare_repository(&client, &repo).await? {
+        Prepared::Opened(pr) => println!(
+            "Pull request n° {} ouverte : {}\nFusionnez-la pour que le testeur puisse s'appuyer sur la CI.",
+            pr.number, pr.html_url
+        ),
+        Prepared::AlreadyPresent => println!("Le dépôt {repo} a déjà le workflow de tests."),
+        Prepared::Pending(branch) => println!(
+            "Une mise en place attend déjà d'être fusionnée (branche {branch}) : fusionnez sa pull request."
+        ),
+    }
+    Ok(())
 }
 
 fn gib(bytes: u64) -> String {

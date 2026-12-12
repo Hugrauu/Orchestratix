@@ -57,7 +57,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -122,6 +122,15 @@ impl Store {
                 "BEGIN;
                 ALTER TABLE tickets ADD COLUMN review_feedback TEXT;
                 PRAGMA user_version = 2;
+                COMMIT;",
+            )?;
+        }
+        if version < 3 {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE tickets ADD COLUMN approved_commit TEXT;
+                ALTER TABLE tickets ADD COLUMN tested_commit TEXT;
+                PRAGMA user_version = 3;
                 COMMIT;",
             )?;
         }
@@ -191,7 +200,7 @@ impl Store {
             &format!(
                 "UPDATE tickets SET title = ?2, description = ?3, acceptance_criteria = ?4,
                     priority = ?5, assignee = ?6, parent = ?7, repository = ?8, branch = ?9,
-                    pull_request = ?10, review_feedback = ?11, updated_at = {NOW}
+                    pull_request = ?10, review_feedback = ?11, approved_commit = ?12, tested_commit = ?13, updated_at = {NOW}
                  WHERE id = ?1"
             ),
             params![
@@ -206,6 +215,8 @@ impl Store {
                 ticket.branch,
                 ticket.pull_request.map(|n| n as i64),
                 ticket.review_feedback,
+                ticket.approved_commit,
+                ticket.tested_commit,
             ],
         )?;
         if changed == 0 {
@@ -314,6 +325,8 @@ fn read_ticket(r: &Row<'_>) -> rusqlite::Result<Result<Ticket>> {
     t.pull_request = r.get::<_, Option<i64>>("pull_request")?.map(|n| n as u64);
     t.review_rejections = r.get("review_rejections")?;
     t.review_feedback = r.get("review_feedback")?;
+    t.approved_commit = r.get("approved_commit")?;
+    t.tested_commit = r.get("tested_commit")?;
     Ok((|| {
         t.acceptance_criteria = serde_json::from_str(&criteria)
             .map_err(|e| StoreError::Corrupt(format!("critères du ticket {id} : {e}")))?;
@@ -452,6 +465,8 @@ mod tests {
         low.branch = Some("orchestratix/ticket-1-1".into());
         low.pull_request = Some(7);
         low.review_feedback = Some("Nommer les variables en français".into());
+        low.approved_commit = Some("abc".into());
+        low.tested_commit = Some("def".into());
         store.update(&low).unwrap();
 
         let all = store.tickets().unwrap();
@@ -462,6 +477,8 @@ mod tests {
             all[1].review_feedback.as_deref(),
             Some("Nommer les variables en français")
         );
+        assert_eq!(all[1].approved_commit.as_deref(), Some("abc"));
+        assert_eq!(all[1].tested_commit.as_deref(), Some("def"));
     }
 
     #[test]

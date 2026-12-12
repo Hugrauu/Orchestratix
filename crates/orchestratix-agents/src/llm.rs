@@ -1,7 +1,9 @@
 //! Dialogue structuré avec un modèle : réponse JSON imposée par un schéma,
 //! vérifiée, et nouvel essai avec l'erreur si elle est refusée.
 
-use orchestratix_core::{ChatMessage, ChatRequest, Engine, Priority, TicketId};
+use orchestratix_core::{
+    ChatMessage, ChatRequest, Engine, Priority, Ticket, TicketId, TicketStatus,
+};
 use orchestratix_scheduler::GpuQueue;
 use orchestratix_store::{Store, StoreError};
 use tracing::warn;
@@ -84,4 +86,19 @@ pub async fn ask<E: Engine, T>(
         }
     }
     Err(AskError::Rejected(last_error))
+}
+
+/// Renvoie un ticket « En revue » au développeur. Au troisième renvoi, le
+/// ticket passe « Bloqué » pour le chef de projet. Renvoie vrai dans ce cas.
+pub fn send_back(store: &mut Store, ticket: &mut Ticket, note: &str) -> Result<bool, StoreError> {
+    store.transition(ticket, TicketStatus::InProgress, note)?;
+    if ticket.needs_escalation() {
+        let note = format!(
+            "Renvoyé {} fois au développeur : à redécouper ou réattribuer par le chef de projet",
+            ticket.review_rejections
+        );
+        store.transition(ticket, TicketStatus::Blocked, &note)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
