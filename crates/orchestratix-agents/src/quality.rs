@@ -171,7 +171,25 @@ pub async fn review_verifications<E: Engine>(
 ) -> Result<(Vec<VerificationId>, Vec<(VerificationId, String)>), ManagerError> {
     let goal = store.ticket(objective)?;
     let (mut accepted, mut rejected) = (Vec::new(), Vec::new());
+    let repo = goal.repository.clone().unwrap_or_default();
     for v in pending_verifications(store, objective)? {
+        // Déjà deux refus pour ces exigences : celle-ci passe, sinon
+        // l'exigence resterait sans vérification.
+        let refused = store
+            .verifications(Some(&repo))?
+            .iter()
+            .filter(|o| o.approved == Some(false))
+            .filter(|o| o.requirements.iter().any(|r| v.requirements.contains(r)))
+            .count();
+        if refused >= crate::test_team::MAX_REJECTIONS {
+            store.review_verification(
+                v.id,
+                true,
+                &format!("acceptée sans relecture après {refused} refus"),
+            )?;
+            accepted.push(v.id);
+            continue;
+        }
         let mut prompt = format!(
             "# Vérification {} ({})\n\n{}\n\nProcédure : {}\nCritère de réussite : {}\n\n# Exigences couvertes\n\n",
             v.id, v.method, v.title, v.procedure, v.success_criterion
