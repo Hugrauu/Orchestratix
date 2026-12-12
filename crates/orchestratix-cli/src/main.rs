@@ -40,6 +40,17 @@ struct Cli {
     )]
     ollama: String,
 
+    /// Tokens de réflexion accordés au modèle avant chaque réponse
+    /// (0 : réponse directe, plus rapide mais moins sûre). Ignoré par les
+    /// modèles qui ne savent pas réfléchir.
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTRATIX_REFLEXION",
+        default_value_t = DEFAULT_THINKING
+    )]
+    reflexion: u32,
+
     /// Fichier de la base de données
     /// (par défaut ~/.local/share/orchestratix/orchestratix.db).
     #[arg(long, global = true, env = "ORCHESTRATIX_DB")]
@@ -666,8 +677,21 @@ Ouvrez un nouveau terminal après ./installer.sh, ou « source ~/.config/orchest
     }
 }
 
+/// Budget de réflexion par défaut : de quoi raisonner sur un ticket sans
+/// y passer la nuit.
+const DEFAULT_THINKING: u32 = 4096;
+
+/// Budget de réflexion choisi en ligne de commande.
+static THINKING: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Client Ollama avec les réglages de la ligne de commande.
+fn ollama_client(url: &str) -> OllamaClient {
+    OllamaClient::new(url).with_thinking(*THINKING.get().unwrap_or(&DEFAULT_THINKING))
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let _ = THINKING.set(cli.reflexion);
     // Journal sur la sortie d'erreur : ce que font les agents et le modèle,
     // pour ne jamais rester devant un écran figé. ORCHESTRATIX_LOG=debug
     // pour plus de détails, =warn pour moins.
@@ -1129,7 +1153,7 @@ async fn modeles(url: &str) -> Result {
 }
 
 async fn demander(url: &str, request: ChatRequest) -> Result {
-    let (queue, worker) = GpuQueue::new(OllamaClient::new(url), QueueConfig::default());
+    let (queue, worker) = GpuQueue::new(ollama_client(url), QueueConfig::default());
     let answer = queue.submit(request, Priority::Normal);
     drop(queue);
     let (answer, ()) = tokio::join!(answer, worker.run());
@@ -1739,7 +1763,7 @@ async fn run_agents(
     if matches!(mode, Mode::Team { .. }) {
         forge.show_accounts();
     }
-    let (queue, worker) = GpuQueue::new(OllamaClient::new(ollama), QueueConfig::default());
+    let (queue, worker) = GpuQueue::new(ollama_client(ollama), QueueConfig::default());
     let worker = worker.observe(observer);
     let work = async move {
         let crew = Crew {
