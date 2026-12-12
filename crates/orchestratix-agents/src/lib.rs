@@ -6,9 +6,12 @@
 //! journal du ticket.
 
 pub mod developer;
+pub mod godot_ci;
 mod guard;
 mod llm;
 pub mod reviewer;
+pub mod tester;
 
 pub use developer::{DeveloperConfig, DeveloperError, DeveloperOutcome, work_on_ticket};
 pub use reviewer::{ReviewOutcome, ReviewerConfig, ReviewerError, Verdict, review_ticket};
+pub use tester::{TestOutcome, TestVerdict, TesterConfig, TesterError, test_ticket};
