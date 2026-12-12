@@ -1342,14 +1342,6 @@ async fn unblock<E: orchestratix_core::Engine>(
             println!("Chef de projet : objectif {id} découpé. {}", plan.summary);
             print_tickets(store, &plan.tickets)?;
         }
-        Resolution::Abandoned { reason } => {
-            println!(
-                "Chef de projet : ticket {id} abandonné ({reason}) ; la campagne de vérification rouvrira une anomalie si une exigence n'est pas tenue."
-            );
-        }
-        Resolution::NeedsHugo { reason } => {
-            println!("Chef de projet : le ticket {id} attend votre décision ({reason}).");
-        }
     }
     Ok(r)
 }
@@ -1372,6 +1364,14 @@ async fn run_team<E: orchestratix_core::Engine>(
     let mut actions: HashMap<TicketId, usize> = HashMap::new();
     let mut skip: HashSet<TicketId> = HashSet::new();
     let mut started: HashSet<TicketId> = HashSet::new();
+    let done_count = |store: &Store| -> Result<usize> {
+        Ok(store
+            .tickets()?
+            .iter()
+            .filter(|t| t.status() == TicketStatus::Done)
+            .count())
+    };
+    let mut done_at_round_start = done_count(store)?;
     // Dépôts où il reste peut-être des branches ou des PR à ranger : tous au
     // démarrage, puis ceux où une action en a laissé.
     synchronize(&crew.forge.manager, store, depots, false).await;
@@ -1387,6 +1387,19 @@ async fn run_team<E: orchestratix_core::Engine>(
         }
         // Après chaque action, la main revient au chef de projet.
         let Some(step) = manager::next_step(store, &skip, &untidy)? else {
+            // Des tickets mis de côté et du travail fusionné depuis le début
+            // du tour : nouveau tour, ils sont repris (rien ne reste bloqué).
+            let done = done_count(store)?;
+            if !skip.is_empty() && done > done_at_round_start {
+                println!(
+                    "\nChef de projet : nouveau tour, je reprends les {} ticket(s) mis de côté.",
+                    skip.len()
+                );
+                skip.clear();
+                actions.clear();
+                done_at_round_start = done;
+                continue;
+            }
             break;
         };
         if let Some(id) = step.ticket() {
@@ -1514,14 +1527,15 @@ async fn run_team<E: orchestratix_core::Engine>(
     }
     synchronize(&crew.forge.manager, store, depots, false).await;
     tidy(&crew.forge.janitor, store, depots, false, false).await;
-    // Bloqués : ceux que le chef de projet reprendra lui-même, et ceux qui
-    // attendent vraiment Hugo.
-    let retry_later: HashSet<TicketId> = manager::blocked_tickets(store)?.into_iter().collect();
-    let (later, waiting): (Vec<Ticket>, Vec<Ticket>) = store
+    // Tickets bloqués ou mis de côté : repris à la prochaine séance, jamais
+    // laissés à Hugo.
+    let later: Vec<Ticket> = store
         .tickets()?
         .into_iter()
-        .filter(|t| t.status() == TicketStatus::Blocked)
-        .partition(|t| retry_later.contains(&t.id));
+        .filter(|t| {
+            !t.status().is_final() && (t.status() == TicketStatus::Blocked || skip.contains(&t.id))
+        })
+        .collect();
     let framing = orchestratix_agents::framing::framed_goals(store)?;
     for (id, phase) in &framing {
         use orchestratix_agents::framing::Phase;
@@ -1547,26 +1561,13 @@ async fn run_team<E: orchestratix_core::Engine>(
     }
     if !later.is_empty() {
         println!(
-            "\nTickets bloqués que le chef de projet reprendra à la prochaine séance (orchestratix equipe) :"
+            "\nTickets mis de côté pendant cette séance (aucun progrès au dernier tour), repris automatiquement à la prochaine (orchestratix equipe) :"
         );
         for t in &later {
             println!("  {} {}", t.id, t.title);
         }
     }
-    if !waiting.is_empty() {
-        println!(
-            "\nTickets qui attendent votre décision (relancer : orchestratix debloquer N --relancer, ou abandonner : orchestratix ticket abandonner N) :"
-        );
-        for t in &waiting {
-            let reason = store
-                .events(t.id)?
-                .last()
-                .map(|e| e.note.clone())
-                .unwrap_or_default();
-            println!("  {} {} — {reason}", t.id, t.title);
-        }
-    }
-    if later.is_empty() && waiting.is_empty() && framing.iter().all(|(_, p)| !p.waits_for_hugo()) {
+    if later.is_empty() && framing.iter().all(|(_, p)| !p.waits_for_hugo()) {
         println!("\nPlus rien à faire : tous les tickets sont terminés.");
     }
     Ok(())
@@ -2133,16 +2134,6 @@ async fn campaign<E: orchestratix_core::Engine>(
     }
     for a in &r.anomalies {
         println!("  Anomalie ouverte : {a} {}", store.ticket(*a)?.title);
-    }
-    if !r.needs_hugo.is_empty() {
-        println!(
-            "  À arbitrer par vous (trop d'anomalies) : {}",
-            r.needs_hugo
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
     }
     if r.waiting_ci {
         println!("  Tests en attente du verdict de la CI de la branche principale.");
