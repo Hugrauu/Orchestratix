@@ -57,7 +57,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -116,6 +116,14 @@ impl Store {
                 PRAGMA user_version = 1;
                 COMMIT;"
             ))?;
+        }
+        if version < 2 {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE tickets ADD COLUMN review_feedback TEXT;
+                PRAGMA user_version = 2;
+                COMMIT;",
+            )?;
         }
         Ok(Self { conn })
     }
@@ -183,7 +191,7 @@ impl Store {
             &format!(
                 "UPDATE tickets SET title = ?2, description = ?3, acceptance_criteria = ?4,
                     priority = ?5, assignee = ?6, parent = ?7, repository = ?8, branch = ?9,
-                    pull_request = ?10, updated_at = {NOW}
+                    pull_request = ?10, review_feedback = ?11, updated_at = {NOW}
                  WHERE id = ?1"
             ),
             params![
@@ -197,6 +205,7 @@ impl Store {
                 ticket.repository,
                 ticket.branch,
                 ticket.pull_request.map(|n| n as i64),
+                ticket.review_feedback,
             ],
         )?;
         if changed == 0 {
@@ -304,6 +313,7 @@ fn read_ticket(r: &Row<'_>) -> rusqlite::Result<Result<Ticket>> {
     t.branch = r.get("branch")?;
     t.pull_request = r.get::<_, Option<i64>>("pull_request")?.map(|n| n as u64);
     t.review_rejections = r.get("review_rejections")?;
+    t.review_feedback = r.get("review_feedback")?;
     Ok((|| {
         t.acceptance_criteria = serde_json::from_str(&criteria)
             .map_err(|e| StoreError::Corrupt(format!("critères du ticket {id} : {e}")))?;
@@ -441,12 +451,40 @@ mod tests {
         store.create_ticket(sample()).unwrap();
         low.branch = Some("orchestratix/ticket-1-1".into());
         low.pull_request = Some(7);
+        low.review_feedback = Some("Nommer les variables en français".into());
         store.update(&low).unwrap();
 
         let all = store.tickets().unwrap();
         assert_eq!(all[0].title, "Afficher le score"); // haute priorité d'abord
         assert_eq!(all[1].pull_request, Some(7));
         assert_eq!(all[1].branch.as_deref(), Some("orchestratix/ticket-1-1"));
+        assert_eq!(
+            all[1].review_feedback.as_deref(),
+            Some("Nommer les variables en français")
+        );
+    }
+
+    #[test]
+    fn upgrades_a_version_1_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '', acceptance_criteria TEXT NOT NULL DEFAULT '[]',
+                priority INTEGER NOT NULL, status TEXT NOT NULL, assignee INTEGER,
+                parent INTEGER, repository TEXT, branch TEXT, pull_request INTEGER,
+                review_rejections INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
+             CREATE TABLE ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL, at TEXT NOT NULL DEFAULT '', status TEXT,
+                note TEXT NOT NULL DEFAULT '');
+             INSERT INTO tickets (title, priority, status) VALUES ('Ancien', 1, 'new');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let t = store.ticket(TicketId(1)).unwrap();
+        assert_eq!(t.title, "Ancien");
+        assert_eq!(t.review_feedback, None);
     }
 
     #[test]

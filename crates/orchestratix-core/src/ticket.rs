@@ -170,6 +170,8 @@ pub struct Ticket {
     pub branch: Option<String>,
     /// Numéro de la pull request ouverte pour ce ticket.
     pub pull_request: Option<u64>,
+    /// Dernières demandes de changements du relecteur, à traiter par le développeur.
+    pub review_feedback: Option<String>,
     /// Nombre de renvois en revue, pour l'escalade après trois retours.
     pub review_rejections: u32,
     status: TicketStatus,
@@ -194,6 +196,7 @@ impl Ticket {
             repository: None,
             branch: None,
             pull_request: None,
+            review_feedback: None,
             review_rejections: 0,
             status: TicketStatus::New,
             history: vec![TicketStatus::New],
