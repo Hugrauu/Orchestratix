@@ -5,13 +5,16 @@
 //! avec des garde-fous techniques, puis agit sur la forge et note tout dans le
 //! journal du ticket.
 
+mod ci;
 pub mod developer;
 pub mod godot_ci;
 mod guard;
+pub mod integrator;
 mod llm;
 pub mod reviewer;
 pub mod tester;
 
 pub use developer::{DeveloperConfig, DeveloperError, DeveloperOutcome, work_on_ticket};
+pub use integrator::{IntegrationOutcome, IntegratorConfig, IntegratorError, integrate_ticket};
 pub use reviewer::{ReviewOutcome, ReviewerConfig, ReviewerError, Verdict, review_ticket};
 pub use tester::{TestOutcome, TestVerdict, TesterConfig, TesterError, test_ticket};
