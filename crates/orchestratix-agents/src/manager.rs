@@ -52,6 +52,12 @@ pub struct ManagerConfig {
     pub max_tickets: usize,
     /// Nombre de relances d'un même ticket avant de passer la main à Hugo.
     pub max_restarts: usize,
+    /// Nombre maximal de tours de questions à Hugo pendant le cadrage.
+    pub interview_rounds: u32,
+    /// Nombre maximal de questions par tour.
+    pub max_questions: usize,
+    /// Nombre maximal d'exigences écrites d'un coup.
+    pub max_requirements: usize,
 }
 
 impl Default for ManagerConfig {
@@ -65,6 +71,9 @@ impl Default for ManagerConfig {
             max_context_chars: 24_000,
             max_tickets: 8,
             max_restarts: 2,
+            interview_rounds: 3,
+            max_questions: 5,
+            max_requirements: 12,
         }
     }
 }
@@ -197,6 +206,11 @@ pub async fn plan_goal<E: Engine>(
             goal.status()
         )));
     }
+    if store.framing(id)? != orchestratix_store::Framing::Off {
+        return Err(ManagerError::NotReady(format!(
+            "l'objectif {id} passe par le cadrage (questions, exigences, versions)"
+        )));
+    }
     let repo = repo_of(&goal)?;
     info!(goal = %id, repo = %repo, "chef de projet : découpage");
 
@@ -216,6 +230,10 @@ pub async fn plan_goal<E: Engine>(
     };
 
     let tickets = create_tasks(store, &goal, &tasks, "Planifié par le chef de projet")?;
+    let requirements = store.ticket_requirements(id)?;
+    for t in &tickets {
+        store.link_ticket_requirements(*t, &requirements)?;
+    }
     store.transition(
         &mut goal,
         TicketStatus::InProgress,
@@ -267,6 +285,13 @@ async fn plan<E: Engine>(
         .collect();
 
     let mut prompt = format!("# Objectif {}\n\n{}\n\n", goal.id, goal.description);
+    if !goal.acceptance_criteria.is_empty() {
+        prompt.push_str("# Exigences à satisfaire\n\n");
+        for c in &goal.acceptance_criteria {
+            prompt.push_str(&format!("- {c}\n"));
+        }
+        prompt.push('\n');
+    }
     if !others.is_empty() {
         prompt.push_str("# Tickets déjà connus (ne les recrée pas)\n\n");
         for t in others.iter().take(40) {
@@ -602,6 +627,9 @@ pub enum Step {
     Tidy(String),
     /// Reprendre un ticket bloqué (chef de projet, avec le modèle).
     Unblock(TicketId),
+    /// Cadrer un objectif : questions à Hugo, exigences, versions (chef de
+    /// projet ; le contrôle de forme se fait sans modèle).
+    Frame(TicketId),
     /// Découper un objectif en tickets (chef de projet, avec le modèle).
     Plan(TicketId),
     /// Écrire les tests du ticket avant le code (testeur).
@@ -622,6 +650,7 @@ impl Step {
         match self {
             Step::Tidy(_) => None,
             Step::Unblock(id)
+            | Step::Frame(id)
             | Step::Plan(id)
             | Step::WriteTests(id)
             | Step::Develop(id)
@@ -637,6 +666,7 @@ impl fmt::Display for Step {
         match self {
             Step::Tidy(repo) => write!(f, "ménage du dépôt {repo}"),
             Step::Unblock(id) => write!(f, "ticket {id} bloqué, je le reprends"),
+            Step::Frame(id) => write!(f, "objectif {id} à cadrer"),
             Step::Plan(id) => write!(f, "objectif {id} à découper"),
             Step::WriteTests(id) => write!(f, "ticket {id} → testeur (tests d'abord)"),
             Step::Develop(id) => write!(f, "ticket {id} → développeur"),
@@ -667,7 +697,11 @@ pub fn step_of(ticket: &Ticket) -> Step {
 pub fn goals_to_plan(store: &Store) -> Result<Vec<TicketId>, StoreError> {
     let mut out = Vec::new();
     for t in store.tickets()? {
-        if t.goal && t.status() == TicketStatus::Planned && store.children(t.id)?.is_empty() {
+        if t.goal
+            && t.status() == TicketStatus::Planned
+            && store.children(t.id)?.is_empty()
+            && store.framing(t.id)? == orchestratix_store::Framing::Off
+        {
             out.push(t.id);
         }
     }
@@ -675,7 +709,8 @@ pub fn goals_to_plan(store: &Store) -> Result<Vec<TicketId>, StoreError> {
 }
 
 /// Décide de l'action suivante : ménage d'abord s'il reste des branches ou
-/// des PR à ranger, puis tickets bloqués, objectifs à découper, et enfin
+/// des PR à ranger, puis tickets bloqués, cadrage des objectifs (sauf ce qui
+/// attend Hugo), objectifs à découper, et enfin
 /// l'étape suivante du ticket le plus prioritaire (un ticket à la fois,
 /// jusqu'à sa fusion). `skip` écarte les tickets mis de côté pour la séance.
 pub fn next_step(
@@ -691,6 +726,14 @@ pub fn next_step(
         .find(|id| !skip.contains(id))
     {
         return Ok(Some(Step::Unblock(id)));
+    }
+    // Cadrage : seulement ce que le chef de projet peut faire sans Hugo ;
+    // l'équipe continue les autres tickets pendant qu'Hugo répond.
+    if let Some((id, _)) = crate::framing::framed_goals(store)?
+        .into_iter()
+        .find(|(id, phase)| !skip.contains(id) && !phase.waits_for_hugo())
+    {
+        return Ok(Some(Step::Frame(id)));
     }
     if let Some(id) = goals_to_plan(store)?
         .into_iter()

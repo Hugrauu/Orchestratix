@@ -39,6 +39,8 @@ pub struct SyncReport {
     pub closed_by_hand: Vec<TicketId>,
     /// Tickets Forgejo mis à jour (état, texte ou journal).
     pub updated: usize,
+    /// Questions du cadrage auxquelles Hugo a répondu dans Forgejo.
+    pub answers: Vec<orchestratix_store::QuestionId>,
 }
 
 /// Échec de la synchronisation.
@@ -97,6 +99,14 @@ pub async fn sync_repository(
             .await?;
         report.imported.push(id);
     }
+
+    // Réponses d'Hugo aux questions du cadrage, écrites en commentaire.
+    report.answers = crate::framing::import_answers(forge, store, repository)
+        .await
+        .map_err(|e| match e {
+            crate::framing::ImportError::Store(e) => SyncError::Store(e),
+            crate::framing::ImportError::Forge(e) => SyncError::Forge(e),
+        })?;
 
     // 2. Publication et mise à jour des tickets d'Orchestratix.
     let tickets: Vec<Ticket> = store

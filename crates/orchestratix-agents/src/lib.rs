@@ -8,6 +8,7 @@
 mod ci;
 pub mod developer;
 pub mod documents;
+pub mod framing;
 pub mod godot_ci;
 mod guard;
 pub mod integrator;
@@ -18,6 +19,8 @@ pub mod metrics;
 pub mod reviewer;
 pub mod sync;
 pub mod tester;
+#[cfg(test)]
+mod testing;
 
 pub use developer::{DeveloperConfig, DeveloperError, DeveloperOutcome, work_on_ticket};
 pub use integrator::{IntegrationOutcome, IntegratorConfig, IntegratorError, integrate_ticket};

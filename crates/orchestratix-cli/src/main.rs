@@ -146,10 +146,28 @@ enum Command {
         /// Priorité de l'objectif et de ses tickets.
         #[arg(short, long, value_enum, default_value_t = Priorite::Normale)]
         priorite: Priorite,
+        /// Découpe directement l'objectif en tâches, sans questions ni
+        /// cahier des charges.
+        #[arg(long)]
+        sans_cadrage: bool,
         #[command(flatten)]
         equipe: TeamArgs,
         #[command(flatten)]
         forge: ForgeArgs,
+    },
+    /// Liste les questions du chef de projet qui attendent votre réponse.
+    Questions {
+        /// Affiche aussi les questions déjà répondues.
+        #[arg(long)]
+        toutes: bool,
+    },
+    /// Répond à une question du chef de projet (vous pouvez aussi répondre
+    /// en commentaire du ticket Forgejo de l'objectif : « Q-3 : réponse »).
+    Repondre {
+        /// Question (Q-3 ou 3).
+        question: orchestratix_store::QuestionId,
+        /// Votre réponse.
+        reponse: String,
     },
     /// Fait reprendre un ticket bloqué par le chef de projet (relance ou
     /// redécoupage).
@@ -543,6 +561,28 @@ fn main() -> ExitCode {
         Command::Verification(cmd) => {
             open_store(cli.base).and_then(|mut store| exigences::verification(&mut store, cmd))
         }
+        Command::Questions { toutes } => {
+            open_store(cli.base).and_then(|store| questions(&store, toutes))
+        }
+        Command::Repondre { question, reponse } => open_store(cli.base).and_then(|mut store| {
+            let q = store.answer_question(question, &reponse)?;
+            store.add_note(q.ticket, &format!("Hugo a répondu à {} : {}", q.id, reponse.trim()))?;
+            println!("Réponse à {} enregistrée.", q.id);
+            let open = store
+                .questions(Some(q.ticket))?
+                .iter()
+                .filter(|q| q.answer.is_none())
+                .count();
+            if open == 0 {
+                println!(
+                    "Toutes les questions de l'objectif {} ont leur réponse : « orchestratix equipe » relance le chef de projet.",
+                    q.ticket
+                );
+            } else {
+                println!("Encore {open} question(s) sans réponse (orchestratix questions).");
+            }
+            Ok(())
+        }),
         Command::Matrice { depot } => {
             open_store(cli.base).and_then(|store| exigences::matrix(&store, &depot))
         }
@@ -589,6 +629,7 @@ fn main() -> ExitCode {
             texte,
             depot,
             priorite,
+            sans_cadrage,
             equipe,
             forge,
         } => {
@@ -608,13 +649,19 @@ fn main() -> ExitCode {
                             priorite.into(),
                         )?;
                         println!("Objectif {id} enregistré.");
+                        let mode = if sans_cadrage {
+                            Mode::Plan
+                        } else {
+                            store.set_framing(id, orchestratix_store::Framing::Interview)?;
+                            Mode::Frame
+                        };
                         runtime().block_on(run_agents(
                             &cli.ollama,
                             &forge,
                             &equipe,
                             &mut store,
                             id,
-                            Mode::Plan,
+                            mode,
                         ))
                     })
             }
@@ -937,6 +984,7 @@ enum Mode {
         merge: bool,
     },
     Plan,
+    Frame,
     Unblock,
     Team {
         limit: Option<usize>,
@@ -1002,6 +1050,7 @@ async fn run_agents(
             Mode::Test => test(&crew, store, id).await.map(|_| ()),
             Mode::Cycle { merge } => cycle(&crew, store, id, merge).await,
             Mode::Plan => plan(&crew, store, id).await,
+            Mode::Frame => frame(&crew, store, id).await.map(|_| ()),
             Mode::Unblock => unblock(&crew, store, id).await.map(|_| ()),
             Mode::Team { limit, depots } => run_team(&crew, store, limit, &depots).await,
         };
@@ -1189,7 +1238,7 @@ async fn run_team<E: orchestratix_core::Engine>(
             break;
         };
         if let Some(id) = step.ticket() {
-            let is_task = !matches!(step, Step::Plan(_) | Step::Unblock(_));
+            let is_task = !matches!(step, Step::Plan(_) | Step::Frame(_) | Step::Unblock(_));
             if is_task && !started.contains(&id) && limit.is_some_and(|l| started.len() >= l) {
                 println!("Limite de {} ticket(s) atteinte.", started.len());
                 break;
@@ -1225,6 +1274,7 @@ async fn run_team<E: orchestratix_core::Engine>(
             }
             Step::Unblock(id) => unblock(crew, store, *id).await.map(|_| ()),
             Step::Plan(id) => plan(crew, store, *id).await,
+            Step::Frame(id) => frame(crew, store, *id).await.map(|_| ()),
             Step::WriteTests(id) => write_tests(crew, store, *id).await,
             Step::Develop(id) => develop(crew, store, *id).await,
             Step::CheckCi(id) => test(crew, store, *id).await.map(|_| ()),
@@ -1288,8 +1338,24 @@ async fn run_team<E: orchestratix_core::Engine>(
         .into_iter()
         .filter(|t| t.status() == TicketStatus::Blocked)
         .collect();
-    if waiting.is_empty() {
+    let framing = orchestratix_agents::framing::framed_goals(store)?;
+    for (id, phase) in &framing {
+        use orchestratix_agents::framing::Phase;
+        match phase {
+            Phase::AwaitingAnswers(q) => println!(
+                "\nObjectif {id} : {} question(s) attendent votre réponse (orchestratix questions).",
+                q.len()
+            ),
+            Phase::AwaitingBaseline(r) => println!(
+                "\nObjectif {id} : {} exigence(s) attendent votre validation (orchestratix exigence liste, puis exigence valider).",
+                r.len()
+            ),
+            _ => {}
+        }
+    }
+    if waiting.is_empty() && framing.iter().all(|(_, p)| !p.waits_for_hugo()) {
         println!("\nPlus rien à faire : tous les tickets sont terminés.");
+    } else if waiting.is_empty() {
     } else {
         println!("\nTickets qui attendent votre décision :");
         for t in waiting {
@@ -1638,6 +1704,94 @@ async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
         Prepared::Pending(branch) => println!(
             "Une mise en place attend déjà d'être fusionnée (branche {branch}) : fusionnez sa pull request."
         ),
+    }
+    Ok(())
+}
+
+/// Fait avancer le cadrage d'un objectif d'une étape.
+async fn frame<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result<orchestratix_agents::framing::FramingOutcome> {
+    use orchestratix_agents::framing::{self, FramingOutcome};
+    // Le ticket Forgejo de l'objectif reçoit les questions : il doit exister.
+    synchronize(&crew.forge.manager, store, &[], false).await;
+    eprintln!(
+        "Le chef de projet ({}) cadre l'objectif {id}…",
+        crew.manager.model
+    );
+    let out = framing::frame(crew.queue, &crew.forge.manager, store, id, &crew.manager).await?;
+    println!("Chef de projet : objectif {id}, {out}.");
+    match &out {
+        FramingOutcome::Asked(questions) => {
+            for q in questions {
+                println!("  {} {}", q.id, q.text);
+            }
+            println!(
+                "Répondez avec « orchestratix repondre Q-… \"réponse\" » ou en commentaire du ticket Forgejo (« Q-… : réponse »)."
+            );
+        }
+        FramingOutcome::Written(ids) | FramingOutcome::Rewritten(ids) => {
+            for r in ids {
+                let r = store.requirement(*r)?;
+                println!(
+                    "  {} [{}] {} — critère : {}",
+                    r.id,
+                    r.version.as_deref().unwrap_or("?"),
+                    r.statement,
+                    r.criterion
+                );
+            }
+        }
+        FramingOutcome::Checked { rejected, .. } => {
+            for (r, reason) in rejected {
+                println!("  {r} à reprendre : {reason}");
+            }
+        }
+        FramingOutcome::Planned(tickets) => print_tickets(store, tickets)?,
+        FramingOutcome::Waiting(_) => {}
+    }
+    if matches!(
+        out,
+        FramingOutcome::Checked { .. } | FramingOutcome::Planned(_)
+    ) && let Some(repo) = store.ticket(id)?.repository
+    {
+        // Le cahier des charges publié suit chaque étape ; un échec
+        // (branche protégée…) n'arrête pas l'équipe.
+        if let Err(e) =
+            orchestratix_agents::documents::publish(&crew.forge.manager, store, &repo).await
+        {
+            eprintln!("Documents de {repo} non publiés : {e}");
+        }
+    }
+    synchronize(&crew.forge.manager, store, &[], false).await;
+    Ok(out)
+}
+
+fn questions(store: &Store, all: bool) -> Result {
+    let qs: Vec<_> = store
+        .questions(None)?
+        .into_iter()
+        .filter(|q| all || q.answer.is_none())
+        .collect();
+    if qs.is_empty() {
+        println!("Aucune question en attente.");
+        return Ok(());
+    }
+    let mut current = None;
+    for q in qs {
+        if current != Some(q.ticket) {
+            println!("Objectif {} : {}", q.ticket, store.ticket(q.ticket)?.title);
+            current = Some(q.ticket);
+        }
+        println!("  {} {}", q.id, q.text);
+        if let Some(a) = &q.answer {
+            println!("      → {a}");
+        }
+    }
+    if !all {
+        println!("\nRépondez avec : orchestratix repondre Q-… \"votre réponse\"");
     }
     Ok(())
 }
