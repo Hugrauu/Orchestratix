@@ -36,6 +36,7 @@ pub struct App {
     questions: Option<Vec<(Question, String)>>,
     team: Option<Child>,
     confirm_stop: bool,
+    office: crate::office::Office,
 }
 
 impl App {
@@ -68,6 +69,7 @@ impl App {
             questions: None,
             team: None,
             confirm_stop: false,
+            office: crate::office::Office::default(),
         }
     }
 
@@ -150,7 +152,7 @@ impl App {
                 };
                 ui.label(
                     RichText::new(format!(
-                        "{rendering} · 1 image/s · en pause si la fenêtre est cachée"
+                        "{rendering} · 1 image/s (12 quand un agent marche) · en pause si la fenêtre est cachée"
                     ))
                     .color(MUTED),
                 );
@@ -471,68 +473,14 @@ impl App {
         });
     }
 
-    fn office(&mut self, ui: &mut egui::Ui) {
-        // Vue provisoire par équipe ; l'open space isométrique la remplace.
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for team in Team::ALL {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(team.title())
-                        .strong()
-                        .color(style::team_color(team)),
-                );
-                let agents: Vec<_> = self
-                    .snap
-                    .agents
-                    .iter()
-                    .filter(|a| a.role.team() == team)
-                    .cloned()
-                    .collect();
-                // Cartes de 196 points : autant par ligne que la place permet.
-                let per_row = ((ui.available_width() + 8.0) / 204.0).floor().max(1.0) as usize;
-                for row in agents.chunks(per_row) {
-                    ui.horizontal(|ui| {
-                        for agent in row {
-                            self.agent_card(ui, agent);
-                        }
-                    });
-                }
-            }
-        });
-    }
-
-    fn agent_card(&mut self, ui: &mut egui::Ui, agent: &orchestratix_view::AgentView) {
-        let selected = agent.role == self.selected;
-        let (place, color) = match &agent.state {
-            AgentState::Busy(_) => ("au bureau", style::role_color(agent.role)),
-            AgentState::Waiting(_) => ("à la machine à café", MUTED),
-            AgentState::Free => ("libre", MUTED),
-        };
-        let response = egui::Frame::new()
-            .fill(CARD)
-            .stroke(egui::Stroke::new(
-                if selected { 2.0 } else { 1.0 },
-                if selected {
-                    style::role_color(agent.role)
-                } else {
-                    BORDER
-                },
-            ))
-            .corner_radius(8)
-            .inner_margin(8)
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(180.0);
-                    ui.label(RichText::new(agent.role.title()).strong());
-                    ui.label(RichText::new(place).color(color));
-                });
-            })
-            .response
-            .interact(egui::Sense::click());
-        if response.clicked() {
-            self.selected = agent.role;
+    /// Dessine l'open space ; vrai si un agent est en train de marcher.
+    fn office(&mut self, ui: &mut egui::Ui) -> bool {
+        let (clicked, moving) = self.office.show(ui, &self.snap, self.selected);
+        if let Some(role) = clicked {
+            self.selected = role;
             self.last_refresh = None;
         }
+        moving
     }
 
     fn questions_modal(&mut self, ctx: &egui::Context) {
@@ -659,7 +607,6 @@ impl eframe::App for App {
             self.refresh();
         }
         let ctx = ui.ctx().clone();
-        ctx.request_repaint_after(REFRESH);
 
         egui::Panel::top("titre").show(ui, |ui| self.top_bar(ui));
         egui::Panel::top("chiffres").show(ui, |ui| {
@@ -681,7 +628,19 @@ impl eframe::App for App {
         egui::Panel::right("fiche")
             .default_size(300.0)
             .show(ui, |ui| self.right_panel(ui));
-        egui::CentralPanel::default_margins().show(ui, |ui| self.office(ui));
+        let moving = egui::CentralPanel::no_frame()
+            .show(ui, |ui| {
+                ui.painter()
+                    .rect_filled(ui.max_rect(), 0.0, Color32::from_rgb(0x1e, 0x25, 0x30));
+                self.office(ui)
+            })
+            .inner;
+        // Une image par seconde ; environ 12 pendant qu'un agent marche.
+        ctx.request_repaint_after(if moving {
+            Duration::from_millis(80)
+        } else {
+            REFRESH
+        });
 
         self.questions_modal(&ctx);
         self.stop_modal(&ctx);
