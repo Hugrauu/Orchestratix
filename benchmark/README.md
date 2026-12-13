@@ -21,7 +21,7 @@ python3 benchmark/comparer-modeles.py qwen3.6:35b-a3b qwen3.6:35b-a3b@reflexion=
 
 Le code Python s'exécute avec `python3 -I` dans un dossier temporaire, en 30 s au plus. Les tests ratés sont nommés dans les détails, avec la valeur obtenue et la valeur attendue : on voit si le modèle se trompe vraiment ou s'il a lu l'énoncé autrement.
 
-Pour l'épreuve gdscript, le script cherche la commande `godot` (ou `godot4`) ; sinon, indiquez le binaire avec `GODOT=/chemin/vers/Godot_v4.x_linux.x86_64`.
+Pour l'épreuve gdscript, `./installer.sh` installe Godot et la commande `godot`, que le script trouve tout seul. Il cherche dans l'ordre : la variable `GODOT`, les commandes `godot` et `godot4`, puis `~/.local/share/godot/`.
 
 Chaque appel commence par un marqueur unique, pour qu'Ollama ne réutilise pas le prompt déjà lu à l'essai précédent : la vitesse de lecture reste honnête.
 

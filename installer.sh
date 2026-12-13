@@ -42,6 +42,11 @@ AVEC_OLLAMA=1
 AVEC_MODELE=1
 AVEC_FORGEJO=1
 AVEC_INTERFACE=1
+AVEC_GODOT=1
+# Godot local, pour le banc d'essai des modèles (benchmark/) et pour lancer
+# le jeu : même version que la CI des agents (tests-godot.yml).
+GODOT_VERSION=4.7.2
+GODOT_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/godot
 
 aide() {
     cat <<EOF
@@ -54,6 +59,7 @@ Usage : ./installer.sh [options]
   --sans-modele       ne pas télécharger le modèle
   --sans-forgejo      ne pas déployer Forgejo ni l'exécuteur de CI
   --sans-interface    ne pas installer la fenêtre orchestratix-bureau
+  --sans-godot        ne pas installer Godot $GODOT_VERSION dans ~/.local/bin/godot
   --aide              afficher cette aide
 EOF
 }
@@ -67,6 +73,7 @@ while [ $# -gt 0 ]; do
         --sans-modele) AVEC_MODELE=0 ;;
         --sans-forgejo) AVEC_FORGEJO=0 ;;
         --sans-interface) AVEC_INTERFACE=0 ;;
+        --sans-godot) AVEC_GODOT=0 ;;
         --aide|-h|--help) aide; exit 0 ;;
         *) echo "Option inconnue : $1" >&2; aide >&2; exit 2 ;;
     esac
@@ -108,7 +115,7 @@ fi
 
 # ---------------------------------------------------------------- Paquets
 etape "Paquets système"
-paquets=(curl ca-certificates git build-essential pkg-config openssl python3)
+paquets=(curl ca-certificates git build-essential pkg-config openssl python3 unzip)
 command -v docker >/dev/null || paquets+=(docker.io)
 docker compose version >/dev/null 2>&1 || paquets+=(docker-compose-v2)
 # La fenêtre : OpenGL (Mesa, dont llvmpipe pour le rendu CPU) et le clavier X11.
@@ -181,6 +188,35 @@ case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) export PATH="$BIN_DIR:$PATH" ;;
 esac
+
+# ---------------------------------------------------------------- Godot
+if [ "$AVEC_GODOT" = 1 ]; then
+    etape "Godot $GODOT_VERSION"
+    binaire=$GODOT_DIR/Godot_v${GODOT_VERSION}-stable_linux.x86_64
+    if [ -x "$binaire" ]; then
+        info "Déjà présent : $binaire"
+    else
+        info "Téléchargement de la version officielle (GitHub)…"
+        archive=$(mktemp --suffix=.zip)
+        curl -fsSL -o "$archive" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip" \
+            || echec "téléchargement de Godot impossible (relancez avec --sans-godot pour passer)."
+        mkdir -p "$GODOT_DIR"
+        unzip -oq "$archive" -d "$GODOT_DIR"
+        rm -f "$archive"
+        chmod +x "$binaire"
+        info "Installé : $binaire"
+    fi
+    # La commande « godot » pointe vers cette version, sauf si une autre
+    # installation (paquet, flatpak exporté…) l'occupe déjà.
+    if [ -L "$BIN_DIR/godot" ] || [ ! -e "$BIN_DIR/godot" ]; then
+        mkdir -p "$BIN_DIR"
+        ln -sfn "$binaire" "$BIN_DIR/godot"
+        info "Commande : $BIN_DIR/godot"
+    else
+        info "$BIN_DIR/godot existe déjà, laissé tel quel."
+    fi
+fi
 
 # ---------------------------------------------------------------- Ollama
 if [ "$AVEC_OLLAMA" = 1 ]; then
