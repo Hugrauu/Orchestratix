@@ -109,19 +109,7 @@ Tous les agents partagent par défaut **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`, li
 
 ### Comparer des modèles
 
-`scripts/comparer-modeles.py` fait passer à plusieurs modèles les mêmes épreuves, proches du travail des agents, avec la réflexion réglée comme Orchestratix :
-
-- **json** : découper un objectif de casse-briques en tickets, avec une réponse imposée par un schéma.
-- **code** : écrire deux fonctions Python, vérifiées par 16 tests cachés.
-- **relecture** : trouver un bug planté dans du GDScript, et approuver du code juste.
-- **vitesse** : lire un prompt d'environ 6 000 tokens, comme ceux des agents.
-
-Le script télécharge chaque modèle absent, puis le supprime après les épreuves (sauf avec `--garder`), pour ménager le SSD. Il note aussi le temps de chargement, les vitesses de lecture et d'écriture et la part sur la carte graphique. Le tableau final est écrit dans `~/.local/share/orchestratix/bancs/` (Markdown et JSON).
-
-```sh
-python3 scripts/comparer-modeles.py                       # Qwen3.6 Q4, Qwen3.6 Q5 (Unsloth), Qwen4
-python3 scripts/comparer-modeles.py qwen3.6:35b-a3b gpt-oss:20b --repetitions 3
-```
+Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
 
 ## Prérequis (installation à la main)
 
