@@ -9,9 +9,13 @@
 //! `orchestratix`, comme la fenêtre (voir [`orchestratix_view::command`]).
 //!
 //! Sécurité : un jeton (`ORCHESTRATIX_WEB_JETON`) ouvre la page une fois par
-//! appareil (`/entrer?jeton=…`), puis un cookie `SameSite=Strict` le garde ;
-//! un autre site ne peut donc pas envoyer d'ordre à la place d'Hugo. Pas de
-//! JavaScript, pas de ressource externe.
+//! appareil (`/entrer?jeton=…`, ou tapé dans le formulaire de la page
+//! d'accès), puis un cookie le garde un an. Le cookie est `SameSite=Lax` :
+//! `Strict` n'était pas envoyé quand la page avait été ouverte depuis une
+//! autre application (lecteur de QR code), même au rechargement. Un autre
+//! site ne peut toujours pas envoyer d'ordre à la place d'Hugo : `Lax` ne
+//! part pas avec un POST venu d'ailleurs, et l'en-tête `Origin` est vérifié.
+//! Pas de JavaScript, pas de ressource externe.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -134,7 +138,7 @@ fn router(state: AppState) -> Router {
         .route("/equipe/arreter", post(stop_team))
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
-        .route("/entrer", get(enter))
+        .route("/entrer", get(enter).post(enter_form))
         .merge(private)
         .with_state(state)
 }
@@ -160,7 +164,7 @@ fn cookie_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Une requête qui vient d'un autre site (en-tête `Origin` étranger) est
-/// refusée, en plus du cookie `SameSite=Strict`.
+/// refusée, en plus du cookie `SameSite=Lax`.
 fn same_origin(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
@@ -174,21 +178,36 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
     let headers = request.headers();
     let allowed = cookie_token(headers).is_some_and(|t| same_secret(t, &state.token));
     if !allowed {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Html(page(
-                "Accès refusé",
-                "<main><p>Ouvrez d'abord le lien d'entrée (avec le jeton) donné par le script \
-                 d'accès à distance.</p></main>",
-                None,
-            )),
-        )
-            .into_response();
+        return (StatusCode::UNAUTHORIZED, Html(login_page(None))).into_response();
     }
     if request.method() != axum::http::Method::GET && !same_origin(headers) {
         return (StatusCode::FORBIDDEN, "requête venue d'un autre site").into_response();
     }
     next.run(request).await
+}
+
+/// Page d'accès : le jeton se tape (ou se colle depuis le gestionnaire de
+/// mots de passe du téléphone), sans avoir besoin du QR code.
+fn login_page(error: Option<&str>) -> String {
+    let error = error
+        .map(|e| format!("<p class=\"ko\">{}</p>", escape(e)))
+        .unwrap_or_default();
+    page(
+        "Accès",
+        &format!(
+            "<main><h1>Orchestratix</h1><section>{error}\
+             <form method=\"post\" action=\"/entrer\">\
+             <input type=\"hidden\" name=\"username\" value=\"orchestratix\" autocomplete=\"username\">\
+             <label>Jeton d'accès<br><input type=\"password\" name=\"jeton\" required \
+             autocomplete=\"current-password\" autocapitalize=\"off\"></label><br>\
+             <button>Entrer</button></form>\
+             <p class=\"muted\">Le jeton est ORCHESTRATIX_WEB_JETON dans \
+             ~/.config/orchestratix/env sur le PC. Enregistrez-le dans le gestionnaire de \
+             mots de passe du téléphone : l'accès reste ensuite valable un an.</p>\
+             </section></main>"
+        ),
+        None,
+    )
 }
 
 #[derive(Deserialize)]
@@ -197,12 +216,25 @@ struct EnterQuery {
 }
 
 async fn enter(State(state): State<AppState>, Query(q): Query<EnterQuery>) -> Response {
-    if !same_secret(q.jeton.trim(), &state.token) {
+    let_in(&state, &q.jeton)
+}
+
+async fn enter_form(State(state): State<AppState>, Form(f): Form<EnterQuery>) -> Response {
+    let_in(&state, &f.jeton)
+}
+
+/// Pose le cookie si le jeton est le bon.
+fn let_in(state: &Shared, token: &str) -> Response {
+    if !same_secret(token.trim(), &state.token) {
         warn!("page web : jeton refusé");
-        return (StatusCode::FORBIDDEN, "jeton refusé").into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Html(login_page(Some("Jeton refusé."))),
+        )
+            .into_response();
     }
     let cookie = format!(
-        "{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000",
+        "{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000",
         state.token
     );
     let mut response = Redirect::to("/").into_response();
@@ -1133,7 +1165,7 @@ mod tests {
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         let cookie = r.headers()[header::SET_COOKIE].to_str().unwrap();
         assert!(cookie.starts_with("orchestratix=secret;"));
-        assert!(cookie.contains("SameSite=Strict") && cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Lax") && cookie.contains("HttpOnly"));
 
         let r = app.oneshot(request("GET", "/", true, "")).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
@@ -1159,6 +1191,37 @@ mod tests {
         // Avec « no-referrer », les navigateurs envoient « Origin: null » et
         // la page refusait ses propres formulaires.
         assert!(page("x", "", None).contains("content=\"same-origin\""));
+    }
+
+    #[tokio::test]
+    async fn the_token_can_be_typed_on_the_access_page() {
+        let dir = temp_dir();
+        let app = router(state(&dir));
+        let html = text(
+            app.clone()
+                .oneshot(request("GET", "/", false, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(html.contains("action=\"/entrer\"") && html.contains("type=\"password\""));
+        let r = app
+            .clone()
+            .oneshot(request("POST", "/entrer", false, "jeton=faux"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = app
+            .oneshot(request("POST", "/entrer", false, "jeton=+secret+"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(
+            r.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with("orchestratix=secret;")
+        );
     }
 
     #[tokio::test]
