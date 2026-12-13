@@ -26,11 +26,14 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use orchestratix_agents::metrics::{self, Metrics};
 use orchestratix_core::{Ticket, TicketStatus};
 use orchestratix_store::{CiVerdict, Question, Store};
 use orchestratix_view::command::{COMMANDS, Launcher, Run, interrupt, split_words};
-use orchestratix_view::{AgentState, Snapshot, ci_name};
+use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot, ci_name};
 use serde::Deserialize;
+
+use crate::update::{Progress, Updater};
 use tracing::{info, warn};
 
 /// Nom du cookie qui garde le jeton.
@@ -50,12 +53,16 @@ pub struct Config {
     pub base: PathBuf,
     /// Lance le programme `orchestratix`.
     pub launcher: Launcher,
+    /// Mise à jour à distance, si l'on sait où sont les sources.
+    pub updater: Option<Updater>,
 }
 
 struct Shared {
     token: String,
     base: PathBuf,
     launcher: Launcher,
+    updater: Option<Updater>,
+    sampler: Mutex<MachineSampler>,
     runs: Mutex<VecDeque<(u64, Run)>>,
     next_run: Mutex<u64>,
 }
@@ -66,10 +73,14 @@ type AppState = Arc<Shared>;
 /// pas monté au démarrage de la machine), réessaie toutes les 10 secondes.
 pub async fn serve(config: Config) {
     let address = config.address;
+    // Le disque surveillé est celui de la base.
+    let disk = config.base.parent().unwrap_or(&config.base).to_path_buf();
     let app = router(Arc::new(Shared {
         token: config.token,
         base: config.base,
         launcher: config.launcher,
+        updater: config.updater,
+        sampler: Mutex::new(MachineSampler::new(disk)),
         runs: Mutex::new(VecDeque::new()),
         next_run: Mutex::new(1),
     }));
@@ -90,7 +101,31 @@ pub async fn serve(config: Config) {
 
 fn router(state: AppState) -> Router {
     let private = Router::new()
-        .route("/", get(home))
+        .route("/", get(|State(s): State<AppState>| show(s, Tab::Home)))
+        .route(
+            "/equipe",
+            get(|State(s): State<AppState>| show(s, Tab::Team)),
+        )
+        .route(
+            "/tickets",
+            get(|State(s): State<AppState>| show(s, Tab::Tickets)),
+        )
+        .route(
+            "/metriques",
+            get(|State(s): State<AppState>| show(s, Tab::Metrics)),
+        )
+        .route(
+            "/journal",
+            get(|State(s): State<AppState>| show(s, Tab::Journal)),
+        )
+        .route(
+            "/commandes",
+            get(|State(s): State<AppState>| show(s, Tab::Commands)),
+        )
+        .route(
+            "/mise-a-jour",
+            get(|State(s): State<AppState>| show(s, Tab::Update)).post(start_update),
+        )
         .route("/commande", post(run_command))
         .route("/commande/{id}", get(show_run))
         .route("/repondre", post(answer))
@@ -143,8 +178,8 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
             StatusCode::UNAUTHORIZED,
             Html(page(
                 "Accès refusé",
-                "<p>Ouvrez d'abord le lien d'entrée (avec le jeton) donné par le script \
-                 d'accès à distance.</p>",
+                "<main><p>Ouvrez d'abord le lien d'entrée (avec le jeton) donné par le script \
+                 d'accès à distance.</p></main>",
                 None,
             )),
         )
@@ -179,15 +214,68 @@ async fn enter(State(state): State<AppState>, Query(q): Query<EnterQuery>) -> Re
 
 // ------------------------------------------------------------------ Lecture
 
-/// Ce que montre la page d'accueil, lu dans la base.
+/// Onglets de la page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Home,
+    Team,
+    Tickets,
+    Metrics,
+    Journal,
+    Commands,
+    Update,
+}
+
+impl Tab {
+    const ALL: [Tab; 7] = [
+        Tab::Home,
+        Tab::Team,
+        Tab::Tickets,
+        Tab::Metrics,
+        Tab::Journal,
+        Tab::Commands,
+        Tab::Update,
+    ];
+
+    fn path(self) -> &'static str {
+        match self {
+            Tab::Home => "/",
+            Tab::Team => "/equipe",
+            Tab::Tickets => "/tickets",
+            Tab::Metrics => "/metriques",
+            Tab::Journal => "/journal",
+            Tab::Commands => "/commandes",
+            Tab::Update => "/mise-a-jour",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Home => "Accueil",
+            Tab::Team => "Équipe",
+            Tab::Tickets => "Tickets",
+            Tab::Metrics => "Métriques",
+            Tab::Journal => "Journal",
+            Tab::Commands => "Commandes",
+            Tab::Update => "Mise à jour",
+        }
+    }
+}
+
+/// Ce que montrent les onglets, lu dans la base et sur la machine.
 struct Board {
     snapshot: Snapshot,
     questions: Vec<(Question, String)>,
     tickets: Vec<Ticket>,
+    metrics: Metrics,
+    machine: MachineStats,
+    repository: Option<String>,
+    runs: Vec<(u64, String, Option<bool>)>,
+    update: Option<(Progress, String)>,
 }
 
-fn load_board(base: &std::path::Path) -> Result<Board, String> {
-    let store = Store::open(base).map_err(|e| e.to_string())?;
+fn load_board(state: &Shared) -> Result<Board, String> {
+    let store = Store::open(&state.base).map_err(|e| e.to_string())?;
     let snapshot = Snapshot::load(&store).map_err(|e| e.to_string())?;
     let mut questions = Vec::new();
     for q in store.questions(None).map_err(|e| e.to_string())? {
@@ -202,38 +290,44 @@ fn load_board(base: &std::path::Path) -> Result<Board, String> {
         .into_iter()
         .filter(|t| !matches!(t.status(), TicketStatus::Done | TicketStatus::Abandoned))
         .collect();
-    Ok(Board {
-        snapshot,
-        questions,
-        tickets,
-    })
-}
-
-async fn home(State(state): State<AppState>) -> Response {
-    let base = state.base.clone();
-    let board = tokio::task::spawn_blocking(move || load_board(&base))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|b| b);
-    let runs: Vec<(u64, String, Option<bool>)> = state
+    let metrics = metrics::compute(&store).map_err(|e| e.to_string())?;
+    let machine = state
+        .sampler
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .sample();
+    let runs = state
         .runs
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .rev()
-        .take(5)
         .map(|(id, r)| (*id, r.line.clone(), r.outcome()))
         .collect();
+    Ok(Board {
+        snapshot,
+        questions,
+        tickets,
+        metrics,
+        machine,
+        repository: state.launcher().current_repository(),
+        runs,
+        update: state.updater.as_ref().map(|u| (u.progress(), u.log_text())),
+    })
+}
+
+async fn show(state: AppState, tab: Tab) -> Response {
+    let board = tokio::task::spawn_blocking(move || load_board(&state))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|b| b);
     match board {
-        Ok(board) => {
-            let repository = state.launcher().current_repository();
-            Html(render_home(&board, &runs, repository.as_deref())).into_response()
-        }
+        Ok(board) => Html(render_tab(tab, &board)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Html(page(
                 "Erreur",
-                &format!("<p>Base illisible : {}</p>", escape(&e)),
+                &format!("<main><p>Base illisible : {}</p></main>", escape(&e)),
                 None,
             )),
         )
@@ -281,7 +375,10 @@ fn error_page(message: &str) -> Response {
         StatusCode::BAD_REQUEST,
         Html(page(
             "Impossible",
-            &format!("<p>{}</p><p><a href=\"/\">Retour</a></p>", escape(message)),
+            &format!(
+                "<main><p class=\"ko\">{}</p><p><a href=\"/\">Retour</a></p></main>",
+                escape(message)
+            ),
             None,
         )),
     )
@@ -423,6 +520,19 @@ async fn stop_team(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn start_update(State(state): State<AppState>) -> Response {
+    let Some(updater) = &state.updater else {
+        return error_page("dossier des sources inconnu : relancez ./installer.sh sur le PC.");
+    };
+    match updater.start() {
+        Ok(()) => {
+            info!("page web : mise à jour lancée");
+            Redirect::to("/mise-a-jour").into_response()
+        }
+        Err(e) => error_page(&e),
+    }
+}
+
 async fn show_run(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
     let found = state
         .runs
@@ -475,7 +585,14 @@ button{background:#5b3fc4;border-color:#5b3fc4;cursor:pointer;margin-top:.4rem}\
 button.danger{background:#7a2b3a;border-color:#7a2b3a}\
 .q{border-left:3px solid #c9b8ff;padding-left:.7rem;margin:.8rem 0}\
 pre{white-space:pre-wrap;word-break:break-word;background:#0f0d16;padding:.7rem;border-radius:.4rem;font-size:.85rem}\
-.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}";
+.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}\
+nav{position:sticky;top:0;z-index:1;display:flex;flex-wrap:wrap;gap:.3rem;\
+background:#0f0d16;padding:.5rem;border-bottom:1px solid #2e2840}\
+nav a{padding:.45rem .7rem;border-radius:.4rem;text-decoration:none;color:#c9c2db}\
+nav a.on{background:#5b3fc4;color:#fff}\
+.badge{background:#e9d5ff;color:#2e1f4d;border-radius:1rem;padding:0 .4rem;font-size:.8rem;font-weight:bold}\
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .2rem;border-bottom:1px solid #2e2840;vertical-align:top}\
+th{font-weight:normal;color:#9a93ad;width:55%}";
 
 /// Page complète ; `refresh` : secondes avant rechargement automatique.
 fn page(title: &str, body: &str, refresh: Option<u32>) -> String {
@@ -487,7 +604,7 @@ fn page(title: &str, body: &str, refresh: Option<u32>) -> String {
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <meta name=\"referrer\" content=\"same-origin\">{refresh}\
          <title>{} · Orchestratix</title><style>{STYLE}</style></head>\
-         <body><main>{body}</main></body></html>",
+         <body>{body}</body></html>",
         escape(title)
     )
 }
@@ -500,17 +617,97 @@ fn verdict_class(v: CiVerdict) -> &'static str {
     }
 }
 
-fn render_home(
-    board: &Board,
-    runs: &[(u64, String, Option<bool>)],
-    repository: Option<&str>,
-) -> String {
-    let s = &board.snapshot;
-    let mut b = String::new();
-    let _ = write!(b, "<h1>Orchestratix</h1>");
+/// Barre des onglets ; le nombre de questions en attente s'affiche sur
+/// l'accueil.
+fn nav(current: Option<Tab>, questions: usize) -> String {
+    let mut b = String::from("<nav>");
+    for tab in Tab::ALL {
+        let class = if Some(tab) == current {
+            " class=\"on\""
+        } else {
+            ""
+        };
+        let badge = if tab == Tab::Home && questions > 0 {
+            format!(" <span class=\"badge\">{questions}</span>")
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            b,
+            "<a href=\"{}\"{class}>{}{badge}</a>",
+            tab.path(),
+            tab.label()
+        );
+    }
+    b.push_str("</nav>");
+    b
+}
 
-    // Questions d'abord : c'est ce qui attend Hugo.
-    if !board.questions.is_empty() {
+fn render_tab(tab: Tab, board: &Board) -> String {
+    let mut b = nav(Some(tab), board.questions.len());
+    b.push_str("<main>");
+    match tab {
+        Tab::Home => home_tab(&mut b, board),
+        Tab::Team => team_tab(&mut b, board),
+        Tab::Tickets => tickets_tab(&mut b, board),
+        Tab::Metrics => metrics_tab(&mut b, board),
+        Tab::Journal => journal_tab(&mut b, board),
+        Tab::Commands => commands_tab(&mut b, board),
+        Tab::Update => update_tab(&mut b, board),
+    }
+    let _ = write!(
+        b,
+        "<p class=\"muted\"><a href=\"{}\">Rafraîchir</a></p></main>",
+        tab.path()
+    );
+    // L'onglet de la mise à jour se recharge tant qu'elle tourne.
+    let refresh =
+        (tab == Tab::Update && matches!(board.update, Some((Progress::Running, _)))).then_some(3);
+    page(tab.label(), &b, refresh)
+}
+
+/// Équipe au travail ou arrêtée, avec le bouton qui va avec.
+fn team_banner(b: &mut String, board: &Board) {
+    let t = &board.snapshot.team;
+    let state = match (&t.running, &t.since) {
+        (true, Some(since)) => format!("<span class=\"ok\">au travail</span> depuis {since}"),
+        (true, None) => "<span class=\"ok\">au travail</span>".into(),
+        (false, _) => "<span class=\"muted\">arrêtée</span>".into(),
+    };
+    let _ = write!(b, "<div class=\"row\"><span>Équipe {state}</span>");
+    if t.running {
+        b.push_str(
+            "<form method=\"post\" action=\"/equipe/arreter\">\
+             <button class=\"danger\">Arrêter l'équipe</button></form>",
+        );
+    } else {
+        b.push_str(
+            "<form method=\"post\" action=\"/equipe/lancer\">\
+             <button>Lancer l'équipe</button></form>",
+        );
+    }
+    b.push_str("</div>");
+}
+
+fn home_tab(b: &mut String, board: &Board) {
+    let s = &board.snapshot;
+    b.push_str("<h1>Orchestratix</h1><section>");
+    team_banner(b, board);
+    let _ = write!(
+        b,
+        "<p class=\"muted\">Tâches : {} à faire, {} en cours, {} bloquée(s), {} terminée(s). \
+         Ordres en attente : {}.</p></section>",
+        s.tickets.todo,
+        s.tickets.in_progress,
+        s.tickets.blocked,
+        s.tickets.done,
+        s.orders.len()
+    );
+
+    // Les questions : c'est ce qui attend Hugo.
+    if board.questions.is_empty() {
+        b.push_str("<h2>Questions du chef de projet</h2><section><p class=\"muted\">Aucune question en attente.</p></section>");
+    } else {
         let _ = write!(
             b,
             "<h2>{} question(s) du chef de projet</h2><section>",
@@ -535,45 +732,38 @@ fn render_home(
         b.push_str("</section>");
     }
 
-    // Équipe.
-    let t = &s.team;
-    b.push_str("<h2>Équipe</h2><section>");
-    let state = match (&t.running, &t.since) {
-        (true, Some(since)) => format!("<span class=\"ok\">au travail</span> depuis {since}"),
-        (true, None) => "<span class=\"ok\">au travail</span>".into(),
-        (false, _) => "<span class=\"muted\">arrêtée</span>".into(),
-    };
-    let _ = write!(b, "<div class=\"row\"><span>Équipe {state}</span>");
-    if t.running {
-        b.push_str(
-            "<form method=\"post\" action=\"/equipe/arreter\">\
-             <button class=\"danger\">Arrêter l'équipe</button></form>",
-        );
+    if !s.feed.is_empty() {
+        b.push_str("<h2>Dernières nouvelles</h2><section><ul>");
+        feed_items(b, &s.feed[..s.feed.len().min(5)]);
+        b.push_str("</ul><p><a href=\"/journal\">Tout le journal</a></p></section>");
+    }
+}
+
+fn team_tab(b: &mut String, board: &Board) {
+    let t = &board.snapshot.team;
+    b.push_str("<h1>Équipe</h1><section>");
+    team_banner(b, board);
+    let gpu = if t.gpu_busy {
+        "le modèle génère"
     } else {
-        b.push_str(
-            "<form method=\"post\" action=\"/equipe/lancer\">\
-             <button>Lancer l'équipe</button></form>",
-        );
-    }
-    b.push_str("</div>");
-    let mut gpu = Vec::new();
-    if let Some(m) = &t.model {
-        gpu.push(format!("modèle {}", escape(m)));
-    }
-    if t.gpu_busy {
-        gpu.push("carte graphique occupée".into());
-    }
-    if t.gpu_waiting > 0 {
-        gpu.push(format!("{} appel(s) en attente", t.gpu_waiting));
-    }
-    if let Some(tps) = t.tokens_per_second {
-        gpu.push(format!("{tps:.1} tokens/s"));
-    }
-    if !gpu.is_empty() {
-        let _ = write!(b, "<p class=\"muted\">{}</p>", gpu.join(" · "));
-    }
-    b.push_str("<ul>");
-    for a in &s.agents {
+        "libre"
+    };
+    let model = t
+        .model
+        .as_deref()
+        .map(escape)
+        .unwrap_or_else(|| "aucun modèle utilisé".into());
+    let speed = t
+        .tokens_per_second
+        .map(|s| format!(" · {s:.1} tokens/s au dernier appel"))
+        .unwrap_or_default();
+    let _ = write!(
+        b,
+        "<p>Carte graphique : {gpu}, {} appel(s) en attente<br>\
+         <span class=\"muted\">{model}{speed}</span></p><ul>",
+        t.gpu_waiting
+    );
+    for a in &board.snapshot.agents {
         let class = match a.state {
             AgentState::Busy(_) => "ok",
             AgentState::Waiting(_) => "wait",
@@ -586,22 +776,22 @@ fn render_home(
             escape(&a.state.summary())
         );
     }
-    b.push_str("</ul>");
-    let _ = write!(
-        b,
-        "<p class=\"muted\">Tâches : {} à faire, {} en cours, {} bloquée(s), {} terminée(s). \
-         Exigences conformes : {}/{}.</p></section>",
-        s.tickets.todo,
-        s.tickets.in_progress,
-        s.tickets.blocked,
-        s.tickets.done,
-        s.requirements.compliant,
-        s.requirements.total
-    );
+    b.push_str("</ul></section><h2>Machine</h2><section>");
+    let _ = write!(b, "<p>{}</p>", escape(&board.machine.summary()));
+    if let Some(p) = &board.machine.power {
+        let _ = write!(
+            b,
+            "<p class=\"muted\">Électricité : {}</p>",
+            escape(&p.summary())
+        );
+    }
+    b.push_str("</section>");
+}
 
-    // Nouvel objectif ou ticket.
+fn tickets_tab(b: &mut String, board: &Board) {
+    let s = &board.snapshot;
     b.push_str(
-        "<h2>Nouvel objectif ou ticket</h2><section>\
+        "<h1>Tickets</h1><h2>Nouvel objectif ou ticket</h2><section>\
          <form method=\"post\" action=\"/nouveau\">\
          <div class=\"row\"><label><input type=\"radio\" name=\"genre\" value=\"objectif\" checked> \
          Objectif (le chef de projet le cadre et vous pose ses questions)</label>\
@@ -610,7 +800,7 @@ fn render_home(
          <textarea name=\"description\" rows=\"3\" placeholder=\"Détails (facultatif)\"></textarea>\
          <button>Créer</button></form>",
     );
-    match repository {
+    match &board.repository {
         Some(r) => {
             let _ = write!(b, "<p class=\"muted\">Dépôt courant : {}</p>", escape(r));
         }
@@ -620,46 +810,6 @@ fn render_home(
     }
     b.push_str("</section>");
 
-    // Donner un ordre.
-    b.push_str(
-        "<h2>Donner un ordre</h2><section>\
-         <form method=\"post\" action=\"/commande\">\
-         <input type=\"text\" name=\"ligne\" list=\"commandes\" required \
-         autocapitalize=\"off\" autocomplete=\"off\" placeholder=\"travailler 12, objectif &quot;…&quot;, metriques…\">\
-         <button>Envoyer</button><datalist id=\"commandes\">",
-    );
-    for (cmd, what) in COMMANDS {
-        let _ = write!(
-            b,
-            "<option value=\"{}\">{}</option>",
-            escape(cmd),
-            escape(what)
-        );
-    }
-    b.push_str(
-        "</datalist></form><p class=\"muted\">Mêmes commandes que dans le terminal, sans \
-         « orchestratix ». Si l'équipe travaille, une commande d'agent devient un ordre \
-         qui passe juste après l'étape en cours.</p>",
-    );
-    if !runs.is_empty() {
-        b.push_str("<ul>");
-        for (id, line, outcome) in runs {
-            let (class, label) = match outcome {
-                None => ("wait", "en cours"),
-                Some(true) => ("ok", "réussie"),
-                Some(false) => ("ko", "échouée"),
-            };
-            let _ = write!(
-                b,
-                "<li><a href=\"/commande/{id}\">{}</a> <span class=\"{class}\">{label}</span></li>",
-                escape(line)
-            );
-        }
-        b.push_str("</ul>");
-    }
-    b.push_str("</section>");
-
-    // Ordres en attente.
     if !s.orders.is_empty() {
         b.push_str("<h2>Ordres en attente</h2><section><ul>");
         for o in &s.orders {
@@ -674,9 +824,11 @@ fn render_home(
         b.push_str("</ul></section>");
     }
 
-    // Tickets ouverts.
-    if !board.tickets.is_empty() {
-        b.push_str("<h2>Tickets ouverts</h2><section><ul>");
+    b.push_str("<h2>Tickets ouverts</h2><section>");
+    if board.tickets.is_empty() {
+        b.push_str("<p class=\"muted\">Aucun ticket ouvert.</p>");
+    } else {
+        b.push_str("<ul>");
         for t in &board.tickets {
             let status = t.status();
             let class = match status {
@@ -697,10 +849,10 @@ fn render_home(
                 status.label()
             );
         }
-        b.push_str("</ul></section>");
+        b.push_str("</ul>");
     }
+    b.push_str("</section>");
 
-    // CI.
     if !s.ci.is_empty() {
         b.push_str("<h2>Intégration continue</h2><section><ul>");
         for r in &s.ci {
@@ -716,25 +868,172 @@ fn render_home(
         }
         b.push_str("</ul></section>");
     }
+}
 
-    // Journal.
-    if !s.feed.is_empty() {
-        b.push_str("<h2>Journal</h2><section><ul>");
-        for f in &s.feed {
+/// « 75 % (3/4) », ou « — » sans données.
+fn ratio((a, b): (usize, usize)) -> String {
+    match (a * 100 + b / 2).checked_div(b) {
+        Some(pct) => format!("{pct} % ({a}/{b})"),
+        None => "—".into(),
+    }
+}
+
+fn metrics_tab(b: &mut String, board: &Board) {
+    let m = &board.metrics;
+    let s = &board.snapshot;
+    let tickets = m
+        .by_status
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(st, n)| format!("{n} {}", st.label().to_lowercase()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let lead = m
+        .average_lead_time_secs
+        .map(metrics::human_duration)
+        .unwrap_or_else(|| "—".into());
+    let rows = [
+        ("Objectifs atteints", format!("{}/{}", m.goals.0, m.goals.1)),
+        (
+            "Tickets",
+            if tickets.is_empty() {
+                "—".into()
+            } else {
+                tickets
+            },
+        ),
+        ("Délai moyen d'un ticket", lead),
+        (
+            "Approuvés en 1re relecture",
+            ratio(m.first_review_approvals),
+        ),
+        ("Échecs de la CI", ratio(m.ci_failures)),
+        ("Tickets passés par Bloqué", m.blocked_once.to_string()),
+        (
+            "Interventions du chef de projet",
+            format!("{} relance(s), {} redécoupage(s)", m.restarts, m.splits),
+        ),
+        (
+            "Exigences conformes",
+            format!("{}/{}", s.requirements.compliant, s.requirements.total),
+        ),
+    ];
+    b.push_str("<h1>Métriques</h1><section><table>");
+    for (name, value) in rows {
+        let _ = write!(b, "<tr><th>{name}</th><td>{}</td></tr>", escape(&value));
+    }
+    b.push_str("</table></section><h2>Électricité (estimation)</h2><section><table>");
+    let kwh = |wh: Option<f64>| {
+        wh.map(orchestratix_view::machine::energy_label)
+            .unwrap_or_else(|| "—".into())
+    };
+    let _ = write!(
+        b,
+        "<tr><th>Séance en cours ou dernière</th><td>{}</td></tr>\
+         <tr><th>Total</th><td>{}</td></tr></table></section>",
+        kwh(s.team.energy_wh),
+        kwh(s.team.total_energy_wh)
+    );
+}
+
+fn feed_items(b: &mut String, feed: &[orchestratix_store::FeedItem]) {
+    for f in feed {
+        let _ = write!(
+            b,
+            "<li><span class=\"muted\">{} · {} {}</span><br>{}</li>",
+            escape(&f.time),
+            f.ticket,
+            escape(&f.title),
+            escape(&f.note)
+        );
+    }
+}
+
+fn journal_tab(b: &mut String, board: &Board) {
+    b.push_str("<h1>Journal</h1><section>");
+    if board.snapshot.feed.is_empty() {
+        b.push_str("<p class=\"muted\">Rien pour l'instant.</p>");
+    } else {
+        b.push_str("<ul>");
+        feed_items(b, &board.snapshot.feed);
+        b.push_str("</ul>");
+    }
+    b.push_str("</section>");
+}
+
+fn commands_tab(b: &mut String, board: &Board) {
+    b.push_str(
+        "<h1>Commandes</h1><section>\
+         <form method=\"post\" action=\"/commande\">\
+         <input type=\"text\" name=\"ligne\" list=\"commandes\" required \
+         autocapitalize=\"off\" autocomplete=\"off\" placeholder=\"travailler 12, metriques…\">\
+         <button>Envoyer</button><datalist id=\"commandes\">",
+    );
+    for (cmd, what) in COMMANDS {
+        let _ = write!(
+            b,
+            "<option value=\"{}\">{}</option>",
+            escape(cmd),
+            escape(what)
+        );
+    }
+    b.push_str(
+        "</datalist></form><p class=\"muted\">Mêmes commandes que dans le terminal, sans \
+         « orchestratix ». Si l'équipe travaille, une commande d'agent devient un ordre \
+         qui passe juste après l'étape en cours.</p></section>",
+    );
+    if !board.runs.is_empty() {
+        b.push_str("<h2>Dernières commandes</h2><section><ul>");
+        for (id, line, outcome) in &board.runs {
+            let (class, label) = match outcome {
+                None => ("wait", "en cours"),
+                Some(true) => ("ok", "réussie"),
+                Some(false) => ("ko", "échouée"),
+            };
             let _ = write!(
                 b,
-                "<li><span class=\"muted\">{} · {} {}</span><br>{}</li>",
-                escape(&f.time),
-                f.ticket,
-                escape(&f.title),
-                escape(&f.note)
+                "<li><a href=\"/commande/{id}\">{}</a> <span class=\"{class}\">{label}</span></li>",
+                escape(line)
             );
         }
         b.push_str("</ul></section>");
     }
+}
 
-    b.push_str("<p class=\"muted\"><a href=\"/\">Rafraîchir</a></p>");
-    page("Tableau de bord", &b, None)
+fn update_tab(b: &mut String, board: &Board) {
+    b.push_str("<h1>Mise à jour d'Orchestratix</h1><section>");
+    let Some((progress, log)) = &board.update else {
+        b.push_str(
+            "<p class=\"ko\">Dossier des sources inconnu : relancez ./installer.sh sur le PC.</p>\
+             </section>",
+        );
+        return;
+    };
+    if *progress != Progress::Running {
+        b.push_str(
+            "<form method=\"post\" action=\"/mise-a-jour\">\
+             <button>Mettre à jour</button></form>",
+        );
+    }
+    b.push_str(
+        "<p class=\"muted\">Récupère la dernière version (git pull sur main), recompile et \
+         redémarre ce service. L'équipe continue de travailler. Les paquets, Ollama et \
+         Forgejo restent à mettre à jour avec ./installer.sh sur le PC.</p></section>",
+    );
+    let (class, label) = match progress {
+        Progress::Never => ("muted", "aucune mise à jour lancée"),
+        Progress::Running => ("wait", "en cours… (la page se recharge seule)"),
+        Progress::Done => ("ok", "terminée"),
+        Progress::Failed => ("ko", "échouée"),
+    };
+    let _ = write!(
+        b,
+        "<h2>Dernière mise à jour</h2><section><p class=\"{class}\">{label}</p>"
+    );
+    if !log.is_empty() {
+        let _ = write!(b, "<pre>{}</pre>", escape(log));
+    }
+    b.push_str("</section>");
 }
 
 fn render_run(line: &str, outcome: Option<bool>, output: &[String]) -> String {
@@ -746,8 +1045,9 @@ fn render_run(line: &str, outcome: Option<bool>, output: &[String]) -> String {
     let skip = output.len().saturating_sub(SHOWN_LINES);
     let text: Vec<&str> = output[skip..].iter().map(String::as_str).collect();
     let body = format!(
-        "<p><a href=\"/\">← Tableau de bord</a></p><h1>{}</h1>\
-         <p class=\"{class}\">Commande {label}</p><pre>{}</pre>",
+        "{}<main><p><a href=\"/commandes\">← Commandes</a></p><h1>{}</h1>\
+         <p class=\"{class}\">Commande {label}</p><pre>{}</pre></main>",
+        nav(None, 0),
         escape(line),
         escape(&text.join("\n"))
     );
@@ -780,6 +1080,8 @@ mod tests {
             token: "secret".into(),
             base,
             launcher: Launcher::new("echo".into(), None),
+            updater: None,
+            sampler: Mutex::new(MachineSampler::new(dir.to_path_buf())),
             runs: Mutex::new(VecDeque::new()),
             next_run: Mutex::new(1),
         })
@@ -973,6 +1275,75 @@ mod tests {
         );
         assert!(new_line(&form("objectif", "  ", ""), None).is_err());
         assert!(new_line(&form("autre", "x", ""), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_update_page_needs_the_sources_folder() {
+        let dir = temp_dir();
+        let app = router(state(&dir));
+        let r = app
+            .clone()
+            .oneshot(request("POST", "/mise-a-jour", true, ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let html = text(
+            app.oneshot(request("GET", "/mise-a-jour", true, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(html.contains("Dossier des sources inconnu"));
+    }
+
+    fn board(update: Option<(Progress, String)>) -> Board {
+        Board {
+            snapshot: Snapshot::default(),
+            questions: Vec::new(),
+            tickets: Vec::new(),
+            metrics: Metrics::default(),
+            machine: MachineStats::default(),
+            repository: None,
+            runs: Vec::new(),
+            update,
+        }
+    }
+
+    #[test]
+    fn update_log_is_escaped_and_refreshed_while_running() {
+        let running = board(Some((Progress::Running, "==> <Compilation>".into())));
+        let html = render_tab(Tab::Update, &running);
+        assert!(html.contains("&lt;Compilation&gt;"));
+        assert!(html.contains("http-equiv=\"refresh\""));
+        assert!(!html.contains("action=\"/mise-a-jour\""));
+        let done = board(Some((Progress::Done, String::new())));
+        let html = render_tab(Tab::Update, &done);
+        assert!(!html.contains("http-equiv") && html.contains("Mettre à jour"));
+        assert!(render_tab(Tab::Update, &board(None)).contains("Dossier des sources inconnu"));
+    }
+
+    #[tokio::test]
+    async fn every_tab_opens_and_shows_the_tab_bar() {
+        let dir = temp_dir();
+        let app = router(state(&dir));
+        for tab in Tab::ALL {
+            let r = app
+                .clone()
+                .oneshot(request("GET", tab.path(), true, ""))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{}", tab.path());
+            let html = text(r).await;
+            assert!(html.contains(&format!("href=\"{}\" class=\"on\"", tab.path())));
+            assert!(Tab::ALL.iter().all(|t| html.contains(t.label())));
+        }
+        let html = text(
+            app.oneshot(request("GET", "/metriques", true, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(html.contains("Objectifs atteints") && html.contains("Échecs de la CI"));
     }
 
     #[test]

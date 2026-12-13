@@ -391,6 +391,8 @@ export ORCHESTRATIX_DEPOT=$UTILISATEUR/$DEPOT
 # la met sur l'adresse du VPN).
 export ORCHESTRATIX_WEB_ADRESSE=$WEB_ADRESSE
 export ORCHESTRATIX_WEB_JETON=$WEB_JETON
+# Sources d'Orchestratix (bouton « Mettre à jour » de la page web).
+export ORCHESTRATIX_SOURCES=$ROOT
 EOF
 for agent in "${AGENTS[@]}"; do
     suffixe=${agent#*:}

@@ -1242,7 +1242,7 @@ fn etat(path: &std::path::Path, follow: bool) -> Result {
 }
 
 fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::MachineStats) -> String {
-    use orchestratix_view::machine::{gigabytes, megabytes};
+    use orchestratix_view::machine::megabytes;
     use std::fmt::Write;
     let mut o = String::new();
     let t = &snap.team;
@@ -1269,33 +1269,7 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
         "File GPU : {gpu}, {} en attente ; {model}{speed}",
         t.gpu_waiting
     );
-    let pair = |u: Option<u64>, tot: Option<u64>| match (u, tot) {
-        (Some(u), Some(t)) => format!(
-            "{} / {}",
-            gigabytes(u).trim_end_matches(" Go"),
-            gigabytes(t)
-        ),
-        _ => "?".into(),
-    };
-    let pct = |p: Option<f32>| p.map(|p| format!("{p:.0} %")).unwrap_or_else(|| "?".into());
-    let mut line = format!(
-        "Machine : CPU {} · RAM {}",
-        pct(m.cpu_percent),
-        pair(m.ram_used, m.ram_total)
-    );
-    if let Some(g) = &m.gpu {
-        let temp = g
-            .temperature
-            .map(|c| format!(" · {c:.0} °C"))
-            .unwrap_or_default();
-        let _ = write!(
-            line,
-            " · GPU {} · VRAM {}{temp}",
-            pct(g.busy_percent),
-            pair(g.vram_used, g.vram_total)
-        );
-    }
-    let _ = write!(line, " · disque {}", pair(m.disk_used, m.disk_total));
+    let line = format!("Machine : {}", m.summary());
     let _ = writeln!(o, "{line}");
     let kwh = orchestratix_view::machine::energy_label;
     let mut energy = match &m.power {
