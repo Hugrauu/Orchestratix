@@ -485,7 +485,7 @@ fn page(title: &str, body: &str, refresh: Option<u32>) -> String {
     format!(
         "<!DOCTYPE html><html lang=\"fr\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <meta name=\"referrer\" content=\"no-referrer\">{refresh}\
+         <meta name=\"referrer\" content=\"same-origin\">{refresh}\
          <title>{} · Orchestratix</title><style>{STYLE}</style></head>\
          <body><main>{body}</main></body></html>",
         escape(title)
@@ -837,6 +837,26 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         let html = text(r).await;
         assert!(html.contains("Lancer l'équipe"));
+    }
+
+    #[tokio::test]
+    async fn the_page_itself_can_send_orders() {
+        let dir = temp_dir();
+        let app = router(state(&dir));
+        let mut r = request("POST", "/commande", true, "ligne=menage");
+        r.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://10.66.0.1:7878"),
+        );
+        let r = app.oneshot(r).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[test]
+    fn pages_keep_their_origin() {
+        // Avec « no-referrer », les navigateurs envoient « Origin: null » et
+        // la page refusait ses propres formulaires.
+        assert!(page("x", "", None).contains("content=\"same-origin\""));
     }
 
     #[tokio::test]
