@@ -1,0 +1,405 @@
+[
+  {
+    "modele": "qwen3.6:35b-a3b",
+    "variante": "qwen3.6:35b-a3b@reflexion=0",
+    "epreuves": {
+      "json": {
+        "note": 1.0,
+        "details": [
+          "5 tickets",
+          "5 tickets"
+        ]
+      },
+      "code": {
+        "note": 0.75,
+        "details": [
+          "12/16 tests",
+          "12/16 tests"
+        ]
+      },
+      "relecture": {
+        "note": 1.0,
+        "details": [
+          "bug trouvé, code juste approuvé",
+          "bug trouvé, code juste approuvé"
+        ]
+      },
+      "vitesse": {
+        "note": 1.0,
+        "details": [
+          "10702 tokens lus à 134/s",
+          "10702 tokens lus à 60047/s"
+        ]
+      }
+    },
+    "erreurs": [],
+    "taille": 22621314381,
+    "chargement_s": 20.95247736001329,
+    "reflexion": 0,
+    "memoire": 5783934725,
+    "vram": 5572195775,
+    "ecriture_tps": 23.09085852178991,
+    "lecture_tps": 266.69722894302396,
+    "tokens_ecrits": 3020,
+    "duree_s": 223.9058120510017,
+    "qualite": 0.9166666666666666
+  },
+  {
+    "modele": "qwen3.6:35b-a3b",
+    "variante": "qwen3.6:35b-a3b",
+    "epreuves": {
+      "json": {
+        "note": 1.0,
+        "details": [
+          "5 tickets",
+          "5 tickets"
+        ]
+      },
+      "code": {
+        "note": 0.75,
+        "details": [
+          "12/16 tests",
+          "12/16 tests"
+        ]
+      },
+      "relecture": {
+        "note": 1.0,
+        "details": [
+          "bug trouvé, code juste approuvé",
+          "bug trouvé, code juste approuvé"
+        ]
+      },
+      "vitesse": {
+        "note": 1.0,
+        "details": [
+          "10700 tokens lus à 137/s",
+          "10700 tokens lus à 60036/s"
+        ]
+      }
+    },
+    "erreurs": [],
+    "taille": 22621314381,
+    "chargement_s": 25.1186022519978,
+    "reflexion": 4096,
+    "memoire": 5800711941,
+    "vram": 5584778687,
+    "ecriture_tps": 24.00823707273517,
+    "lecture_tps": 273.63086367925183,
+    "tokens_ecrits": 24837,
+    "duree_s": 1132.6413453810092,
+    "qualite": 0.9166666666666666
+  },
+  {
+    "modele": "qwen3.6:35b-a3b",
+    "variante": "qwen3.6:35b-a3b@reflexion=8192",
+    "epreuves": {
+      "json": {
+        "note": 1.0,
+        "details": [
+          "5 tickets",
+          "6 tickets"
+        ]
+      },
+      "code": {
+        "note": 0.75,
+        "details": [
+          "12/16 tests",
+          "12/16 tests"
+        ]
+      },
+      "relecture": {
+        "note": 0.75,
+        "details": [
+          "bug trouvé, code juste approuvé",
+          "bug trouvé, code juste refusé"
+        ]
+      },
+      "vitesse": {
+        "note": 1.0,
+        "details": [
+          "10700 tokens lus à 136/s",
+          "10700 tokens lus à 62333/s"
+        ]
+      }
+    },
+    "erreurs": [],
+    "taille": 22621314381,
+    "chargement_s": 24.359764767999877,
+    "reflexion": 8192,
+    "memoire": 5670048886,
+    "vram": 5449921328,
+    "ecriture_tps": 23.953708100416513,
+    "lecture_tps": 271.5706057560024,
+    "tokens_ecrits": 25413,
+    "duree_s": 1158.7807840450114,
+    "qualite": 0.8333333333333334
+  },
+  {
+    "modele": "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q5_K_XL",
+    "variante": "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q5_K_XL",
+    "epreuves": {
+      "json": {
+        "note": 1.0,
+        "details": [
+          "5 tickets",
+          "5 tickets"
+        ]
+      },
+      "code": {
+        "note": 0.75,
+        "details": [
+          "12/16 tests",
+          "12/16 tests"
+        ]
+      },
+      "relecture": {
+        "note": 0.875,
+        "details": [
+          "refus mal motivé, code juste approuvé",
+          "bug trouvé, code juste approuvé"
+        ]
+      },
+      "vitesse": {
+        "note": 1.0,
+        "details": [
+          "10700 tokens lus à 113/s",
+          "10700 tokens lus à 58117/s"
+        ]
+      }
+    },
+    "erreurs": [],
+    "taille": 27495332411,
+    "chargement_s": 314.9386027599976,
+    "reflexion": 4096,
+    "memoire": 6171415016,
+    "vram": 5921937815,
+    "ecriture_tps": 10.151607447102716,
+    "lecture_tps": 226.31207625244883,
+    "tokens_ecrits": 24432,
+    "duree_s": 2545.6091377640114,
+    "qualite": 0.875
+  },
+  {
+    "modele": "qwen4:35b-a3b",
+    "variante": "qwen4:35b-a3b",
+    "epreuves": {
+      "json": {
+        "note": 1.0,
+        "details": [
+          "7 tickets",
+          "8 tickets"
+        ]
+      },
+      "code": {
+        "note": 0.75,
+        "details": [
+          "12/16 tests",
+          "12/16 tests"
+        ]
+      },
+      "relecture": {
+        "note": 0.875,
+        "details": [
+          "refus mal motivé, code juste approuvé",
+          "bug trouvé, code juste approuvé"
+        ]
+      },
+      "vitesse": {
+        "note": 1.0,
+        "details": [
+          "10712 tokens lus à 144/s",
+          "10712 tokens lus à 52289/s"
+        ]
+      }
+    },
+    "erreurs": [],
+    "taille": 36981025364,
+    "chargement_s": 30.78706103899458,
+    "reflexion": 4096,
+    "memoire": 19405241054,
+    "vram": 5271097178,
+    "ecriture_tps": 3.248387392250229,
+    "lecture_tps": 286.32747801837866,
+    "tokens_ecrits": 6914,
+    "duree_s": 2238.6115291549795,
+    "qualite": 0.875
+  },
+  {
+    "modele": "qwen4:35b-a3b",
+    "variante": "qwen4:35b-a3b@draft_num_predict=0",
+    "epreuves": {
+      "json": {
+        "note": 1.0,
+        "details": [
+          "6 tickets",
+          "7 tickets"
+        ]
+      },
+      "code": {
+        "note": 0.75,
+        "details": [
+          "12/16 tests",
+          "12/16 tests"
+        ]
+      },
+      "relecture": {
+        "note": 0.875,
+        "details": [
+          "bug trouvé, code juste approuvé",
+          "refus mal motivé, code juste approuvé"
+        ]
+      },
+      "vitesse": {
+        "note": 1.0,
+        "details": [
+          "10712 tokens lus à 160/s",
+          "10712 tokens lus à 58568/s"
+        ]
+      }
+    },
+    "erreurs": [],
+    "taille": 36981025364,
+    "chargement_s": 15.134017785996548,
+    "reflexion": 4096,
+    "memoire": 19586791502,
+    "vram": 5452658112,
+    "ecriture_tps": 15.334817064482404,
+    "lecture_tps": 319.34493505651807,
+    "tokens_ecrits": 7936,
+    "duree_s": 599.6011000090366,
+    "qualite": 0.875
+  },
+  {
+    "modele": "gpt-oss:20b",
+    "variante": "gpt-oss:20b",
+    "epreuves": {
+      "json": {
+        "note": 1.0,
+        "details": [
+          "6 tickets",
+          "6 tickets"
+        ]
+      },
+      "code": {
+        "note": 1.0,
+        "details": [
+          "16/16 tests",
+          "16/16 tests"
+        ]
+      },
+      "relecture": {
+        "note": 1.0,
+        "details": [
+          "bug trouvé, code juste approuvé",
+          "bug trouvé, code juste approuvé"
+        ]
+      },
+      "vitesse": {
+        "note": 1.0,
+        "details": [
+          "9805 tokens lus à 308/s",
+          "9805 tokens lus à 146944/s"
+        ]
+      }
+    },
+    "erreurs": [],
+    "taille": 13793441566,
+    "chargement_s": 15.953627448005136,
+    "reflexion": 4096,
+    "memoire": 7291975760,
+    "vram": 6087507967,
+    "ecriture_tps": 17.895630542380985,
+    "lecture_tps": 615.4611176868052,
+    "tokens_ecrits": 8963,
+    "duree_s": 544.4650870539917,
+    "qualite": 1.0
+  },
+  {
+    "modele": "qwen3-coder:30b",
+    "variante": "qwen3-coder:30b",
+    "epreuves": {
+      "json": {
+        "note": 1.0,
+        "details": [
+          "8 tickets",
+          "8 tickets"
+        ]
+      },
+      "code": {
+        "note": 1.0,
+        "details": [
+          "16/16 tests",
+          "16/16 tests"
+        ]
+      },
+      "relecture": {
+        "note": 1.0,
+        "details": [
+          "bug trouvé, code juste approuvé",
+          "bug trouvé, code juste approuvé"
+        ]
+      },
+      "vitesse": {
+        "note": 1.0,
+        "details": [
+          "10217 tokens lus à 165/s",
+          "10217 tokens lus à 131766/s"
+        ]
+      }
+    },
+    "erreurs": [],
+    "taille": 18556700761,
+    "chargement_s": 18.734745460009435,
+    "reflexion": 0,
+    "memoire": 6812032038,
+    "vram": 6602809670,
+    "ecriture_tps": 16.301057596101693,
+    "lecture_tps": 329.9341163517812,
+    "tokens_ecrits": 2665,
+    "duree_s": 238.1136764440016,
+    "qualite": 1.0
+  },
+  {
+    "modele": "glm-4.7-flash",
+    "variante": "glm-4.7-flash",
+    "epreuves": {
+      "json": {
+        "note": 1.0,
+        "details": [
+          "6 tickets",
+          "8 tickets"
+        ]
+      },
+      "code": {
+        "note": 1.0,
+        "details": [
+          "16/16 tests",
+          "16/16 tests"
+        ]
+      },
+      "relecture": {
+        "note": 0.5,
+        "details": [
+          "bug manqué, code juste approuvé",
+          "bug manqué, code juste approuvé"
+        ]
+      },
+      "vitesse": {
+        "note": 1.0,
+        "details": [
+          "9924 tokens lus à 131/s",
+          "9924 tokens lus à 104644/s"
+        ]
+      }
+    },
+    "erreurs": [],
+    "taille": null,
+    "chargement_s": 22.125497272005305,
+    "reflexion": 4096,
+    "ecriture_tps": 14.198272813163529,
+    "lecture_tps": 260.6931543065214,
+    "tokens_ecrits": 17754,
+    "duree_s": 1344.7114681489911,
+    "qualite": 0.8333333333333334
+  }
+]
