@@ -457,7 +457,13 @@ func _process(_delta: float) -> bool:
 
 
 def trouver_godot() -> str | None:
-    return os.environ.get("GODOT") or shutil.which("godot") or shutil.which("godot4")
+    """GODOT, puis la commande godot (posée par installer.sh), puis ~/.local/share/godot."""
+    trouve = os.environ.get("GODOT") or shutil.which("godot") or shutil.which("godot4")
+    if trouve:
+        return trouve
+    dossier = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "godot"
+    binaires = sorted(dossier.glob("Godot_v4*_linux.x86_64"))
+    return str(binaires[-1]) if binaires else None
 
 
 def epreuve_gdscript(o: Ollama, modele: str) -> tuple[float | None, str, dict]:
