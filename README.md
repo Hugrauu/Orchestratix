@@ -103,6 +103,7 @@ Le script vérifie et installe ce qui manque, puis déploie tout. On peut le rel
 
 1. Paquets système (`build-essential`, `git`, `curl`, `python3`, Docker et `docker compose`) ; vous êtes ajouté au groupe `docker`.
 2. Rust avec rustup, si `cargo` est absent, puis compilation et installation de `orchestratix` et de la fenêtre `orchestratix-bureau` dans `~/.local/bin`, avec l'entrée « Orchestratix » dans le menu des applications (icône et lanceur dans `~/.local/share`) et les bibliothèques OpenGL de Mesa dont elle a besoin.
+3. Godot 4.7.2 (version officielle, la même que la CI des agents) dans `~/.local/share/godot`, avec la commande `godot` dans `~/.local/bin` : elle sert au banc d'essai des modèles et à lancer le jeu.
 3. Ollama (script officiel, mis à jour s'il est plus ancien que la 0.30), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement de `qwen3.6:35b-a3b` (environ 24 Go, voir « Le modèle » plus bas).
 4. Forgejo 15 (version à support long) et son exécuteur de CI, dans Docker (`deploy/forgejo/compose.yml`), sur http://127.0.0.1:3000 uniquement.
 5. Un compte Forgejo par agent, en plus du vôtre (administrateur) : `developpeur`, `relecteur`, `testeur`, `integrateur`, `chef-de-projet` et `menage`, chacun avec son jeton et le droit d'écriture sur le dépôt. Dans Forgejo, on voit ainsi qui a fait quoi, et le relecteur peut vraiment approuver la PR du développeur. Les mots de passe sont dans `~/.config/orchestratix/forgejo-mots-de-passe`.
@@ -111,7 +112,7 @@ Le script vérifie et installe ce qui manque, puis déploie tout. On peut le rel
 
 Pour mettre à jour Orchestratix après un `git pull`, relancez `./installer.sh`, ou seulement `cargo install --locked --path crates/orchestratix-cli --root ~/.local` (et `--path crates/orchestratix-bureau` pour la fenêtre) : les commandes sont les copies de `~/.local/bin`, que `cargo build` ne remplace pas.
 
-Options : `--utilisateur NOM`, `--depot NOM`, `--modele NOM`, `--sans-ollama`, `--sans-modele`, `--sans-forgejo`, `--sans-interface` (voir `./installer.sh --aide`). Ensuite, dans un nouveau terminal :
+Options : `--utilisateur NOM`, `--depot NOM`, `--modele NOM`, `--sans-ollama`, `--sans-modele`, `--sans-forgejo`, `--sans-interface`, `--sans-godot` (voir `./installer.sh --aide`). Ensuite, dans un nouveau terminal :
 
 ```sh
 orchestratix objectif "Un pong à deux joueurs avec un score" --depot hugo/jeu
