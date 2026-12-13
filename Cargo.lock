@@ -2252,6 +2252,7 @@ name = "orchestratix-daemon"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "orchestratix-agents",
  "orchestratix-core",
  "orchestratix-store",
  "orchestratix-view",
