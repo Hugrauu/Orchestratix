@@ -156,6 +156,9 @@ info "$(cd "$ROOT" && cargo --version)"
 etape "Compilation d'Orchestratix"
 (cd "$ROOT" && cargo install --quiet --locked --path crates/orchestratix-cli --root "$HOME/.local")
 info "Installé : $ORCH"
+# Le service de fond : page web de pilotage (accès à distance).
+(cd "$ROOT" && cargo install --quiet --locked --path crates/orchestratix-daemon --root "$HOME/.local")
+info "Installé : $BIN_DIR/orchestratixd"
 # L'interface graphique (egui) : une fenêtre légère, à lancer quand on veut.
 if [ "$AVEC_INTERFACE" = 1 ]; then
     (cd "$ROOT" && cargo install --quiet --locked --path crates/orchestratix-bureau --root "$HOME/.local")
@@ -232,10 +235,14 @@ fi
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
 JETON=""
+WEB_JETON=""
+WEB_ADRESSE=127.0.0.1:7878
 declare -A JETONS=()
 if [ -f "$ENV_FILE" ]; then
     . "$ENV_FILE"
     JETON=${ORCHESTRATIX_FORGEJO_TOKEN:-}
+    WEB_JETON=${ORCHESTRATIX_WEB_JETON:-}
+    WEB_ADRESSE=${ORCHESTRATIX_WEB_ADRESSE:-$WEB_ADRESSE}
     for agent in "${AGENTS[@]}"; do
         variable=ORCHESTRATIX_FORGEJO_TOKEN_${agent#*:}
         JETONS[${agent#*:}]=${!variable:-}
@@ -367,6 +374,9 @@ fi
 
 # ---------------------------------------------------------------- Environnement
 etape "Variables d'environnement"
+if [ -z "$WEB_JETON" ]; then
+    WEB_JETON=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+fi
 umask 077
 cat >"$ENV_FILE" <<EOF
 # Réglages d'Orchestratix (écrit par installer.sh).
@@ -377,6 +387,10 @@ export ORCHESTRATIX_MODELE=$MODELE
 # Tokens de réflexion avant chaque réponse (0 : réponse directe, plus rapide).
 export ORCHESTRATIX_REFLEXION=${ORCHESTRATIX_REFLEXION:-4096}
 export ORCHESTRATIX_DEPOT=$UTILISATEUR/$DEPOT
+# Page web du service orchestratixd (deploy/acces-distant/wireguard.sh
+# la met sur l'adresse du VPN).
+export ORCHESTRATIX_WEB_ADRESSE=$WEB_ADRESSE
+export ORCHESTRATIX_WEB_JETON=$WEB_JETON
 EOF
 for agent in "${AGENTS[@]}"; do
     suffixe=${agent#*:}
@@ -387,6 +401,21 @@ ligne="[ -f \"$ENV_FILE\" ] && . \"$ENV_FILE\""
 grep -xF "$ligne" "$HOME/.bashrc" >/dev/null 2>/dev/null || printf '\n# Orchestratix\n%s\n' "$ligne" >>"$HOME/.bashrc"
 . "$ENV_FILE"
 info "$ENV_FILE (chargé par ~/.bashrc)"
+
+# ---------------------------------------------------------------- Service de fond
+etape "Service orchestratixd"
+UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+mkdir -p "$UNIT_DIR"
+sed "s#@BIN_DIR@#$BIN_DIR#g" "$ROOT/deploy/acces-distant/orchestratixd.service" \
+    >"$UNIT_DIR/orchestratixd.service"
+if systemctl --user daemon-reload 2>/dev/null; then
+    systemctl --user enable --quiet orchestratixd.service
+    systemctl --user restart orchestratixd.service \
+        || attention "orchestratixd ne démarre pas : journalctl --user -u orchestratixd"
+    info "Service actif ; page web sur http://$WEB_ADRESSE"
+else
+    attention "systemd utilisateur indisponible : lancez orchestratixd à la main."
+fi
 
 # ---------------------------------------------------------------- Workflow de tests
 if [ "$AVEC_FORGEJO" = 1 ]; then
@@ -409,6 +438,7 @@ cat <<EOF
     Dépôt        $FORGEJO_URL/$UTILISATEUR/$DEPOT
     Commande     $ORCH
     Interface    menu des applications › Orchestratix (ou orchestratix-bureau)
+    Téléphone    deploy/acces-distant/wireguard.sh --hote ADRESSE_DE_LA_BOX
 
     Ouvrez un nouveau terminal, puis par exemple :
       orchestratix modeles

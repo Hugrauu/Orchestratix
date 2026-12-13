@@ -1,8 +1,8 @@
 //! `orchestratix` : la ligne de commande d'Orchestratix.
 //!
-//! Elle parlera au service de fond par son API locale. En attendant, les
-//! commandes qui touchent aux modèles parlent directement à Ollama, en passant
-//! par la même file d'attente GPU que le service.
+//! Elle travaille directement sur la base et parle à Ollama et à Forgejo ;
+//! la fenêtre et la page web du service de fond passent par elle pour toute
+//! action.
 
 mod exigences;
 

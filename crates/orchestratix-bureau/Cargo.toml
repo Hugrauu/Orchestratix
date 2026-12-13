@@ -19,7 +19,6 @@ orchestratix-store.workspace = true
 orchestratix-view.workspace = true
 # Rendu OpenGL (glow) : léger, et Mesa sait le faire sur le processeur.
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
-rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

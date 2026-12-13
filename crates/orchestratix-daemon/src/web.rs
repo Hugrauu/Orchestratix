@@ -1,0 +1,972 @@
+//! Page web du démon : piloter Orchestratix depuis le téléphone.
+//!
+//! La page est faite pour être ouverte à travers le VPN WireGuard (voir
+//! `deploy/acces-distant/`) : elle n'écoute que sur l'adresse donnée par
+//! `ORCHESTRATIX_WEB_ADRESSE` (par défaut `127.0.0.1:7878`).
+//!
+//! Elle ne refait aucune règle : l'état vient de la base (le même
+//! [`Snapshot`] que la fenêtre), et chaque bouton lance le programme
+//! `orchestratix`, comme la fenêtre (voir [`orchestratix_view::command`]).
+//!
+//! Sécurité : un jeton (`ORCHESTRATIX_WEB_JETON`) ouvre la page une fois par
+//! appareil (`/entrer?jeton=…`), puis un cookie `SameSite=Strict` le garde ;
+//! un autre site ne peut donc pas envoyer d'ordre à la place d'Hugo. Pas de
+//! JavaScript, pas de ressource externe.
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Form, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use orchestratix_core::{Ticket, TicketStatus};
+use orchestratix_store::{CiVerdict, Question, Store};
+use orchestratix_view::command::{COMMANDS, Launcher, Run, interrupt, split_words};
+use orchestratix_view::{AgentState, Snapshot, ci_name};
+use serde::Deserialize;
+use tracing::{info, warn};
+
+/// Nom du cookie qui garde le jeton.
+const COOKIE: &str = "orchestratix";
+/// Commandes gardées en mémoire (avec leur sortie).
+const KEPT_RUNS: usize = 20;
+/// Lignes de sortie affichées par commande.
+const SHOWN_LINES: usize = 300;
+
+/// Réglages de la page web.
+pub struct Config {
+    /// Adresse d'écoute (celle du PC dans le VPN, par exemple 10.66.0.1:7878).
+    pub address: SocketAddr,
+    /// Jeton d'entrée.
+    pub token: String,
+    /// Base d'Orchestratix.
+    pub base: PathBuf,
+    /// Lance le programme `orchestratix`.
+    pub launcher: Launcher,
+}
+
+struct Shared {
+    token: String,
+    base: PathBuf,
+    launcher: Launcher,
+    runs: Mutex<VecDeque<(u64, Run)>>,
+    next_run: Mutex<u64>,
+}
+
+type AppState = Arc<Shared>;
+
+/// Écoute et sert la page. Si l'adresse n'existe pas encore (le VPN n'est
+/// pas monté au démarrage de la machine), réessaie toutes les 10 secondes.
+pub async fn serve(config: Config) {
+    let address = config.address;
+    let app = router(Arc::new(Shared {
+        token: config.token,
+        base: config.base,
+        launcher: config.launcher,
+        runs: Mutex::new(VecDeque::new()),
+        next_run: Mutex::new(1),
+    }));
+    let listener = loop {
+        match tokio::net::TcpListener::bind(address).await {
+            Ok(l) => break l,
+            Err(e) => {
+                warn!(%address, "page web : écoute impossible ({e}), nouvel essai dans 10 s");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
+    };
+    info!(%address, "page web prête");
+    if let Err(e) = axum::serve(listener, app).await {
+        warn!("page web arrêtée : {e}");
+    }
+}
+
+fn router(state: AppState) -> Router {
+    let private = Router::new()
+        .route("/", get(home))
+        .route("/commande", post(run_command))
+        .route("/commande/{id}", get(show_run))
+        .route("/repondre", post(answer))
+        .route("/nouveau", post(create))
+        .route("/equipe/lancer", post(start_team))
+        .route("/equipe/arreter", post(stop_team))
+        .route_layer(middleware::from_fn_with_state(state.clone(), guard));
+    Router::new()
+        .route("/entrer", get(enter))
+        .merge(private)
+        .with_state(state)
+}
+
+// ------------------------------------------------------------------ Accès
+
+/// Compare sans s'arrêter au premier caractère différent.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+/// Une requête qui vient d'un autre site (en-tête `Origin` étranger) est
+/// refusée, en plus du cookie `SameSite=Strict`.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let origin_host = origin.split_once("://").map(|(_, h)| h);
+    host.is_some() && origin_host == host
+}
+
+async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let allowed = cookie_token(headers).is_some_and(|t| same_secret(t, &state.token));
+    if !allowed {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(page(
+                "Accès refusé",
+                "<p>Ouvrez d'abord le lien d'entrée (avec le jeton) donné par le script \
+                 d'accès à distance.</p>",
+                None,
+            )),
+        )
+            .into_response();
+    }
+    if request.method() != axum::http::Method::GET && !same_origin(headers) {
+        return (StatusCode::FORBIDDEN, "requête venue d'un autre site").into_response();
+    }
+    next.run(request).await
+}
+
+#[derive(Deserialize)]
+struct EnterQuery {
+    jeton: String,
+}
+
+async fn enter(State(state): State<AppState>, Query(q): Query<EnterQuery>) -> Response {
+    if !same_secret(q.jeton.trim(), &state.token) {
+        warn!("page web : jeton refusé");
+        return (StatusCode::FORBIDDEN, "jeton refusé").into_response();
+    }
+    let cookie = format!(
+        "{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000",
+        state.token
+    );
+    let mut response = Redirect::to("/").into_response();
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    response
+}
+
+// ------------------------------------------------------------------ Lecture
+
+/// Ce que montre la page d'accueil, lu dans la base.
+struct Board {
+    snapshot: Snapshot,
+    questions: Vec<(Question, String)>,
+    tickets: Vec<Ticket>,
+}
+
+fn load_board(base: &std::path::Path) -> Result<Board, String> {
+    let store = Store::open(base).map_err(|e| e.to_string())?;
+    let snapshot = Snapshot::load(&store).map_err(|e| e.to_string())?;
+    let mut questions = Vec::new();
+    for q in store.questions(None).map_err(|e| e.to_string())? {
+        if q.answer.is_none() {
+            let goal = store.ticket(q.ticket).map(|t| t.title).unwrap_or_default();
+            questions.push((q, goal));
+        }
+    }
+    let tickets = store
+        .tickets()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|t| !matches!(t.status(), TicketStatus::Done | TicketStatus::Abandoned))
+        .collect();
+    Ok(Board {
+        snapshot,
+        questions,
+        tickets,
+    })
+}
+
+async fn home(State(state): State<AppState>) -> Response {
+    let base = state.base.clone();
+    let board = tokio::task::spawn_blocking(move || load_board(&base))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|b| b);
+    let runs: Vec<(u64, String, Option<bool>)> = state
+        .runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .rev()
+        .take(5)
+        .map(|(id, r)| (*id, r.line.clone(), r.outcome()))
+        .collect();
+    match board {
+        Ok(board) => {
+            let repository = state.launcher().current_repository();
+            Html(render_home(&board, &runs, repository.as_deref())).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Html(page(
+                "Erreur",
+                &format!("<p>Base illisible : {}</p>", escape(&e)),
+                None,
+            )),
+        )
+            .into_response(),
+    }
+}
+
+// ------------------------------------------------------------------ Actions
+
+impl Shared {
+    /// Le lanceur, avec les réglages relus (`depot choisir` change le dépôt
+    /// courant dans le fichier).
+    fn launcher(&self) -> Launcher {
+        let mut launcher = self.launcher.clone();
+        launcher.reload_settings();
+        launcher
+    }
+
+    fn launch(&self, label: &str, lines: &[String]) -> Result<u64, String> {
+        let run = self.launcher().run_all(label, lines, || {})?;
+        let id = {
+            let mut next = self
+                .next_run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = *next;
+            *next += 1;
+            id
+        };
+        let mut runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runs.push_back((id, run));
+        while runs.len() > KEPT_RUNS {
+            runs.pop_front();
+        }
+        info!(id, commande = label, "page web : commande lancée");
+        Ok(id)
+    }
+}
+
+fn error_page(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(page(
+            "Impossible",
+            &format!("<p>{}</p><p><a href=\"/\">Retour</a></p>", escape(message)),
+            None,
+        )),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct CommandForm {
+    ligne: String,
+}
+
+async fn run_command(State(state): State<AppState>, Form(f): Form<CommandForm>) -> Response {
+    let line = f.ligne.trim();
+    // Même règle que la fenêtre : l'équipe a ses propres boutons.
+    if split_words(line).is_ok_and(|w| w.first().is_some_and(|w| w == "equipe")) {
+        return error_page("pour l'équipe, utilisez les boutons « Lancer » et « Arrêter ».");
+    }
+    match state.launch(line, &[line.to_string()]) {
+        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
+        Err(e) => error_page(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AnswerForm {
+    question: String,
+    reponse: String,
+}
+
+/// Mot entre guillemets pour [`split_words`], guillemets et antislashs
+/// protégés.
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Ligne de commande `repondre`.
+fn answer_line(question: &str, answer: &str) -> String {
+    format!(
+        "repondre {} {}",
+        quote(question.trim()),
+        quote(answer.trim())
+    )
+}
+
+#[derive(Deserialize)]
+struct NewForm {
+    /// « objectif » ou « ticket ».
+    genre: String,
+    titre: String,
+    #[serde(default)]
+    description: String,
+}
+
+/// Ligne de commande d'un nouvel objectif (cadré par le chef de projet) ou
+/// d'un nouveau ticket, sur le dépôt courant.
+fn new_line(form: &NewForm, repository: Option<&str>) -> Result<String, String> {
+    let title = form.titre.trim();
+    if title.is_empty() {
+        return Err("le titre est vide.".into());
+    }
+    let description = form.description.trim();
+    match form.genre.as_str() {
+        "objectif" => {
+            let text = if description.is_empty() {
+                title.to_string()
+            } else {
+                format!("{title}\n\n{description}")
+            };
+            Ok(format!("objectif {}", quote(&text)))
+        }
+        "ticket" => {
+            let repository = repository
+                .ok_or("pas de dépôt courant : « depot choisir proprietaire/nom » d'abord.")?;
+            Ok(format!(
+                "ticket creer {} --depot {} --description {}",
+                quote(title),
+                quote(repository),
+                quote(description)
+            ))
+        }
+        other => Err(format!("genre inconnu : {other}")),
+    }
+}
+
+async fn create(State(state): State<AppState>, Form(f): Form<NewForm>) -> Response {
+    let launcher = state.launcher();
+    let line = match new_line(&f, launcher.current_repository().as_deref()) {
+        Ok(l) => l,
+        Err(e) => return error_page(&e),
+    };
+    let label = format!("{} : {}", f.genre, f.titre.trim());
+    match state.launch(&label, &[line]) {
+        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
+        Err(e) => error_page(&e),
+    }
+}
+
+async fn answer(State(state): State<AppState>, Form(f): Form<AnswerForm>) -> Response {
+    if f.reponse.trim().is_empty() {
+        return error_page("la réponse est vide.");
+    }
+    let label = format!("repondre {}", f.question.trim());
+    match state.launch(&label, &[answer_line(&f.question, &f.reponse)]) {
+        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
+        Err(e) => error_page(&e),
+    }
+}
+
+async fn start_team(State(state): State<AppState>) -> Response {
+    let log = state.base.with_file_name("equipe.log");
+    match state.launcher().start_team(&log) {
+        Ok(mut child) => {
+            info!(pid = child.id(), "page web : équipe lancée");
+            // Le démon attend la fin de l'équipe pour ne pas laisser de zombie.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Redirect::to("/").into_response()
+        }
+        Err(e) => error_page(&e),
+    }
+}
+
+async fn stop_team(State(state): State<AppState>) -> Response {
+    let pid = Store::open(&state.base)
+        .and_then(|s| s.team_status())
+        .ok()
+        .and_then(|s| s.pid)
+        .filter(|pid| orchestratix_view::machine::process_alive(*pid));
+    let Some(pid) = pid else {
+        return error_page("l'équipe ne travaille pas.");
+    };
+    match interrupt(pid) {
+        Ok(()) => {
+            info!(pid, "page web : arrêt de l'équipe demandé");
+            Redirect::to("/").into_response()
+        }
+        Err(e) => error_page(&e),
+    }
+}
+
+async fn show_run(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
+    let found = state
+        .runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(n, _)| *n == id)
+        .map(|(_, r)| {
+            let output = r
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            (r.line.clone(), r.outcome(), output)
+        });
+    match found {
+        Some((line, outcome, output)) => Html(render_run(&line, outcome, &output)).into_response(),
+        None => error_page("cette commande n'est plus en mémoire."),
+    }
+}
+
+// ------------------------------------------------------------------ Rendu
+
+/// Échappe le texte pour le HTML.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+const STYLE: &str = "\
+body{font-family:system-ui,sans-serif;margin:0;background:#16131f;color:#ece9f5;line-height:1.4}\
+main{max-width:46rem;margin:auto;padding:1rem}\
+h1{font-size:1.3rem;margin:.2rem 0 1rem}h2{font-size:1.05rem;margin:1.6rem 0 .5rem;color:#c9b8ff}\
+section{background:#221d30;border-radius:.6rem;padding:.8rem 1rem;margin-bottom:1rem}\
+a{color:#b9a4ff}.muted{color:#9a93ad}.ok{color:#7fd48a}.ko{color:#ff8a8a}.wait{color:#f2c46d}\
+ul{padding-left:1.1rem;margin:.3rem 0}li{margin:.25rem 0}\
+input,textarea,button{font:inherit;border-radius:.4rem;border:1px solid #4a4160;background:#16131f;color:inherit;padding:.5rem}\
+textarea,input[type=text]{width:100%;box-sizing:border-box}\
+button{background:#5b3fc4;border-color:#5b3fc4;cursor:pointer;margin-top:.4rem}\
+button.danger{background:#7a2b3a;border-color:#7a2b3a}\
+.q{border-left:3px solid #c9b8ff;padding-left:.7rem;margin:.8rem 0}\
+pre{white-space:pre-wrap;word-break:break-word;background:#0f0d16;padding:.7rem;border-radius:.4rem;font-size:.85rem}\
+.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}";
+
+/// Page complète ; `refresh` : secondes avant rechargement automatique.
+fn page(title: &str, body: &str, refresh: Option<u32>) -> String {
+    let refresh = refresh
+        .map(|s| format!("<meta http-equiv=\"refresh\" content=\"{s}\">"))
+        .unwrap_or_default();
+    format!(
+        "<!DOCTYPE html><html lang=\"fr\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"referrer\" content=\"no-referrer\">{refresh}\
+         <title>{} · Orchestratix</title><style>{STYLE}</style></head>\
+         <body><main>{body}</main></body></html>",
+        escape(title)
+    )
+}
+
+fn verdict_class(v: CiVerdict) -> &'static str {
+    match v {
+        CiVerdict::Success => "ok",
+        CiVerdict::Failure => "ko",
+        _ => "wait",
+    }
+}
+
+fn render_home(
+    board: &Board,
+    runs: &[(u64, String, Option<bool>)],
+    repository: Option<&str>,
+) -> String {
+    let s = &board.snapshot;
+    let mut b = String::new();
+    let _ = write!(b, "<h1>Orchestratix</h1>");
+
+    // Questions d'abord : c'est ce qui attend Hugo.
+    if !board.questions.is_empty() {
+        let _ = write!(
+            b,
+            "<h2>{} question(s) du chef de projet</h2><section>",
+            board.questions.len()
+        );
+        for (q, goal) in &board.questions {
+            let _ = write!(
+                b,
+                "<div class=\"q\"><div class=\"muted\">{} · objectif {} {} · tour {}</div>\
+                 <p>{}</p><form method=\"post\" action=\"/repondre\">\
+                 <input type=\"hidden\" name=\"question\" value=\"{}\">\
+                 <textarea name=\"reponse\" rows=\"3\" required></textarea>\
+                 <button>Répondre</button></form></div>",
+                q.id,
+                q.ticket,
+                escape(goal),
+                q.round,
+                escape(&q.text),
+                q.id
+            );
+        }
+        b.push_str("</section>");
+    }
+
+    // Équipe.
+    let t = &s.team;
+    b.push_str("<h2>Équipe</h2><section>");
+    let state = match (&t.running, &t.since) {
+        (true, Some(since)) => format!("<span class=\"ok\">au travail</span> depuis {since}"),
+        (true, None) => "<span class=\"ok\">au travail</span>".into(),
+        (false, _) => "<span class=\"muted\">arrêtée</span>".into(),
+    };
+    let _ = write!(b, "<div class=\"row\"><span>Équipe {state}</span>");
+    if t.running {
+        b.push_str(
+            "<form method=\"post\" action=\"/equipe/arreter\">\
+             <button class=\"danger\">Arrêter l'équipe</button></form>",
+        );
+    } else {
+        b.push_str(
+            "<form method=\"post\" action=\"/equipe/lancer\">\
+             <button>Lancer l'équipe</button></form>",
+        );
+    }
+    b.push_str("</div>");
+    let mut gpu = Vec::new();
+    if let Some(m) = &t.model {
+        gpu.push(format!("modèle {}", escape(m)));
+    }
+    if t.gpu_busy {
+        gpu.push("carte graphique occupée".into());
+    }
+    if t.gpu_waiting > 0 {
+        gpu.push(format!("{} appel(s) en attente", t.gpu_waiting));
+    }
+    if let Some(tps) = t.tokens_per_second {
+        gpu.push(format!("{tps:.1} tokens/s"));
+    }
+    if !gpu.is_empty() {
+        let _ = write!(b, "<p class=\"muted\">{}</p>", gpu.join(" · "));
+    }
+    b.push_str("<ul>");
+    for a in &s.agents {
+        let class = match a.state {
+            AgentState::Busy(_) => "ok",
+            AgentState::Waiting(_) => "wait",
+            AgentState::Free => "muted",
+        };
+        let _ = write!(
+            b,
+            "<li><strong>{}</strong> : <span class=\"{class}\">{}</span></li>",
+            escape(&a.role.to_string()),
+            escape(&a.state.summary())
+        );
+    }
+    b.push_str("</ul>");
+    let _ = write!(
+        b,
+        "<p class=\"muted\">Tâches : {} à faire, {} en cours, {} bloquée(s), {} terminée(s). \
+         Exigences conformes : {}/{}.</p></section>",
+        s.tickets.todo,
+        s.tickets.in_progress,
+        s.tickets.blocked,
+        s.tickets.done,
+        s.requirements.compliant,
+        s.requirements.total
+    );
+
+    // Nouvel objectif ou ticket.
+    b.push_str(
+        "<h2>Nouvel objectif ou ticket</h2><section>\
+         <form method=\"post\" action=\"/nouveau\">\
+         <div class=\"row\"><label><input type=\"radio\" name=\"genre\" value=\"objectif\" checked> \
+         Objectif (le chef de projet le cadre et vous pose ses questions)</label>\
+         <label><input type=\"radio\" name=\"genre\" value=\"ticket\"> Ticket direct</label></div>\
+         <input type=\"text\" name=\"titre\" required placeholder=\"Titre\">\
+         <textarea name=\"description\" rows=\"3\" placeholder=\"Détails (facultatif)\"></textarea>\
+         <button>Créer</button></form>",
+    );
+    match repository {
+        Some(r) => {
+            let _ = write!(b, "<p class=\"muted\">Dépôt courant : {}</p>", escape(r));
+        }
+        None => {
+            b.push_str("<p class=\"ko\">Pas de dépôt courant : commande « depot choisir ».</p>")
+        }
+    }
+    b.push_str("</section>");
+
+    // Donner un ordre.
+    b.push_str(
+        "<h2>Donner un ordre</h2><section>\
+         <form method=\"post\" action=\"/commande\">\
+         <input type=\"text\" name=\"ligne\" list=\"commandes\" required \
+         autocapitalize=\"off\" autocomplete=\"off\" placeholder=\"travailler 12, objectif &quot;…&quot;, metriques…\">\
+         <button>Envoyer</button><datalist id=\"commandes\">",
+    );
+    for (cmd, what) in COMMANDS {
+        let _ = write!(
+            b,
+            "<option value=\"{}\">{}</option>",
+            escape(cmd),
+            escape(what)
+        );
+    }
+    b.push_str(
+        "</datalist></form><p class=\"muted\">Mêmes commandes que dans le terminal, sans \
+         « orchestratix ». Si l'équipe travaille, une commande d'agent devient un ordre \
+         qui passe juste après l'étape en cours.</p>",
+    );
+    if !runs.is_empty() {
+        b.push_str("<ul>");
+        for (id, line, outcome) in runs {
+            let (class, label) = match outcome {
+                None => ("wait", "en cours"),
+                Some(true) => ("ok", "réussie"),
+                Some(false) => ("ko", "échouée"),
+            };
+            let _ = write!(
+                b,
+                "<li><a href=\"/commande/{id}\">{}</a> <span class=\"{class}\">{label}</span></li>",
+                escape(line)
+            );
+        }
+        b.push_str("</ul>");
+    }
+    b.push_str("</section>");
+
+    // Ordres en attente.
+    if !s.orders.is_empty() {
+        b.push_str("<h2>Ordres en attente</h2><section><ul>");
+        for o in &s.orders {
+            let _ = write!(
+                b,
+                "<li>{} · {} <span class=\"muted\">{}</span></li>",
+                o.id,
+                escape(&o.label),
+                o.status.label()
+            );
+        }
+        b.push_str("</ul></section>");
+    }
+
+    // Tickets ouverts.
+    if !board.tickets.is_empty() {
+        b.push_str("<h2>Tickets ouverts</h2><section><ul>");
+        for t in &board.tickets {
+            let status = t.status();
+            let class = match status {
+                TicketStatus::Blocked => "ko",
+                TicketStatus::InProgress | TicketStatus::InReview => "ok",
+                _ => "muted",
+            };
+            let pr = t
+                .pull_request
+                .map(|n| format!(" · PR {n}"))
+                .unwrap_or_default();
+            let kind = if t.goal { "objectif " } else { "" };
+            let _ = write!(
+                b,
+                "<li>{} {kind}{} <span class=\"{class}\">{}</span><span class=\"muted\">{pr}</span></li>",
+                t.id,
+                escape(&t.title),
+                status.label()
+            );
+        }
+        b.push_str("</ul></section>");
+    }
+
+    // CI.
+    if !s.ci.is_empty() {
+        b.push_str("<h2>Intégration continue</h2><section><ul>");
+        for r in &s.ci {
+            let _ = write!(
+                b,
+                "<li><span class=\"{}\">{}</span> {} <span class=\"muted\">{} · {}</span></li>",
+                verdict_class(r.state),
+                r.state.label(),
+                escape(&ci_name(r)),
+                escape(&r.repository),
+                escape(&r.time)
+            );
+        }
+        b.push_str("</ul></section>");
+    }
+
+    // Journal.
+    if !s.feed.is_empty() {
+        b.push_str("<h2>Journal</h2><section><ul>");
+        for f in &s.feed {
+            let _ = write!(
+                b,
+                "<li><span class=\"muted\">{} · {} {}</span><br>{}</li>",
+                escape(&f.time),
+                f.ticket,
+                escape(&f.title),
+                escape(&f.note)
+            );
+        }
+        b.push_str("</ul></section>");
+    }
+
+    b.push_str("<p class=\"muted\"><a href=\"/\">Rafraîchir</a></p>");
+    page("Tableau de bord", &b, None)
+}
+
+fn render_run(line: &str, outcome: Option<bool>, output: &[String]) -> String {
+    let (class, label, refresh) = match outcome {
+        None => ("wait", "en cours…", Some(3)),
+        Some(true) => ("ok", "réussie", None),
+        Some(false) => ("ko", "échouée", None),
+    };
+    let skip = output.len().saturating_sub(SHOWN_LINES);
+    let text: Vec<&str> = output[skip..].iter().map(String::as_str).collect();
+    let body = format!(
+        "<p><a href=\"/\">← Tableau de bord</a></p><h1>{}</h1>\
+         <p class=\"{class}\">Commande {label}</p><pre>{}</pre>",
+        escape(line),
+        escape(&text.join("\n"))
+    );
+    page(line, &body, refresh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use orchestratix_store::NewTicket;
+    use tower::ServiceExt;
+
+    /// Dossier vide, propre à chaque test.
+    fn temp_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("orchestratixd-web-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state(dir: &std::path::Path) -> AppState {
+        let base = dir.join("orchestratix.db");
+        Store::open(&base).unwrap();
+        // « echo » tient lieu du programme orchestratix : il répète la commande.
+        Arc::new(Shared {
+            token: "secret".into(),
+            base,
+            launcher: Launcher::new("echo".into(), None),
+            runs: Mutex::new(VecDeque::new()),
+            next_run: Mutex::new(1),
+        })
+    }
+
+    fn request(method: &str, uri: &str, cookie: bool, body: &str) -> Request<Body> {
+        let mut r = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "10.66.0.1:7878");
+        if cookie {
+            r = r.header(header::COOKIE, "autre=1; orchestratix=secret");
+        }
+        if method == "POST" {
+            r = r.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        }
+        r.body(Body::from(body.to_string())).unwrap()
+    }
+
+    async fn text(r: Response) -> String {
+        let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_page_needs_the_token_and_then_a_cookie() {
+        let dir = temp_dir();
+        let app = router(state(&dir));
+
+        let r = app
+            .clone()
+            .oneshot(request("GET", "/", false, ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        let r = app
+            .clone()
+            .oneshot(request("GET", "/entrer?jeton=mauvais", false, ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        let r = app
+            .clone()
+            .oneshot(request("GET", "/entrer?jeton=secret", false, ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let cookie = r.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("orchestratix=secret;"));
+        assert!(cookie.contains("SameSite=Strict") && cookie.contains("HttpOnly"));
+
+        let r = app.oneshot(request("GET", "/", true, "")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let html = text(r).await;
+        assert!(html.contains("Lancer l'équipe"));
+    }
+
+    #[tokio::test]
+    async fn another_site_cannot_send_orders() {
+        let dir = temp_dir();
+        let app = router(state(&dir));
+        let mut r = request("POST", "/commande", true, "ligne=menage");
+        r.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://pirate.example"),
+        );
+        let r = app.oneshot(r).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn questions_are_shown_and_answers_run_the_command() {
+        let dir = temp_dir();
+        let st = state(&dir);
+        {
+            let mut store = Store::open(&st.base).unwrap();
+            let goal = store
+                .create_ticket(NewTicket {
+                    title: "Un casse-briques <rapide>".into(),
+                    goal: true,
+                    ..NewTicket::default()
+                })
+                .unwrap();
+            store
+                .ask_questions(goal.id, 1, &["Combien de niveaux ?".to_string()])
+                .unwrap();
+        }
+        let app = router(st.clone());
+        let html = text(
+            app.clone()
+                .oneshot(request("GET", "/", true, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(html.contains("Combien de niveaux ?"));
+        assert!(html.contains("casse-briques &lt;rapide&gt;"));
+        assert!(html.contains("value=\"Q-1\""));
+
+        let r = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/repondre",
+                true,
+                "question=Q-1&reponse=Trois+%22grands%22+niveaux",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()[header::LOCATION], "/commande/1");
+
+        // echo répète les arguments reçus : la réponse arrive entière.
+        let mut output = String::new();
+        for _ in 0..50 {
+            output = text(
+                app.clone()
+                    .oneshot(request("GET", "/commande/1", true, ""))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            if output.contains("réussie") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            output.contains("repondre Q-1 Trois &quot;grands&quot; niveaux"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_team_has_its_own_buttons() {
+        let dir = temp_dir();
+        let app = router(state(&dir));
+        let r = app
+            .oneshot(request("POST", "/commande", true, "ligne=equipe"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn new_goals_and_tickets_become_commands() {
+        let form = |genre: &str, titre: &str, description: &str| NewForm {
+            genre: genre.into(),
+            titre: titre.into(),
+            description: description.into(),
+        };
+        let words = |l: String| split_words(&l).unwrap();
+        assert_eq!(
+            words(new_line(&form("objectif", " Un casse-briques ", "3 niveaux"), None).unwrap()),
+            ["objectif", "Un casse-briques\n\n3 niveaux"]
+        );
+        assert!(new_line(&form("ticket", "Score", ""), None).is_err());
+        assert_eq!(
+            words(new_line(&form("ticket", "Score \"x2\"", ""), Some("hugo/cb")).unwrap()),
+            [
+                "ticket",
+                "creer",
+                "Score \"x2\"",
+                "--depot",
+                "hugo/cb",
+                "--description",
+                ""
+            ]
+        );
+        assert!(new_line(&form("objectif", "  ", ""), None).is_err());
+        assert!(new_line(&form("autre", "x", ""), None).is_err());
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(
+            escape("<a href=\"x\">&'"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
+        assert!(same_secret("abc", "abc"));
+        assert!(!same_secret("abc", "abd"));
+        assert!(!same_secret("abc", "ab"));
+        assert_eq!(
+            split_words(&answer_line("Q-2", "l'écran \"large\" \\o/")).unwrap(),
+            ["repondre", "Q-2", "l'écran \"large\" \\o/"]
+        );
+    }
+}

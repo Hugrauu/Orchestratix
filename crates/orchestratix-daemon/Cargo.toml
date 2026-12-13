@@ -14,9 +14,16 @@ path = "src/main.rs"
 
 [dependencies]
 orchestratix-core.workspace = true
-tokio.workspace = true
+orchestratix-store.workspace = true
+orchestratix-view.workspace = true
+axum.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
 
 [lints]
 workspace = true
