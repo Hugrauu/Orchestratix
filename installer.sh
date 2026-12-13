@@ -9,7 +9,15 @@
 # Étapes : paquets système et Docker, Rust, compilation d'Orchestratix,
 # l'interface graphique et son entrée dans le menu d'Ubuntu, Ollama et le
 # modèle, Forgejo et son exécuteur de CI (Docker), comptes,
-# jetons, dépôt de jeu prêt pour les agents, variables d'environnement.
+# jetons, dépôt de jeu prêt pour les agents, variables d'environnement,
+# service orchestratixd et VPN WireGuard pour le téléphone.
+#
+# Changer de machine : deploy/sauvegarde/sauvegarder.sh sur l'ancienne,
+# puis ./installer.sh --restaurer ARCHIVE sur la nouvelle.
+#
+# Relancer le script ne perd aucun réglage : les lignes ajoutées à la main
+# dans ~/.config/orchestratix/env sont gardées, ainsi que le modèle et le
+# dépôt courant choisis depuis.
 
 # Lancé avec « sh installer.sh » (dash sous Ubuntu) : on se relance sous bash.
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -42,6 +50,14 @@ AVEC_OLLAMA=1
 AVEC_MODELE=1
 AVEC_FORGEJO=1
 AVEC_INTERFACE=1
+# Adresse publique de la box pour le VPN du téléphone (retenue ensuite).
+HOTE=""
+RESTAURER=""
+ECRASER=0
+# Choisis sur la ligne de commande : priment sur les réglages existants.
+MODELE_DONNE=0
+DEPOT_DONNE=0
+UTILISATEUR_DONNE=0
 
 aide() {
     cat <<EOF
@@ -54,15 +70,23 @@ Usage : ./installer.sh [options]
   --sans-modele       ne pas télécharger le modèle
   --sans-forgejo      ne pas déployer Forgejo ni l'exécuteur de CI
   --sans-interface    ne pas installer la fenêtre orchestratix-bureau
+  --hote ADRESSE      adresse publique de la box : crée le VPN WireGuard du
+                      téléphone (retenue pour les fois suivantes)
+  --restaurer FICHIER reprendre une sauvegarde de deploy/sauvegarde/sauvegarder.sh
+                      (changement de machine)
+  --ecraser           avec --restaurer : remplacer les données déjà présentes
   --aide              afficher cette aide
 EOF
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --utilisateur) UTILISATEUR=$2; shift ;;
-        --depot) DEPOT=$2; shift ;;
-        --modele) MODELE=$2; shift ;;
+        --utilisateur) UTILISATEUR=$2; UTILISATEUR_DONNE=1; shift ;;
+        --depot) DEPOT=$2; DEPOT_DONNE=1; shift ;;
+        --modele) MODELE=$2; MODELE_DONNE=1; shift ;;
+        --hote) HOTE=$2; shift ;;
+        --restaurer) RESTAURER=$2; shift ;;
+        --ecraser) ECRASER=1 ;;
         --sans-ollama) AVEC_OLLAMA=0 ;;
         --sans-modele) AVEC_MODELE=0 ;;
         --sans-forgejo) AVEC_FORGEJO=0 ;;
@@ -96,6 +120,12 @@ trap 'rm -f "$REPONSE"' EXIT
 champ() { python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$1"; }
 
 [ "$(id -u)" -ne 0 ] || echec "lancez ce script sans sudo : il demandera le mot de passe quand il en a besoin."
+if [ -n "$RESTAURER" ]; then
+    [ -f "$RESTAURER" ] || echec "sauvegarde introuvable : $RESTAURER"
+    RESTAURER=$(cd "$(dirname "$RESTAURER")" && pwd)/$(basename "$RESTAURER")
+fi
+# Étapes impossibles à faire par le script : rappelées à la fin.
+A_LA_MAIN=()
 
 # ---------------------------------------------------------------- Système
 etape "Système"
@@ -128,7 +158,7 @@ fi
 # ---------------------------------------------------------------- Docker
 DOCKER=(docker)
 RECONNEXION=0
-if [ "$AVEC_FORGEJO" = 1 ]; then
+if [ "$AVEC_FORGEJO" = 1 ] || [ -n "$RESTAURER" ]; then
     etape "Docker"
     sudo systemctl enable --now docker >/dev/null 2>&1 || true
     if ! id -nG "$USER" | tr ' ' '\n' | grep -x docker >/dev/null; then
@@ -140,6 +170,40 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
     docker info >/dev/null 2>&1 || DOCKER=(sudo docker)
     "${DOCKER[@]}" info >/dev/null || echec "Docker ne répond pas (sudo systemctl status docker)."
     info "$("${DOCKER[@]}" version --format 'Docker {{.Server.Version}}')"
+fi
+
+# ---------------------------------------------------------------- Restauration
+if [ -n "$RESTAURER" ]; then
+    options=()
+    [ "$ECRASER" = 0 ] || options+=(--ecraser)
+    "$ROOT/deploy/sauvegarde/restaurer.sh" "$RESTAURER" "${options[@]}"
+fi
+
+# Réglages existants (installation précédente ou sauvegarde restaurée).
+mkdir -p "$CONFIG_DIR"
+chmod 700 "$CONFIG_DIR"
+JETON=""
+WEB_JETON=""
+WEB_ADRESSE=127.0.0.1:7878
+DEPOT_COMPLET=""
+declare -A JETONS=()
+if [ -f "$ENV_FILE" ]; then
+    . "$ENV_FILE"
+    JETON=${ORCHESTRATIX_FORGEJO_TOKEN:-}
+    WEB_JETON=${ORCHESTRATIX_WEB_JETON:-}
+    WEB_ADRESSE=${ORCHESTRATIX_WEB_ADRESSE:-$WEB_ADRESSE}
+    [ "$MODELE_DONNE" = 1 ] || MODELE=${ORCHESTRATIX_MODELE:-$MODELE}
+    [ "$DEPOT_DONNE" = 1 ] || DEPOT_COMPLET=${ORCHESTRATIX_DEPOT:-}
+    [ -n "$HOTE" ] || HOTE=${ORCHESTRATIX_VPN_HOTE:-}
+    for agent in "${AGENTS[@]}"; do
+        variable=ORCHESTRATIX_FORGEJO_TOKEN_${agent#*:}
+        JETONS[${agent#*:}]=${!variable:-}
+    done
+fi
+# VPN créé avant que l'adresse de la box soit retenue : on la relit dans
+# la configuration du téléphone.
+if [ -z "$HOTE" ] && [ -f "$CONFIG_DIR/wireguard/telephone.conf" ]; then
+    HOTE=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "$CONFIG_DIR/wireguard/telephone.conf" | head -n 1)
 fi
 
 # ---------------------------------------------------------------- Rust
@@ -232,23 +296,6 @@ if [ "$AVEC_OLLAMA" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- Forgejo
-mkdir -p "$CONFIG_DIR"
-chmod 700 "$CONFIG_DIR"
-JETON=""
-WEB_JETON=""
-WEB_ADRESSE=127.0.0.1:7878
-declare -A JETONS=()
-if [ -f "$ENV_FILE" ]; then
-    . "$ENV_FILE"
-    JETON=${ORCHESTRATIX_FORGEJO_TOKEN:-}
-    WEB_JETON=${ORCHESTRATIX_WEB_JETON:-}
-    WEB_ADRESSE=${ORCHESTRATIX_WEB_ADRESSE:-$WEB_ADRESSE}
-    for agent in "${AGENTS[@]}"; do
-        variable=ORCHESTRATIX_FORGEJO_TOKEN_${agent#*:}
-        JETONS[${agent#*:}]=${!variable:-}
-    done
-fi
-
 if [ "$AVEC_FORGEJO" = 1 ]; then
     etape "Forgejo"
     compose() { "${DOCKER[@]}" compose -f "$COMPOSE_FILE" "$@"; }
@@ -257,6 +304,16 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
     compose up -d --quiet-pull forgejo
     attendre "$FORGEJO_URL/api/healthz" 180 || echec "Forgejo ne démarre pas (docker logs orchestratix-forgejo)."
     info "Forgejo $(curl -fsS "$FORGEJO_URL/api/v1/version" | champ version) sur $FORGEJO_URL"
+
+    # Compte administrateur : celui du jeton déjà en place (sauvegarde
+    # restaurée, ou nom de session différent sur la nouvelle machine).
+    if [ "$UTILISATEUR_DONNE" = 0 ] && [ -n "$JETON" ]; then
+        proprietaire=$(curl -fsS -H "Authorization: token $JETON" "$FORGEJO_URL/api/v1/user" 2>/dev/null \
+            | champ login 2>/dev/null || true)
+        [ -z "$proprietaire" ] || UTILISATEUR=$proprietaire
+    fi
+    [ -n "$DEPOT_COMPLET" ] || DEPOT_COMPLET=$UTILISATEUR/$DEPOT
+    DEPOT=${DEPOT_COMPLET#*/}
 
     existe() { fj admin user list 2>/dev/null | awk 'NR > 1 {print $2}' | grep -x "$1" >/dev/null; }
     creer_compte() {
@@ -310,24 +367,26 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
             "${corps[@]}" "$FORGEJO_URL/api/v1$2"
     }
 
-    etape "Dépôt $UTILISATEUR/$DEPOT"
-    if [ "$(api GET "/repos/$UTILISATEUR/$DEPOT")" = 200 ]; then
+    etape "Dépôt $DEPOT_COMPLET"
+    if [ "$(api GET "/repos/$DEPOT_COMPLET")" = 200 ]; then
         info "Déjà présent."
+    elif [ "${DEPOT_COMPLET%%/*}" != "$UTILISATEUR" ]; then
+        echec "le dépôt courant $DEPOT_COMPLET n'existe plus : choisissez-en un autre avec --depot NOM."
     else
         code=$(api POST /user/repos "{\"name\": \"$DEPOT\", \"private\": true, \"auto_init\": true,
             \"default_branch\": \"main\", \"description\": \"Projet de l'équipe d'agents Orchestratix\"}")
         [ "$code" = 201 ] || echec "création du dépôt : $code $(cat "$REPONSE")"
         # Projet Godot 4 minimal : le développeur et le testeur s'y repèrent.
         projet=$(printf '; Projet Godot créé par Orchestratix.\nconfig_version=5\n\n[application]\n\nconfig/name="%s"\nconfig/features=PackedStringArray("4.7")\n' "$DEPOT" | base64 -w0)
-        code=$(api POST "/repos/$UTILISATEUR/$DEPOT/contents/project.godot" \
+        code=$(api POST "/repos/$DEPOT_COMPLET/contents/project.godot" \
             "{\"content\": \"$projet\", \"branch\": \"main\", \"message\": \"Projet Godot 4 vide\"}")
         [ "$code" = 201 ] || echec "ajout de project.godot : $code $(cat "$REPONSE")"
         info "Créé (privé), avec un projet Godot 4 vide."
     fi
-    api PATCH "/repos/$UTILISATEUR/$DEPOT" '{"has_actions": true}' >/dev/null
+    api PATCH "/repos/$DEPOT_COMPLET" '{"has_actions": true}' >/dev/null
     for agent in "${AGENTS[@]}"; do
         compte=${agent%%:*}
-        code=$(api PUT "/repos/$UTILISATEUR/$DEPOT/collaborators/$compte" '{"permission": "write"}')
+        code=$(api PUT "/repos/$DEPOT_COMPLET/collaborators/$compte" '{"permission": "write"}')
         [ "$code" = 204 ] || attention "$compte n'a pas pu être ajouté au dépôt ($code)."
     done
     info "Comptes des agents : droit d'écriture sur le dépôt."
@@ -377,27 +436,41 @@ etape "Variables d'environnement"
 if [ -z "$WEB_JETON" ]; then
     WEB_JETON=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 fi
+[ -n "$DEPOT_COMPLET" ] || DEPOT_COMPLET=$UTILISATEUR/$DEPOT
+# Les réglages ajoutés à la main (modèle d'un rôle, journal…) sont gardés.
+GERES='^export ORCHESTRATIX_(OLLAMA_URL|FORGEJO_URL|FORGEJO_TOKEN(_[A-Z_]+)?|MODELE|REFLEXION|DEPOT|WEB_ADRESSE|WEB_JETON|SOURCES|VPN_HOTE)='
+AJOUTS=""
+if [ -f "$ENV_FILE" ]; then
+    AJOUTS=$(grep -E '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -Ev "$GERES" || true)
+fi
 umask 077
 cat >"$ENV_FILE" <<EOF
-# Réglages d'Orchestratix (écrit par installer.sh).
+# Réglages d'Orchestratix (écrit par installer.sh, qui garde les lignes
+# ajoutées à la main en fin de fichier).
 export ORCHESTRATIX_OLLAMA_URL=http://127.0.0.1:11434
 export ORCHESTRATIX_FORGEJO_URL=$FORGEJO_URL
 export ORCHESTRATIX_FORGEJO_TOKEN=$JETON
 export ORCHESTRATIX_MODELE=$MODELE
 # Tokens de réflexion avant chaque réponse (0 : réponse directe, plus rapide).
 export ORCHESTRATIX_REFLEXION=${ORCHESTRATIX_REFLEXION:-4096}
-export ORCHESTRATIX_DEPOT=$UTILISATEUR/$DEPOT
+export ORCHESTRATIX_DEPOT=$DEPOT_COMPLET
 # Page web du service orchestratixd (deploy/acces-distant/wireguard.sh
 # la met sur l'adresse du VPN).
 export ORCHESTRATIX_WEB_ADRESSE=$WEB_ADRESSE
 export ORCHESTRATIX_WEB_JETON=$WEB_JETON
 # Sources d'Orchestratix (bouton « Mettre à jour » de la page web).
 export ORCHESTRATIX_SOURCES=$ROOT
+# Adresse publique de la box, pour le VPN du téléphone (--hote).
+export ORCHESTRATIX_VPN_HOTE=$HOTE
 EOF
 for agent in "${AGENTS[@]}"; do
     suffixe=${agent#*:}
     printf 'export ORCHESTRATIX_FORGEJO_TOKEN_%s=%s\n' "$suffixe" "${JETONS[$suffixe]:-}" >>"$ENV_FILE"
 done
+if [ -n "$AJOUTS" ]; then
+    printf '\n# Ajouté à la main (gardé par installer.sh).\n%s\n' "$AJOUTS" >>"$ENV_FILE"
+    info "Réglages ajoutés à la main gardés : $(printf '%s\n' "$AJOUTS" | wc -l) ligne(s)."
+fi
 umask 022
 ligne="[ -f \"$ENV_FILE\" ] && . \"$ENV_FILE\""
 grep -xF "$ligne" "$HOME/.bashrc" >/dev/null 2>/dev/null || printf '\n# Orchestratix\n%s\n' "$ligne" >>"$HOME/.bashrc"
@@ -411,6 +484,9 @@ mkdir -p "$UNIT_DIR"
 sed "s#@BIN_DIR@#$BIN_DIR#g" "$ROOT/deploy/acces-distant/orchestratixd.service" \
     >"$UNIT_DIR/orchestratixd.service"
 if systemctl --user daemon-reload 2>/dev/null; then
+    # Le service tourne aussi quand personne n'est connecté sur le PC.
+    loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q '=yes' \
+        || sudo loginctl enable-linger "$(id -un)"
     systemctl --user enable --quiet orchestratixd.service
     systemctl --user restart orchestratixd.service \
         || attention "orchestratixd ne démarre pas : journalctl --user -u orchestratixd"
@@ -422,10 +498,10 @@ fi
 # ---------------------------------------------------------------- Workflow de tests
 if [ "$AVEC_FORGEJO" = 1 ]; then
     etape "Workflow de tests Godot"
-    sortie=$("$ORCH" depot preparer "$UTILISATEUR/$DEPOT" 2>&1) || echec "$sortie"
+    sortie=$("$ORCH" depot preparer "$DEPOT_COMPLET" 2>&1) || echec "$sortie"
     numero=$(printf '%s' "$sortie" | sed -n 's/.*Pull request n° \([0-9]*\) ouverte.*/\1/p')
     if [ -n "$numero" ]; then
-        code=$(api POST "/repos/$UTILISATEUR/$DEPOT/pulls/$numero/merge" '{"Do": "merge"}')
+        code=$(api POST "/repos/$DEPOT_COMPLET/pulls/$numero/merge" '{"Do": "merge"}')
         [ "$code" = 200 ] || echec "fusion du workflow : $code $(cat "$REPONSE")"
         info "Workflow ajouté au dépôt (pull request n° $numero fusionnée)."
     else
@@ -433,18 +509,55 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- VPN
+# En dernier : les QR codes à scanner restent juste au-dessus du résumé.
+IP_LOCALE=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)
+if [ -n "$HOTE" ]; then
+    etape "VPN du téléphone ($HOTE)"
+    options=()
+    # Téléphone déjà configuré (relance, ou sauvegarde restaurée avec les
+    # mêmes clés) : rien à rescanner, on n'affiche pas les QR codes.
+    if [ -f "$CONFIG_DIR/wireguard/telephone.conf" ]; then
+        options+=(--sans-telephone)
+        TELEPHONE_NEUF=0
+    else
+        TELEPHONE_NEUF=1
+    fi
+    if "$ROOT/deploy/acces-distant/wireguard.sh" --hote "$HOTE" "${options[@]}"; then
+        . "$ENV_FILE"
+        [ "$TELEPHONE_NEUF" = 0 ] || A_LA_MAIN+=("Téléphone : scannez les deux QR codes affichés plus haut (application WireGuard).")
+        A_LA_MAIN+=("Box (si ce n'est pas déjà fait pour cette machine) : redirigez le port UDP 51820 vers ${IP_LOCALE:-ce PC} et donnez-lui un bail DHCP statique (Freebox OS : Paramètres de la Freebox › Gestion des ports, et › DHCP › Baux statiques).")
+    else
+        attention "le VPN n'a pas pu être configuré (voir plus haut)."
+        A_LA_MAIN+=("VPN : relancez ./installer.sh après avoir corrigé l'erreur affichée plus haut.")
+    fi
+else
+    A_LA_MAIN+=("Téléphone (facultatif) : relancez ./installer.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX (Freebox : Paramètres › Nom de domaine, xxx.freeboxos.fr).")
+fi
+
 # ---------------------------------------------------------------- Fin
 etape "Terminé"
 cat <<EOF
     Forgejo      $FORGEJO_URL  (comptes et mots de passe : $PASSWORD_FILE)
-    Dépôt        $FORGEJO_URL/$UTILISATEUR/$DEPOT
+    Dépôt        $FORGEJO_URL/$DEPOT_COMPLET
     Commande     $ORCH
     Interface    menu des applications › Orchestratix (ou orchestratix-bureau)
-    Téléphone    deploy/acces-distant/wireguard.sh --hote ADRESSE_DE_LA_BOX
+    Page web     http://${ORCHESTRATIX_WEB_ADRESSE:-$WEB_ADRESSE}
+    Sauvegarde   deploy/sauvegarde/sauvegarder.sh  (avant un changement de machine)
 
     Ouvrez un nouveau terminal, puis par exemple :
       orchestratix modeles
-      orchestratix objectif "Un pong à deux joueurs avec un score" --depot $UTILISATEUR/$DEPOT
+      orchestratix objectif "Un pong à deux joueurs avec un score" --depot $DEPOT_COMPLET
       orchestratix equipe
 EOF
-[ "$RECONNEXION" = 0 ] || attention "déconnectez-vous puis reconnectez-vous pour utiliser docker sans sudo."
+[ "$RECONNEXION" = 0 ] || A_LA_MAIN+=("Session : déconnectez-vous puis reconnectez-vous pour utiliser docker sans sudo.")
+if [ ${#A_LA_MAIN[@]} -gt 0 ]; then
+    etape "Reste à faire à la main (le script ne peut pas le faire)"
+    n=1
+    for tache in "${A_LA_MAIN[@]}"; do
+        printf '\033[1;33m    %d. %s\033[0m\n' "$n" "$tache"
+        n=$((n + 1))
+    done
+else
+    etape "Rien à faire à la main."
+fi
