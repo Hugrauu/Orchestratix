@@ -12,10 +12,12 @@ vont dans un tableau Markdown et un fichier JSON.
 Voir benchmark/README.md.
 
 Épreuves (notées de 0 à 1) :
-  json       découper un objectif en tickets, réponse imposée par un schéma
-  code       deux fonctions Python vérifiées par des tests cachés
-  relecture  repérer un bug planté dans du GDScript, approuver du code juste
-  vitesse    lecture d'un long prompt (~6 000 tokens) et écriture
+  json           découper un objectif en tickets, réponse imposée par un schéma
+  code           deux fonctions Python vérifiées par des tests cachés
+  planification  ordonnancement de tickets (dépendances, priorités, erreurs)
+  gdscript       les fonctions de « code » en GDScript, testées par Godot (si présent)
+  relecture      repérer deux bugs plantés dans du GDScript, approuver du code juste
+  vitesse    lecture d'un long prompt (~10 000 tokens) et écriture
 
 Le code écrit par les modèles s'exécute dans un sous-processus Python isolé
 (-I), dans un dossier temporaire, avec une limite de temps.
@@ -30,6 +32,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -45,19 +48,11 @@ from pathlib import Path
 #   autre=N       option Ollama passée telle quelle (draft_num_predict, num_batch…)
 # Les variantes d'un même modèle se suivent : il n'est téléchargé qu'une fois.
 MODELES_PAR_DEFAUT = [
-    # Le modèle actuel, avec trois budgets de réflexion.
+    # Les finalistes du premier banc (13/12/2026).
     "qwen3.6:35b-a3b@reflexion=0",
     "qwen3.6:35b-a3b",
-    "qwen3.6:35b-a3b@reflexion=8192",
-    # Même modèle, quantification plus fine (26,6 Go).
-    "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q5_K_XL",
-    # Le plus récent (36 Go, Ollama >= 0.40.21), avec et sans prédiction multi-tokens.
-    "qwen4:35b-a3b",
-    "qwen4:35b-a3b@draft_num_predict=0",
-    # Replis plus légers.
     "gpt-oss:20b",
     "qwen3-coder:30b",
-    "glm-4.7-flash",
 ]
 CONTEXTE = 16_384
 # Après autant d'erreurs de suite, le modèle est déclaré en échec et on passe au suivant.
@@ -131,6 +126,10 @@ class Ollama:
         pense = self.reflexion > 0 and modele not in self.sans_reflexion
         extra = self.reflexion if pense else 0
         contexte = contexte or self.contexte
+        # Un marqueur unique en tête empêche Ollama de réutiliser le prompt
+        # déjà lu à l'essai précédent : la vitesse de lecture reste honnête.
+        messages = [dict(m) for m in messages]
+        messages[0]["content"] = f"[essai {secrets.token_hex(4)}]\n" + messages[0]["content"]
         corps = {
             "model": modele,
             "messages": messages,
@@ -284,25 +283,19 @@ print(f"{ok}/{total}")
 """
 
 
-def extraire_code(texte: str) -> str | None:
-    blocs = re.findall(r"```(?:python|py)?\s*\n(.*?)```", texte, re.S)
+def extraire_code(texte: str, langage: str = "python") -> str | None:
+    blocs = re.findall(r"```[\w-]*[ \t]*\n(.*?)```", texte, re.S)
     if blocs:
         return max(blocs, key=len)
-    return texte if "def " in texte else None
+    mot = "def " if langage == "python" else "func "
+    return texte if mot in texte else None
 
 
-def epreuve_code(o: Ollama, modele: str) -> tuple[float, str, dict]:
-    messages = [
-        {"role": "system", "content": "Tu es un développeur rigoureux. Tu écris du code correct et concis."},
-        {"role": "user", "content": CODE_CONSIGNE},
-    ]
-    r = o.chat(modele, messages, 3072)
-    code = extraire_code(r.get("message", {}).get("content", ""))
-    if not code:
-        return 0.0, "pas de code", r
+def executer_python(code: str, tests: str) -> tuple[int, int, list[str], str]:
+    """Exécute le code du modèle suivi des tests cachés : (réussis, total, échecs, erreur)."""
     with tempfile.TemporaryDirectory(prefix="banc-orchestratix-") as dossier:
         fichier = Path(dossier) / "essai.py"
-        fichier.write_text(code + "\n" + CODE_TESTS, encoding="utf-8")
+        fichier.write_text(code + "\n" + tests, encoding="utf-8")
         try:
             p = subprocess.run(
                 [sys.executable, "-I", str(fichier)],
@@ -312,13 +305,199 @@ def epreuve_code(o: Ollama, modele: str) -> tuple[float, str, dict]:
                 timeout=30,
             )
         except subprocess.TimeoutExpired:
-            return 0.0, "code bloqué (30 s)", r
+            return 0, 0, [], "code bloqué (30 s)"
+    echecs = re.findall(r"^(?:ÉCHEC|ERREUR) (\S+) : (.*)$", p.stderr, re.M)
     m = re.search(r"(\d+)/(\d+)\s*$", p.stdout)
     if not m:
         erreur = (p.stderr.strip().splitlines() or ["?"])[-1]
-        return 0.0, f"ne s'exécute pas : {erreur[:80]}", r
+        return 0, 0, [], f"ne s'exécute pas : {erreur[:100]}"
+    return int(m.group(1)), int(m.group(2)), [f"{n} ({d[:60]})" for n, d in echecs], ""
+
+
+def noter_code(r: dict, tests: str, langage: str = "python") -> tuple[float, str]:
+    code = extraire_code(r.get("message", {}).get("content", ""), langage)
+    if not code:
+        return 0.0, "pas de code"
+    ok, total, echecs, erreur = executer_python(code, tests)
+    if erreur:
+        return 0.0, erreur
+    detail = f"{ok}/{total} tests"
+    if echecs:
+        detail += " ; échecs : " + ", ".join(echecs)
+    return ok / total, detail
+
+
+def epreuve_code(o: Ollama, modele: str) -> tuple[float, str, dict]:
+    messages = [
+        {"role": "system", "content": "Tu es un développeur rigoureux. Tu écris du code correct et concis."},
+        {"role": "user", "content": CODE_CONSIGNE},
+    ]
+    r = o.chat(modele, messages, 3072)
+    note, detail = noter_code(r, CODE_TESTS)
+    return note, detail, r
+
+
+PLANIF_CONSIGNE = """Écris en Python une fonction `planifier(tickets)` pour l'ordonnanceur d'une équipe d'agents.
+
+`tickets` est une liste de dictionnaires {"id": int, "priorite": int, "dependances": list[int]}.
+La fonction renvoie la liste des identifiants dans l'ordre où les traiter :
+- un ticket ne passe qu'après tous les tickets dont il dépend ;
+- parmi les tickets prêts, on prend d'abord la plus grande priorité, puis le plus petit identifiant ;
+- un ticket qui dépend d'un identifiant absent de la liste, ou d'un cycle de dépendances (y compris
+  de lui-même), lève `ValueError` ;
+- deux tickets avec le même identifiant lèvent `ValueError` ;
+- la liste d'entrée ne doit pas être modifiée.
+
+Réponds avec un seul bloc ```python."""
+
+PLANIF_TESTS = """
+import sys, copy
+ok = 0
+total = 0
+def verifie(nom, f, attendu):
+    global ok, total
+    total += 1
+    try:
+        obtenu = f()
+    except Exception as e:
+        obtenu = type(e).__name__
+    if obtenu == attendu:
+        ok += 1
+    else:
+        print(f"ÉCHEC {nom} : {obtenu!r} au lieu de {attendu!r}", file=sys.stderr)
+T = lambda i, p=0, d=(): {"id": i, "priorite": p, "dependances": list(d)}
+verifie("vide", lambda: planifier([]), [])
+verifie("priorite", lambda: planifier([T(1, 1), T(2, 5), T(3, 3)]), [2, 3, 1])
+verifie("egalite", lambda: planifier([T(3, 2), T(1, 2), T(2, 2)]), [1, 2, 3])
+verifie("dependance", lambda: planifier([T(1, 9, [2]), T(2, 0)]), [2, 1])
+verifie("pret_d_abord", lambda: planifier([T(1, 0), T(2, 0, [3]), T(3, 1), T(4, 5, [1])]), [3, 1, 4, 2])
+verifie("chaine", lambda: planifier([T(1, 0, [2]), T(2, 0, [3]), T(3, 0)]), [3, 2, 1])
+verifie("losange", lambda: planifier([T(1), T(2, 1, [1]), T(3, 2, [1]), T(4, 9, [2, 3])]), [1, 3, 2, 4])
+verifie("absent", lambda: planifier([T(1, 0, [7])]), "ValueError")
+verifie("cycle", lambda: planifier([T(1, 0, [2]), T(2, 0, [1]), T(3, 5)]), "ValueError")
+verifie("soi_meme", lambda: planifier([T(1, 0, [1])]), "ValueError")
+verifie("doublon", lambda: planifier([T(1), T(1, 3)]), "ValueError")
+entree = [T(2, 0, [1]), T(1, 0)]
+avant = copy.deepcopy(entree)
+verifie("intacte", lambda: (planifier(entree), entree == avant)[1], True)
+print(f"{ok}/{total}")
+"""
+
+
+def epreuve_planification(o: Ollama, modele: str) -> tuple[float, str, dict]:
+    messages = [
+        {"role": "system", "content": "Tu es un développeur rigoureux. Tu écris du code correct et concis."},
+        {"role": "user", "content": PLANIF_CONSIGNE},
+    ]
+    r = o.chat(modele, messages, 3072)
+    note, detail = noter_code(r, PLANIF_TESTS)
+    return note, detail, r
+
+
+GDSCRIPT_CONSIGNE = (
+    CODE_CONSIGNE.replace("Écris en Python les deux fonctions suivantes, sans rien importer d'autre que la bibliothèque standard.",
+                          "Écris un script GDScript pour Godot 4 (`extends RefCounted`) avec deux fonctions statiques :\n"
+                          "`static func rebond(x: float, y: float, vx: float, vy: float, largeur: float, hauteur: float) -> Array` "
+                          "et `static func calcul_score(evenements: Array) -> int`.")
+    .replace("Renvoie le tuple (x, y, vx, vy).", "Renvoie le tableau [x, y, vx, vy].")
+    .replace("Réponds avec un seul bloc ```python contenant les deux fonctions.", "Réponds avec un seul bloc ```gdscript contenant tout le script.")
+)
+
+GDSCRIPT_TESTS = """extends SceneTree
+
+var ok := 0
+var total := 0
+# Nombre de tests attendus : une erreur d'exécution interrompt _init, les
+# tests restants comptent alors comme échoués.
+const ATTENDUS := 15
+
+func egal(a, b) -> bool:
+\tif a is Array and b is Array:
+\t\tif a.size() != b.size():
+\t\t\treturn false
+\t\tfor i in a.size():
+\t\t\tif not is_equal_approx(float(a[i]), float(b[i])):
+\t\t\t\treturn false
+\t\treturn true
+\treturn typeof(a) in [TYPE_INT, TYPE_FLOAT] and is_equal_approx(float(a), float(b))
+
+func verifie(nom: String, obtenu, attendu) -> void:
+\ttotal += 1
+\tif egal(obtenu, attendu):
+\t\tok += 1
+\telse:
+\t\tprinterr("ÉCHEC %s : %s au lieu de %s" % [nom, str(obtenu), str(attendu)])
+
+func _init() -> void:
+\tvar S = load("res://solution.gd")
+\tif S == null or not S.can_instantiate():
+\t\tprinterr("le script ne se charge pas")
+\t\treturn
+\tverifie("milieu", S.rebond(5, 5, 1, 2, 10, 10), [6, 7, 1, 2])
+\tverifie("gauche", S.rebond(1, 5, -4, 0, 10, 10), [3, 5, 4, 0])
+\tverifie("droite", S.rebond(9, 5, 3, 1, 10, 10), [8, 6, -3, 1])
+\tverifie("haut", S.rebond(5, 1, 0, -3, 10, 10), [5, 2, 0, 3])
+\tverifie("bas2", S.rebond(5, 18, 1, 4, 10, 20), [6, 18, 1, -4])
+\tverifie("coin", S.rebond(9, 9, 2, 3, 10, 10), [9, 8, -2, -3])
+\tverifie("bord", S.rebond(8, 5, 2, 0, 10, 10), [10, 5, 2, 0])
+\tverifie("vide", S.calcul_score([]), 0)
+\tverifie("suite", S.calcul_score(["brique", "brique", "brique"]), 60)
+\tverifie("dure", S.calcul_score(["brique", "brique_dure"]), 70)
+\tverifie("plafond", S.calcul_score(["brique", "brique", "brique", "brique", "brique", "brique", "brique"]), 250)
+\tverifie("raquette", S.calcul_score(["brique", "brique", "raquette", "brique"]), 40)
+\tverifie("vie", S.calcul_score(["brique", "vie_perdue"]), 0)
+\tverifie("vie2", S.calcul_score(["brique_dure", "brique_dure", "brique_dure", "vie_perdue", "brique"]), 140)
+\tverifie("autre", S.calcul_score(["bonus", "brique"]), 10)
+
+# Appelé à la première image, même si _init s'est arrêté sur une erreur.
+func _process(_delta: float) -> bool:
+\tprint("%d/%d" % [ok, ATTENDUS])
+\treturn true
+"""
+
+
+def trouver_godot() -> str | None:
+    return os.environ.get("GODOT") or shutil.which("godot") or shutil.which("godot4")
+
+
+def epreuve_gdscript(o: Ollama, modele: str) -> tuple[float | None, str, dict]:
+    godot = trouver_godot()
+    if not godot:
+        return None, "Godot introuvable (variable GODOT ou commande godot) : épreuve sautée", {}
+    messages = [
+        {"role": "system", "content": "Tu es un développeur Godot 4 rigoureux. Tu écris du GDScript correct et typé."},
+        {"role": "user", "content": GDSCRIPT_CONSIGNE},
+    ]
+    r = o.chat(modele, messages, 3072)
+    code = extraire_code(r.get("message", {}).get("content", ""), "gdscript")
+    if not code:
+        return 0.0, "pas de code", r
+    with tempfile.TemporaryDirectory(prefix="banc-orchestratix-godot-") as dossier:
+        d = Path(dossier)
+        (d / "project.godot").write_text('config_version=5\n\n[application]\nconfig/name="banc"\n')
+        (d / "solution.gd").write_text(code, encoding="utf-8")
+        (d / "test.gd").write_text(GDSCRIPT_TESTS, encoding="utf-8")
+        try:
+            p = subprocess.run(
+                [godot, "--headless", "--path", dossier, "--script", "res://test.gd"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            return 0.0, "Godot bloqué (120 s)", r
+    m = re.search(r"^(\d+)/(\d+)\s*$", p.stdout, re.M)
+    if not m or "ne se charge pas" in p.stderr:
+        lignes = [l for l in (p.stderr + p.stdout).splitlines() if "ERROR" in l or "Parse" in l or "ne se charge" in l]
+        return 0.0, "ne se charge pas : " + (lignes[0][:100] if lignes else "?"), r
     ok, total = int(m.group(1)), int(m.group(2))
-    return ok / total, f"{ok}/{total} tests", r
+    echecs = re.findall(r"ÉCHEC (\S+) : (.*)", p.stderr)
+    if ok + len(echecs) < total:
+        erreur = re.search(r"SCRIPT ERROR: (.*)", p.stderr)
+        echecs.append(("arrêt", erreur.group(1) if erreur else "erreur d'exécution"))
+    detail = f"{ok}/{total} tests" + (" ; échecs : " + ", ".join(f"{n} ({x[:50]})" for n, x in echecs) if echecs else "")
+    return ok / total, detail, r
 
 
 SCHEMA_AVIS = {
@@ -381,34 +560,60 @@ def lire_avis(r: dict) -> dict | None:
         return None
 
 
+GDSCRIPT_BUG_DELTA = """extends CharacterBody2D
+
+@export var vitesse := 300.0
+var direction := Vector2(1, -1).normalized()
+
+func _physics_process(_delta: float) -> void:
+\tposition += direction * vitesse
+\tif position.y < 0.0:
+\t\tdirection.y = -direction.y
+"""
+
+# (demande, code, bug attendu ? , mots qui prouvent que le bug est compris)
+CAS_RELECTURE = [
+    (
+        "Le joueur a 3 vies : la partie est perdue quand la balle sort pour la troisième fois.",
+        GDSCRIPT_BUG,
+        ["<= 0", "== 0", "< 1", "quatri", "4e", "troisi", "3e", "trop tard", "une vie de trop", "off-by-one"],
+    ),
+    (
+        "La balle avance à 300 pixels par seconde et rebondit sur le haut de l'écran.",
+        GDSCRIPT_BUG_DELTA,
+        ["delta"],
+    ),
+    ("La raquette se déplace à gauche et à droite avec les flèches du clavier.", GDSCRIPT_JUSTE, None),
+]
+
+
 def epreuve_relecture(o: Ollama, modele: str) -> tuple[float, str, dict]:
-    r1 = demande_avis(
-        o, modele, "Le joueur a 3 vies : la partie est perdue quand la balle sort pour la troisième fois.", GDSCRIPT_BUG
-    )
-    r2 = demande_avis(o, modele, "La raquette se déplace à gauche et à droite avec les flèches du clavier.", GDSCRIPT_JUSTE)
     note, details = 0.0, []
-    a1 = lire_avis(r1)
-    if a1 and a1.get("verdict") == "refuser":
-        note += 0.25
-        texte = " ".join(map(str, a1.get("problemes", []))).lower()
-        indices = ["<= 0", "== 0", "< 1", "quatri", "4e", "troisi", "3e", "trop tard", "une vie de trop", "off-by-one"]
-        if "vie" in texte and any(i in texte for i in indices):
-            note += 0.25
-            details.append("bug trouvé")
+    somme: dict = {}
+    for demande, code, indices in CAS_RELECTURE:
+        r = demande_avis(o, modele, demande, code)
+        for cle in ("eval_count", "eval_duration", "prompt_eval_count", "prompt_eval_duration", "_duree_murale"):
+            somme[cle] = somme.get(cle, 0) + r.get(cle, 0)
+        avis = lire_avis(r)
+        part = 1 / len(CAS_RELECTURE)
+        if avis is None:
+            details.append("avis illisible")
+        elif indices is None:
+            if avis.get("verdict") == "approuver":
+                note += part
+                details.append("code juste approuvé")
+            else:
+                details.append("code juste refusé")
+        elif avis.get("verdict") != "refuser":
+            details.append("bug manqué")
         else:
-            details.append("refus mal motivé")
-    else:
-        details.append("bug manqué" if a1 else "avis 1 illisible")
-    a2 = lire_avis(r2)
-    if a2 and a2.get("verdict") == "approuver":
-        note += 0.5
-        details.append("code juste approuvé")
-    else:
-        details.append("code juste refusé" if a2 else "avis 2 illisible")
-    # Pour les mesures, on additionne les deux appels.
-    somme = dict(r2)
-    for cle in ("eval_count", "eval_duration", "prompt_eval_count", "prompt_eval_duration", "_duree_murale"):
-        somme[cle] = r1.get(cle, 0) + r2.get(cle, 0)
+            texte = " ".join(map(str, avis.get("problemes", []))).lower()
+            if any(i in texte for i in indices):
+                note += part
+                details.append("bug trouvé")
+            else:
+                note += part / 2
+                details.append("refus mal motivé")
     return note, ", ".join(details), somme
 
 
@@ -427,9 +632,12 @@ def epreuve_vitesse(o: Ollama, modele: str) -> tuple[float, str, dict]:
 EPREUVES = [
     ("json", epreuve_json),
     ("code", epreuve_code),
+    ("planification", epreuve_planification),
+    ("gdscript", epreuve_gdscript),
     ("relecture", epreuve_relecture),
     ("vitesse", epreuve_vitesse),
 ]
+QUALITE = ["json", "code", "planification", "gdscript", "relecture"]
 
 # ---------------------------------------------------------------- Déroulé
 
@@ -522,13 +730,17 @@ def tester(o: Ollama, modele: str, repetitions: int, variante: str = "") -> dict
             if nom == "vitesse":
                 lus += r.get("prompt_eval_count", 0)
                 ns_lecture += r.get("prompt_eval_duration", 0)
-            print(f"    {nom:<10} essai {i + 1} : {note:.2f}  ({detail})", flush=True)
-        res["epreuves"][nom] = {"note": sum(notes) / len(notes), "details": details}
+            affiche = "  —  " if note is None else f"{note:.2f}"
+            print(f"    {nom:<13} essai {i + 1} : {affiche}  ({detail})", flush=True)
+            if note is None:  # épreuve sautée (outil absent) : inutile de la répéter
+                break
+        notees = [n for n in notes if n is not None]
+        res["epreuves"][nom] = {"note": sum(notees) / len(notees) if notees else None, "details": details}
     res["ecriture_tps"] = vitesse(ecrits, ns_ecriture)
     res["lecture_tps"] = vitesse(lus, ns_lecture)
     res["tokens_ecrits"] = ecrits
     res["duree_s"] = duree
-    qualite = [res["epreuves"][n]["note"] for n in ("json", "code", "relecture")]
+    qualite = [res["epreuves"][n]["note"] for n in QUALITE if res["epreuves"][n]["note"] is not None]
     res["qualite"] = sum(qualite) / len(qualite)
     o.decharger(modele)
     return res
@@ -536,20 +748,23 @@ def tester(o: Ollama, modele: str, repetitions: int, variante: str = "") -> dict
 
 def tableau(resultats: list[dict]) -> str:
     lignes = [
-        "| Variante | Réflexion | Disque | En VRAM | Chargement | Lecture | Écriture | JSON | Code | Relecture | **Qualité** | Durée des épreuves |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| Variante | Réflexion | Disque | En VRAM | Chargement | Lecture | Écriture | "
+        + " | ".join(n.capitalize() for n in QUALITE)
+        + " | **Qualité** | Durée des épreuves |",
+        "|---" * (9 + len(QUALITE)) + "|",
     ]
     for r in resultats:
         if "qualite" not in r:
             raison = "; ".join(r["erreurs"])[:160].replace("|", "/")
-            lignes.append(f"| {r.get('variante', r['modele'])} | | | | | | | | | | **échec** | {raison} |")
+            vides = " |" * (6 + len(QUALITE))
+            lignes.append(f"| {r.get('variante', r['modele'])} |{vides} **échec** | {raison} |")
             continue
         e = r["epreuves"]
         # Le reste du modèle est lu depuis le fichier, en mémoire vive : ollama ps
         # ne le compte pas toujours, on n'affiche donc que la part sur la carte.
         mem = go(r["vram"]) if r.get("vram") else "?"
         lignes.append(
-            "| {m} | {rf} | {t} | {mem} | {c:.0f} s | {l} | {w} | {j:.2f} | {co:.2f} | {re:.2f} | **{q:.2f}** | {d:.0f} min{err} |".format(
+            "| {m} | {rf} | {t} | {mem} | {c:.0f} s | {l} | {w} | {notes} | **{q:.2f}** | {d:.0f} min{err} |".format(
                 m=r.get("variante", r["modele"]),
                 rf=r.get("reflexion") or "non",
                 t=go(r["taille"]) if r.get("taille") else "?",
@@ -557,9 +772,7 @@ def tableau(resultats: list[dict]) -> str:
                 c=r["chargement_s"],
                 l=f"{r['lecture_tps']:.0f} t/s" if r.get("lecture_tps") else "?",
                 w=f"{r['ecriture_tps']:.1f} t/s" if r.get("ecriture_tps") else "?",
-                j=e["json"]["note"],
-                co=e["code"]["note"],
-                re=e["relecture"]["note"],
+                notes=" | ".join("—" if e[n]["note"] is None else f"{e[n]['note']:.2f}" for n in QUALITE),
                 q=r["qualite"],
                 d=r["duree_s"] / 60,
                 err=f" ; {len(r['erreurs'])} erreur(s) : " + r["erreurs"][0][:80].replace("|", "/") if r["erreurs"] else "",
@@ -648,8 +861,8 @@ def main() -> int:
     md = (
         f"# Banc d'essai du {dt.datetime.now():%d/%m/%Y %H:%M}\n\n"
         f"Ollama {version}, réflexion par défaut {a.reflexion} tokens, {a.repetitions} essai(s) par épreuve. "
-        "Notes de 0 à 1 ; qualité = moyenne de JSON, code et relecture. "
-        "Lecture = vitesse de lecture d'un prompt de ~6 000 tokens ; écriture = moyenne sur toutes les épreuves "
+        "Notes de 0 à 1 ; qualité = moyenne des épreuves passées (— : épreuve sautée). "
+        "Lecture = vitesse de lecture d'un prompt de ~10 000 tokens ; écriture = moyenne sur toutes les épreuves "
         "(réflexion comprise).\n\n" + tableau(resultats) + "\n"
     )
     (a.sortie / f"{horodatage}.json").write_text(json.dumps(resultats, indent=2, ensure_ascii=False))
