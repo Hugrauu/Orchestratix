@@ -18,11 +18,12 @@ cd ~/Depots/Orchestratix
 
 1. **Paquets** : outils de compilation, git, Docker et `docker compose` (vous êtes ajouté au groupe `docker`), bibliothèques OpenGL pour la fenêtre.
 2. **Orchestratix** : Rust (rustup) si besoin, puis compilation et installation dans `~/.local/bin` de la commande `orchestratix`, du service `orchestratixd` et de la fenêtre `orchestratix-bureau`, avec son entrée « Orchestratix » dans le menu des applications.
-3. **Ollama** : installé ou mis à jour (0.30 au moins), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement du modèle des agents (environ 24 Go).
-4. **Forgejo** : la forge (version 15 LTS) et son exécuteur de CI, dans Docker, sur http://127.0.0.1:3000 seulement ; votre compte administrateur et un compte par agent, chacun avec son jeton ; un dépôt de jeu privé (projet Godot 4 vide et tests GUT en CI) prêt pour l'équipe.
-5. **Réglages** : `~/.config/orchestratix/env` (adresses, jetons, modèle, dépôt courant), chargé par `~/.bashrc` et lu par la fenêtre et le service.
-6. **Service** : `orchestratixd`, service systemd de l'utilisateur, démarré avec la machine même sans session ouverte ; il sert la page web de pilotage.
-7. **VPN du téléphone** (avec `--hote`, retenu pour les fois suivantes) : WireGuard entre le PC et le téléphone, et deux QR codes à scanner.
+3. **Godot 4.7.2** (version officielle, la même que la CI des agents) avec la commande `godot` : pour le banc d'essai des modèles et pour lancer le jeu.
+4. **Ollama** : installé ou mis à jour (0.30 au moins), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement du modèle des agents (environ 24 Go).
+5. **Forgejo** : la forge (version 15 LTS) et son exécuteur de CI, dans Docker, sur http://127.0.0.1:3000 seulement ; votre compte administrateur et un compte par agent, chacun avec son jeton ; un dépôt de jeu privé (projet Godot 4 vide et tests GUT en CI) prêt pour l'équipe.
+6. **Réglages** : `~/.config/orchestratix/env` (adresses, jetons, modèle, dépôt courant), chargé par `~/.bashrc` et lu par la fenêtre et le service.
+7. **Service** : `orchestratixd`, service systemd de l'utilisateur, démarré avec la machine même sans session ouverte ; il sert la page web de pilotage.
+8. **VPN du téléphone** (avec `--hote`, retenu pour les fois suivantes) : WireGuard entre le PC et le téléphone, et deux QR codes à scanner.
 
 À la fin, le script liste ce qu'il ne peut pas faire lui-même, par exemple :
 
@@ -30,7 +31,7 @@ cd ~/Depots/Orchestratix
 - rediriger le port UDP 51820 de la box vers le PC (Freebox : Paramètres de la Freebox › Gestion des ports) et lui donner un bail DHCP statique ;
 - se déconnecter et se reconnecter une fois, pour utiliser Docker sans sudo.
 
-Options utiles (`./installer.sh --aide`) : `--modele NOM`, `--depot NOM`, `--sans-modele`, `--sans-interface`, `--sans-forgejo`, `--sans-ollama`.
+Options utiles (`./installer.sh --aide`) : `--modele NOM`, `--depot NOM`, `--sans-modele`, `--sans-interface`, `--sans-forgejo`, `--sans-ollama`, `--sans-godot`.
 
 Pour la mise à jour courante, le bouton « Mettre à jour » de la page web suffit (git pull, recompilation, redémarrage du service, sans sudo). Relancez `./installer.sh` quand une mise à jour touche aux paquets, à Ollama ou à Forgejo.
 
