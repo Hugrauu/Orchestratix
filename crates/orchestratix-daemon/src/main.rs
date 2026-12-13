@@ -9,8 +9,11 @@
 //! - `ORCHESTRATIX_WEB_ADRESSE` : adresse d'écoute de la page
 //!   (défaut `127.0.0.1:7878`, `non` pour ne pas la servir) ;
 //! - `ORCHESTRATIX_WEB_JETON` : jeton d'entrée (sans jeton, pas de page) ;
-//! - `ORCHESTRATIX_DB` : base d'Orchestratix.
+//! - `ORCHESTRATIX_DB` : base d'Orchestratix ;
+//! - `ORCHESTRATIX_SOURCES` : dossier des sources, pour le bouton « Mettre à
+//!   jour » (écrit par `installer.sh`).
 
+mod update;
 mod web;
 
 use std::net::SocketAddr;
@@ -65,6 +68,10 @@ fn web_config(settings: &[(String, String)]) -> Result<web::Config, String> {
         .map(PathBuf::from)
         .or_else(orchestratix_store::default_path)
         .ok_or("impossible de trouver la base : définissez ORCHESTRATIX_DB")?;
+    let updater = get("ORCHESTRATIX_SOURCES").map(|sources| update::Updater {
+        sources: sources.into(),
+        log: base.with_file_name("mise-a-jour.log"),
+    });
     let launcher =
         Launcher::new(default_program(), Some(base.clone())).with_settings(settings.to_vec());
     Ok(web::Config {
@@ -72,6 +79,7 @@ fn web_config(settings: &[(String, String)]) -> Result<web::Config, String> {
         token,
         base,
         launcher,
+        updater,
     })
 }
 
