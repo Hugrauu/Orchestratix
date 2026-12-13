@@ -6,8 +6,10 @@ des agents, mesures de vitesse et de mémoire, puis suppression du modèle
 s'il a été téléchargé pour l'occasion (le SSD est petit). Les résultats
 vont dans un tableau Markdown et un fichier JSON.
 
-    python3 scripts/comparer-modeles.py
-    python3 scripts/comparer-modeles.py qwen3.6:35b-a3b qwen4:35b-a3b --repetitions 3
+    python3 benchmark/comparer-modeles.py
+    python3 benchmark/comparer-modeles.py qwen3.6:35b-a3b qwen4:35b-a3b@reflexion=8192 --repetitions 3
+
+Voir benchmark/README.md.
 
 Épreuves (notées de 0 à 1) :
   json       découper un objectif en tickets, réponse imposée par un schéma
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 import re
@@ -36,12 +39,29 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+# Variante = modèle, suivi éventuellement de « @réglage=valeur,… ». Réglages :
+#   reflexion=N   tokens de réflexion (0 : réponse directe)
+#   ctx=N         fenêtre de contexte de base (avant réflexion)
+#   autre=N       option Ollama passée telle quelle (draft_num_predict, num_batch…)
+# Les variantes d'un même modèle se suivent : il n'est téléchargé qu'une fois.
 MODELES_PAR_DEFAUT = [
+    # Le modèle actuel, avec trois budgets de réflexion.
+    "qwen3.6:35b-a3b@reflexion=0",
     "qwen3.6:35b-a3b",
+    "qwen3.6:35b-a3b@reflexion=8192",
+    # Même modèle, quantification plus fine (26,6 Go).
     "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q5_K_XL",
+    # Le plus récent (36 Go, Ollama >= 0.40.21), avec et sans prédiction multi-tokens.
     "qwen4:35b-a3b",
+    "qwen4:35b-a3b@draft_num_predict=0",
+    # Replis plus légers.
+    "gpt-oss:20b",
+    "qwen3-coder:30b",
+    "glm-4.7-flash",
 ]
 CONTEXTE = 16_384
+# Après autant d'erreurs de suite, le modèle est déclaré en échec et on passe au suivant.
+MAX_ERREURS = 2
 TEMPERATURE = 0.2
 
 # ---------------------------------------------------------------- Ollama
@@ -55,6 +75,8 @@ class Ollama:
     def __init__(self, url: str, reflexion: int, delai: int):
         self.url = url.rstrip("/")
         self.reflexion = reflexion
+        self.contexte = CONTEXTE
+        self.options: dict = {}
         self.delai = delai
         self.sans_reflexion: set[str] = set()
 
@@ -76,8 +98,21 @@ class Ollama:
             except ValueError:
                 pass
             raise ErreurOllama(f"{e.code} : {texte}") from None
-        except (urllib.error.URLError, TimeoutError) as e:
-            raise ErreurOllama(str(e)) from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
+            # Connexion coupée (Ollama planté ou relancé), délai dépassé,
+            # réponse illisible : tout devient une erreur du modèle testé.
+            raise ErreurOllama(f"{type(e).__name__} : {e}") from None
+
+    def attendre(self, secondes: int = 120) -> bool:
+        """Après un plantage, attend qu'Ollama réponde de nouveau (systemd le relance)."""
+        fin = time.monotonic() + secondes
+        while time.monotonic() < fin:
+            try:
+                self.requete("/api/version", delai=5)
+                return True
+            except ErreurOllama:
+                time.sleep(3)
+        return False
 
     def installes(self) -> dict[str, int]:
         return {m["name"]: m.get("size", 0) for m in self.requete("/api/tags").get("models", [])}
@@ -91,10 +126,11 @@ class Ollama:
         except ErreurOllama:
             pass
 
-    def chat(self, modele: str, messages: list[dict], max_tokens: int, schema=None, contexte=CONTEXTE):
+    def chat(self, modele: str, messages: list[dict], max_tokens: int, schema=None, contexte=None):
         """Un appel comme ceux d'Orchestratix : réflexion avec son budget ajouté."""
         pense = self.reflexion > 0 and modele not in self.sans_reflexion
         extra = self.reflexion if pense else 0
+        contexte = contexte or self.contexte
         corps = {
             "model": modele,
             "messages": messages,
@@ -105,6 +141,7 @@ class Ollama:
                 "temperature": TEMPERATURE,
                 "num_ctx": contexte + extra,
                 "num_predict": max_tokens + extra,
+                **self.options,
             },
         }
         if schema is not None:
@@ -418,8 +455,29 @@ def supprimer(modele: str) -> None:
     print(f"  {modele} supprimé (espace libre : {go(espace_libre())}).")
 
 
-def tester(o: Ollama, modele: str, repetitions: int) -> dict:
-    res: dict = {"modele": modele, "epreuves": {}, "erreurs": []}
+def lire_variante(texte: str) -> tuple[str, dict]:
+    """« modele@reflexion=0,draft_num_predict=0 » → (modele, réglages)."""
+    modele, _, reste = texte.partition("@")
+    reglages = {}
+    for morceau in filter(None, reste.split(",")):
+        cle, egal, valeur = morceau.partition("=")
+        if not egal:
+            raise SystemExit(f"Réglage illisible dans {texte!r} : {morceau!r} (attendu cle=valeur)")
+        try:
+            reglages[cle.strip()] = json.loads(valeur)
+        except ValueError:
+            reglages[cle.strip()] = valeur
+    return modele, reglages
+
+
+def regler(o: Ollama, reglages: dict, reflexion: int) -> None:
+    o.reflexion = int(reglages.get("reflexion", reflexion))
+    o.contexte = int(reglages.get("ctx", CONTEXTE))
+    o.options = {k: v for k, v in reglages.items() if k not in ("reflexion", "ctx")}
+
+
+def tester(o: Ollama, modele: str, repetitions: int, variante: str = "") -> dict:
+    res: dict = {"modele": modele, "variante": variante or modele, "epreuves": {}, "erreurs": []}
     taille = o.installes().get(modele)
     res["taille"] = taille
     # Chargement à froid, mesuré à part.
@@ -428,24 +486,34 @@ def tester(o: Ollama, modele: str, repetitions: int) -> dict:
     try:
         r = o.chat(modele, [{"role": "user", "content": "Réponds juste : prêt."}], 16)
     except ErreurOllama as e:
-        res["erreurs"].append(f"chargement : {e}")
+        res["erreurs"].append(f"chargement impossible : {e}")
+        o.attendre()
         return res
     res["chargement_s"] = time.monotonic() - debut
-    res["reflexion"] = modele not in o.sans_reflexion and o.reflexion > 0
+    res["reflexion"] = o.reflexion if modele not in o.sans_reflexion else 0
     for m in o.charges():
         if m.get("name") == modele or m.get("model") == modele:
             res["memoire"] = m.get("size", 0)
             res["vram"] = m.get("size_vram", 0)
     ecrits = ns_ecriture = lus = ns_lecture = 0
     duree = 0.0
+    erreurs_de_suite = 0
     for nom, epreuve in EPREUVES:
         notes, details = [], []
         for i in range(repetitions):
-            try:
-                note, detail, r = epreuve(o, modele)
-            except ErreurOllama as e:
-                note, detail, r = 0.0, f"erreur : {e}", {}
-                res["erreurs"].append(f"{nom} {i + 1} : {e}")
+            if erreurs_de_suite >= MAX_ERREURS:
+                note, detail, r = 0.0, "non passée (modèle en échec)", {}
+            else:
+                try:
+                    note, detail, r = epreuve(o, modele)
+                    erreurs_de_suite = 0
+                except Exception as e:  # noqa: BLE001 - un modèle cassé ne doit pas arrêter le banc
+                    note, detail, r = 0.0, f"erreur : {e}", {}
+                    res["erreurs"].append(f"{nom} {i + 1} : {e}")
+                    erreurs_de_suite += 1
+                    if not o.attendre():
+                        res["erreurs"].append("Ollama ne répond plus")
+                        erreurs_de_suite = MAX_ERREURS
             notes.append(note)
             details.append(detail)
             ecrits += r.get("eval_count", 0)
@@ -468,21 +536,22 @@ def tester(o: Ollama, modele: str, repetitions: int) -> dict:
 
 def tableau(resultats: list[dict]) -> str:
     lignes = [
-        "| Modèle | Disque | En VRAM | Chargement | Lecture | Écriture | JSON | Code | Relecture | **Qualité** | Durée des épreuves |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| Variante | Réflexion | Disque | En VRAM | Chargement | Lecture | Écriture | JSON | Code | Relecture | **Qualité** | Durée des épreuves |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in resultats:
         if "qualite" not in r:
-            lignes.append(f"| {r['modele']} | | | | | | | | | échec | {'; '.join(r['erreurs'])[:120]} |")
+            raison = "; ".join(r["erreurs"])[:160].replace("|", "/")
+            lignes.append(f"| {r.get('variante', r['modele'])} | | | | | | | | | | **échec** | {raison} |")
             continue
         e = r["epreuves"]
         # Le reste du modèle est lu depuis le fichier, en mémoire vive : ollama ps
         # ne le compte pas toujours, on n'affiche donc que la part sur la carte.
         mem = go(r["vram"]) if r.get("vram") else "?"
         lignes.append(
-            "| {m}{rf} | {t} | {mem} | {c:.0f} s | {l} | {w} | {j:.2f} | {co:.2f} | {re:.2f} | **{q:.2f}** | {d:.0f} min |".format(
-                m=r["modele"],
-                rf="" if r.get("reflexion") else " (sans réflexion)",
+            "| {m} | {rf} | {t} | {mem} | {c:.0f} s | {l} | {w} | {j:.2f} | {co:.2f} | {re:.2f} | **{q:.2f}** | {d:.0f} min{err} |".format(
+                m=r.get("variante", r["modele"]),
+                rf=r.get("reflexion") or "non",
                 t=go(r["taille"]) if r.get("taille") else "?",
                 mem=mem,
                 c=r["chargement_s"],
@@ -493,6 +562,7 @@ def tableau(resultats: list[dict]) -> str:
                 re=e["relecture"]["note"],
                 q=r["qualite"],
                 d=r["duree_s"] / 60,
+                err=f" ; {len(r['erreurs'])} erreur(s) : " + r["erreurs"][0][:80].replace("|", "/") if r["erreurs"] else "",
             )
         )
     return "\n".join(lignes)
@@ -500,7 +570,12 @@ def tableau(resultats: list[dict]) -> str:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Compare des modèles Ollama sur des épreuves proches d'Orchestratix.")
-    p.add_argument("modeles", nargs="*", default=MODELES_PAR_DEFAUT, help="modèles Ollama (défaut : %(default)s)")
+    p.add_argument(
+        "modeles",
+        nargs="*",
+        default=MODELES_PAR_DEFAUT,
+        help="variantes : modèle Ollama, suivi éventuellement de @reflexion=N,ctx=N,option=valeur (défaut : %(default)s)",
+    )
     p.add_argument("--repetitions", type=int, default=2, help="essais par épreuve (défaut : 2)")
     p.add_argument(
         "--reflexion",
@@ -513,7 +588,8 @@ def main() -> int:
     p.add_argument(
         "--sortie",
         type=Path,
-        default=Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "orchestratix/bancs",
+        default=Path(__file__).resolve().parent / "resultats",
+        help="dossier des résultats (défaut : benchmark/resultats du dépôt)",
     )
     p.add_argument("--delai", type=int, default=1800, help="délai maximal d'un appel, en secondes (défaut : 1800)")
     a = p.parse_args()
@@ -528,26 +604,50 @@ def main() -> int:
     a.sortie.mkdir(parents=True, exist_ok=True)
     horodatage = dt.datetime.now().strftime("%Y-%m-%d-%H%M")
     resultats: list[dict] = []
-    for modele in a.modeles:
-        print(f"\n==> {modele}", flush=True)
-        present = modele in o.installes()
-        if not present and not telecharger(modele):
-            resultats.append({"modele": modele, "erreurs": ["téléchargement impossible (nom, espace disque ou version d'Ollama)"]})
+    variantes = [(v, *lire_variante(v)) for v in a.modeles]
+    telecharges: set[str] = set()
+    echecs: set[str] = set()
+    for i, (variante, modele, reglages) in enumerate(variantes):
+        print(f"\n==> {variante}", flush=True)
+        if modele in echecs:
+            resultats.append({"modele": modele, "variante": variante, "erreurs": ["téléchargement impossible"]})
             continue
+        if modele not in o.installes():
+            if not telecharger(modele):
+                echecs.add(modele)
+                resultats.append(
+                    {
+                        "modele": modele,
+                        "variante": variante,
+                        "erreurs": [
+                            "téléchargement impossible (nom inconnu, disque plein ou Ollama trop ancien : "
+                            "voir le message d'ollama pull plus haut)"
+                        ],
+                    }
+                )
+                continue
+            telecharges.add(modele)
+        regler(o, reglages, a.reflexion)
+        dernier = all(m != modele for _, m, _ in variantes[i + 1 :])
         try:
-            resultats.append(tester(o, modele, a.repetitions))
+            resultats.append(tester(o, modele, a.repetitions, variante))
+        except Exception as e:  # noqa: BLE001
+            resultats.append({"modele": modele, "variante": variante, "erreurs": [f"plantage du banc : {e!r}"]})
+            o.attendre()
         except KeyboardInterrupt:
             print("\nInterrompu.")
+            dernier = True
             break
         finally:
-            if not present and not a.garder:
+            # Le modèle téléchargé part dès sa dernière variante testée.
+            if dernier and modele in telecharges and not a.garder:
                 o.decharger(modele)
                 supprimer(modele)
-        # Sauvegarde au fil de l'eau : rien n'est perdu si le banc s'arrête.
-        (a.sortie / f"{horodatage}.json").write_text(json.dumps(resultats, indent=2, ensure_ascii=False))
+            # Sauvegarde au fil de l'eau : rien n'est perdu si le banc s'arrête.
+            (a.sortie / f"{horodatage}.json").write_text(json.dumps(resultats, indent=2, ensure_ascii=False))
     md = (
         f"# Banc d'essai du {dt.datetime.now():%d/%m/%Y %H:%M}\n\n"
-        f"Ollama {version}, réflexion {a.reflexion} tokens, {a.repetitions} essai(s) par épreuve. "
+        f"Ollama {version}, réflexion par défaut {a.reflexion} tokens, {a.repetitions} essai(s) par épreuve. "
         "Notes de 0 à 1 ; qualité = moyenne de JSON, code et relecture. "
         "Lecture = vitesse de lecture d'un prompt de ~6 000 tokens ; écriture = moyenne sur toutes les épreuves "
         "(réflexion comprise).\n\n" + tableau(resultats) + "\n"
