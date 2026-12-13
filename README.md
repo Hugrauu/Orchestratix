@@ -107,6 +107,10 @@ Tous les agents partagent par défaut **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`, li
 - Le modèle réfléchit avant chaque réponse, avec 4 096 tokens de réflexion en plus du budget de la réponse (`ORCHESTRATIX_REFLEXION` ou `--reflexion`, 0 pour répondre directement). C'est plus lent, mais les réponses sont plus sûres. Un modèle qui ne sait pas réfléchir répond directement.
 - Pour revenir à l'ancien modèle, ou en essayer un autre : `ORCHESTRATIX_MODELE=qwen2.5-coder:7b` dans `~/.config/orchestratix/env`, ou `./installer.sh --modele NOM`. Les variables `ORCHESTRATIX_MODELE_RELECTEUR`, `_TESTEUR`, `_CHEF`, `_RESPONSABLE_DEV` et `_QUALITE` changent le modèle d'un seul rôle.
 
+### Comparer des modèles
+
+Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
+
 ## Prérequis (installation à la main)
 
 - Ubuntu 26.04 (seule cible visée).
