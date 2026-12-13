@@ -87,6 +87,43 @@ struct CpuTimes {
     total: u64,
 }
 
+impl MachineStats {
+    /// Une ligne : « CPU 12 % · RAM 9,1 / 31,3 Go · GPU 98 % · VRAM 7,2 / 8,0 Go
+    /// · 71 °C · disque 120,4 / 238,5 Go ». Une valeur illisible vaut « ? ».
+    pub fn summary(&self) -> String {
+        let pair = |u: Option<u64>, tot: Option<u64>| match (u, tot) {
+            (Some(u), Some(t)) => format!(
+                "{} / {}",
+                gigabytes(u).trim_end_matches(" Go"),
+                gigabytes(t)
+            ),
+            _ => "?".into(),
+        };
+        let pct = |p: Option<f32>| p.map(|p| format!("{p:.0} %")).unwrap_or_else(|| "?".into());
+        let mut line = format!(
+            "CPU {} · RAM {}",
+            pct(self.cpu_percent),
+            pair(self.ram_used, self.ram_total)
+        );
+        if let Some(g) = &self.gpu {
+            let temp = g
+                .temperature
+                .map(|c| format!(" · {c:.0} °C"))
+                .unwrap_or_default();
+            line.push_str(&format!(
+                " · GPU {} · VRAM {}{temp}",
+                pct(g.busy_percent),
+                pair(g.vram_used, g.vram_total)
+            ));
+        }
+        line.push_str(&format!(
+            " · disque {}",
+            pair(self.disk_used, self.disk_total)
+        ));
+        line
+    }
+}
+
 impl MachineSampler {
     /// Relevés de cette machine ; `disk` est un dossier du disque à
     /// surveiller (celui de la base, en général).

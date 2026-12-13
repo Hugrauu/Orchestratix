@@ -69,13 +69,15 @@ La fenêtre ne fait que lire la base et lancer `orchestratix` : aucune règle n'
 
 ## Piloter depuis le téléphone
 
-Le service `orchestratixd` (installé et démarré par `installer.sh`, service systemd de l'utilisateur) tourne seul, même sans session ouverte ni fenêtre. Il sert une page web légère (HTML sans JavaScript, environ 7 Mo de RAM, rien sur la carte graphique) qui n'est calculée que lorsqu'on l'ouvre :
+Le service `orchestratixd` (installé et démarré par `installer.sh`, service systemd de l'utilisateur) tourne seul, même sans session ouverte ni fenêtre. Il sert une page web légère (HTML sans JavaScript, quelques Mo de RAM, rien sur la carte graphique) qui n'est calculée que lorsqu'on l'ouvre. Elle est rangée en onglets :
 
-- les questions du chef de projet, avec un champ pour répondre (`orchestratix repondre`) ;
-- lancer ou arrêter l'équipe, l'état de chaque agent, la file GPU, les tâches et les exigences ;
-- un nouvel objectif (cadré par le chef de projet) ou un ticket direct sur le dépôt courant ;
-- une ligne de commande (mêmes commandes que dans le terminal ; une commande d'agent devient un ordre si l'équipe travaille), avec la sortie de chaque commande ;
-- les ordres en attente, les tickets ouverts, la CI et le journal.
+- **Accueil** : l'équipe (bouton pour la lancer ou l'arrêter), les questions du chef de projet avec un champ pour répondre (`orchestratix repondre`), les dernières nouvelles ;
+- **Équipe** : chaque agent, la file GPU, l'état de la machine et sa consommation ;
+- **Tickets** : nouvel objectif (cadré par le chef de projet) ou ticket direct sur le dépôt courant, ordres en attente, tickets ouverts, CI ;
+- **Métriques** : celles d'`orchestratix metriques`, les exigences conformes et l'électricité ;
+- **Journal** ;
+- **Commandes** : mêmes commandes que dans le terminal (une commande d'agent devient un ordre si l'équipe travaille), avec la sortie de chacune ;
+- **Mise à jour** : `deploy/acces-distant/mettre-a-jour.sh` (git pull sur `main`, recompilation des programmes installés, redémarrage du service), sans sudo ; l'équipe continue de travailler. Le dépôt local doit être sur `main` sans modification. Les paquets, Ollama et Forgejo restent l'affaire d'`./installer.sh`.
 
 Comme la fenêtre, la page ne fait que lire la base et lancer `orchestratix`. Elle est réservée au VPN : aucun service dans le cloud.
 
@@ -85,7 +87,9 @@ deploy/acces-distant/wireguard.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX
 
 Le script crée un VPN WireGuard entre le PC (10.66.0.1) et le téléphone, démarré avec la machine, fait écouter la page sur `10.66.0.1:7878` et affiche deux QR codes : la configuration à scanner dans l'application WireGuard du téléphone, puis le lien d'entrée (avec le jeton `ORCHESTRATIX_WEB_JETON`, à ouvrir une seule fois : un cookie garde ensuite l'accès). Il reste à rediriger le port UDP 51820 de la box vers le PC. `--hote` doit être l'adresse publique de la box (Freebox : Paramètres › Nom de domaine, `xxx.freeboxos.fr`), jamais une adresse locale comme 192.168.1.254 ; relancer le script avec une autre adresse met à jour la configuration et réaffiche le QR code. `--appareil NOM` ajoute un autre appareil.
 
-Réglages (`~/.config/orchestratix/env`) : `ORCHESTRATIX_WEB_ADRESSE` (défaut `127.0.0.1:7878`, `non` pour couper la page) et `ORCHESTRATIX_WEB_JETON`. Journal : `journalctl --user -u orchestratixd`.
+`deploy/acces-distant/desactiver-vpn.sh` coupe le VPN (plus aucun accès de l'extérieur, même après un redémarrage) et `activer-vpn.sh` le rallume ; la configuration et les appareils sont gardés.
+
+Réglages (`~/.config/orchestratix/env`) : `ORCHESTRATIX_WEB_ADRESSE` (défaut `127.0.0.1:7878`, `non` pour couper la page), `ORCHESTRATIX_WEB_JETON` et `ORCHESTRATIX_SOURCES` (dossier des sources, pour la mise à jour). Journal : `journalctl --user -u orchestratixd`.
 
 ## Installation en une commande
 

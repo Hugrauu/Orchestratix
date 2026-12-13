@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 orchestratix-core.workspace = true
 orchestratix-store.workspace = true
+orchestratix-agents.workspace = true
 orchestratix-view.workspace = true
 axum.workspace = true
 serde.workspace = true
