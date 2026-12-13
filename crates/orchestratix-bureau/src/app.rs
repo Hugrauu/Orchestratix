@@ -11,8 +11,8 @@ use orchestratix_store::{Question, Store, TicketEvent};
 use orchestratix_view::machine::{energy_label, gigabytes, megabytes};
 use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot};
 
-use crate::command::{COMMANDS, Launcher, Run, interrupt};
 use crate::style::{self, BORDER, CARD, MUTED, QUESTION};
+use orchestratix_view::command::{COMMANDS, Launcher, Run, interrupt};
 
 /// Intervalle entre deux lectures de la base et de la machine.
 const REFRESH: Duration = Duration::from_secs(1);

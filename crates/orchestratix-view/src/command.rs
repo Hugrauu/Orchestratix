@@ -1,6 +1,7 @@
-//! Les commandes lancées depuis l'interface passent par le programme
-//! `orchestratix` lui-même : mêmes options, mêmes règles (une commande
-//! d'agent devient un ordre si l'équipe travaille), aucune logique recopiée.
+//! Les commandes lancées depuis les interfaces (la fenêtre et la page web du
+//! démon) passent par le programme `orchestratix` lui-même : mêmes options,
+//! mêmes règles (une commande d'agent devient un ordre si l'équipe
+//! travaille), aucune logique recopiée.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
