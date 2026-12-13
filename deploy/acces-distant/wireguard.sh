@@ -4,6 +4,9 @@
 #
 #   deploy/acces-distant/wireguard.sh --hote ADRESSE [--appareil NOM] [--port 51820]
 #
+# installer.sh --hote ADRESSE le lance pour vous. --sans-telephone n'affiche
+# pas les QR codes (appareil déjà configuré).
+#
 # ADRESSE : l'adresse publique de votre box (IPv4 fixe, ou nom DynDNS
 # fourni par la box, par exemple xxx.freeboxos.fr).
 #
@@ -29,6 +32,7 @@ PORT=51820
 PORT_WEB=7878
 HOTE=""
 APPAREIL=telephone
+TELEPHONE=1
 CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/orchestratix
 ENV_FILE=$CONFIG_DIR/env
 CLIENTS_DIR=$CONFIG_DIR/wireguard
@@ -41,7 +45,7 @@ attention() { printf '\033[1;33m    Attention : %s\033[0m\n' "$*"; }
 echec() { printf '\033[1;31mErreur : %s\033[0m\n' "$*" >&2; exit 1; }
 
 aide() {
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -49,6 +53,7 @@ while [ $# -gt 0 ]; do
         --hote) HOTE=${2:-}; shift ;;
         --appareil) APPAREIL=${2:-}; shift ;;
         --port) PORT=${2:-}; shift ;;
+        --sans-telephone) TELEPHONE=0 ;;
         --aide|-h|--help) aide; exit 0 ;;
         *) echo "Option inconnue : $1" >&2; aide >&2; exit 2 ;;
     esac
@@ -172,6 +177,11 @@ systemctl --user restart orchestratixd.service \
 LIEN="http://$ADRESSE_WEB/entrer?jeton=$ORCHESTRATIX_WEB_JETON"
 info "La page écoute sur http://$ADRESSE_WEB (dans le VPN seulement)."
 
+if [ "$TELEPHONE" = 0 ]; then
+    info "Appareil déjà configuré. Pour revoir ses QR codes : deploy/acces-distant/wireguard.sh --hote $HOTE"
+    exit 0
+fi
+
 # ---------------------------------------------------------------- Téléphone
 etape "Sur le téléphone"
 cat <<EOF
@@ -189,7 +199,7 @@ info "Ensuite, la page est simplement http://$ADRESSE_WEB (à mettre en favori).
 
 # ---------------------------------------------------------------- Box
 etape "Sur la box (une seule fois)"
-IP_LOCALE=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+IP_LOCALE=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)
 cat <<EOF
     Redirigez le port UDP $PORT vers ce PC (${IP_LOCALE:-son adresse locale}),
     dans l'interface de la box (« redirection de ports » ou « NAT/PAT »).
