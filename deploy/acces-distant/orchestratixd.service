@@ -1,0 +1,18 @@
+# Service utilisateur d'Orchestratix (installé par installer.sh dans
+# ~/.config/systemd/user/). Il sert la page web de pilotage et lance
+# l'équipe à la demande. Les réglages sont lus dans ~/.config/orchestratix/env.
+[Unit]
+Description=Orchestratix : service de fond et page web de pilotage
+After=network-online.target
+
+[Service]
+ExecStart=@BIN_DIR@/orchestratixd
+Restart=on-failure
+RestartSec=5
+# Redémarrer le service ne doit pas couper l'équipe qu'il a lancée.
+KillMode=process
+# La machine est aux modèles : le service passe après eux.
+Nice=5
+
+[Install]
+WantedBy=default.target

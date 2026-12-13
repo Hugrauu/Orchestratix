@@ -6,7 +6,7 @@
 //! quand elle est cachée : la machine reste aux modèles.
 
 mod app;
-mod command;
+use orchestratix_view::command;
 mod office;
 mod style;
 

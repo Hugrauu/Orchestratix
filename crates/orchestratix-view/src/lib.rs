@@ -5,6 +5,7 @@
 //! (par exemple [`manager::pending_steps`]) : l'interface ne refait aucune
 //! règle de son côté. S'y ajoute le relevé de la machine ([`machine`]).
 
+pub mod command;
 pub mod machine;
 
 use std::collections::{BTreeSet, HashSet};

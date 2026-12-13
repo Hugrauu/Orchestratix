@@ -21,7 +21,7 @@ Le premier usage visé est une équipe de développement logiciel agile et auton
 - l'agent testeur, en TDD : il écrit d'abord les tests GUT du ticket sur une nouvelle branche, puis, une fois le code poussé par le développeur, attend la CI de Forgejo et renvoie le journal des tests au développeur en cas d'échec ;
 - l'agent chef de projet : il découpe un objectif en tickets ordonnés, reprend les tickets bloqués (relance depuis la branche principale ou redécoupage) et calcule les métriques du projet ;
 - l'agent intégrateur, sans modèle : il fusionne (squash) la pull request approuvée et testée, met d'abord la branche à jour si `main` a avancé, puis ferme le ticket ;
-- un squelette de service de fond `orchestratixd` qui démarre et s'arrête proprement ;
+- un service de fond `orchestratixd` (service systemd) qui sert la page web de pilotage à distance, voir « Piloter depuis le téléphone » ;
 - une ligne de commande `orchestratix` : `postes`, `modeles`, `demander`, `ticket`, `questions`, `repondre`, `exigence`, `verification`, `matrice`, `documents`, `depot`, `travailler`, `relire`, `tester`, `integrer`, `cycle`, `objectif`, `debloquer`, `equipe`, `synchroniser`, `menage`, `audit`, `recette`, `livrer`, `metriques`, `etat` ;
 - le dépôt courant, sur lequel travaillent les agents : `orchestratix depot liste` (dépôts Forgejo accessibles), `depot choisir proprietaire/nom` (écrit `ORCHESTRATIX_DEPOT` dans `~/.config/orchestratix/env`), `depot creer NOM --objectif "instructions"` (dépôt privé avec un projet Godot 4 vide, les tests GUT en CI et les comptes des agents, qui devient le dépôt courant ; les instructions deviennent un objectif que le chef de projet cadre au prochain tour de l'équipe). `objectif`, `matrice` et `audit` prennent le dépôt courant si `--depot` est omis ;
 - `orchestratix etat` (ou `etat --suivre`) : qui travaille et sur quel ticket, qui attend son tour, la file GPU (modèle, débit), les tickets, la CI, les questions en attente et l'état de la machine (CPU, RAM, GPU, VRAM, température, disque) et sa consommation électrique : la carte graphique est mesurée par le pilote amdgpu, le processeur par son compteur RAPL s'il est lisible (sinon estimé d'après sa charge, de 10 à 65 W), le reste du PC compté 30 W ; l'énergie est cumulée par séance et au total. `orchestratix equipe` note son activité dans la base au fil de l'eau ; c'est ce que lira l'interface graphique ;
@@ -37,13 +37,13 @@ crates/
   orchestratix-scheduler/     file d'attente GPU
   orchestratix-store/         stockage SQLite (tickets et journal)
   orchestratix-forgejo/       client de l'API Forgejo
-  orchestratix-view/          ce que montre l'interface : état de l'équipe et de la machine, en lecture seule
+  orchestratix-view/          ce que montrent les interfaces (état de l'équipe et de la machine, en lecture seule) et lancement des commandes
   orchestratix-agents/        comportement des agents (chef de projet, développeur, relecteur, testeur, intégrateur) synchronisation des tickets avec Forgejo et ménage
-  orchestratix-daemon/        binaire orchestratixd (service de fond)
+  orchestratix-daemon/        binaire orchestratixd (service de fond, page web)
   orchestratix-cli/           binaire orchestratix (ligne de commande)
 ```
 
-Prévu ensuite : sprints et rituels (point quotidien, revue de sprint), API locale du service, adaptateur llama.cpp, et interface egui avec la vue open space.
+Prévu ensuite : sprints et rituels (point quotidien, revue de sprint), adaptateur llama.cpp.
 
 Choix de conception :
 
@@ -66,6 +66,26 @@ Lancée depuis le menu, la fenêtre ne passe pas par `~/.bashrc` : elle lit elle
 La CI est relevée par `orchestratix equipe` toutes les 30 secondes (lecture seule dans Forgejo) et visible aussi dans `orchestratix etat`.
 
 La fenêtre ne fait que lire la base et lancer `orchestratix` : aucune règle n'y est recopiée. Elle se redessine une fois par seconde (12 fois pendant qu'un agent marche jusqu'à la machine à café), et plus du tout quand elle est cachée. `orchestratix-bureau --rendu-cpu` la dessine sur le processeur (Mesa llvmpipe), sans prendre de mémoire vidéo aux modèles ; mesuré dans un conteneur sans carte graphique : environ 125 Mo de RAM et 2 % d'un cœur.
+
+## Piloter depuis le téléphone
+
+Le service `orchestratixd` (installé et démarré par `installer.sh`, service systemd de l'utilisateur) tourne seul, même sans session ouverte ni fenêtre. Il sert une page web légère (HTML sans JavaScript, environ 7 Mo de RAM, rien sur la carte graphique) qui n'est calculée que lorsqu'on l'ouvre :
+
+- les questions du chef de projet, avec un champ pour répondre (`orchestratix repondre`) ;
+- lancer ou arrêter l'équipe, l'état de chaque agent, la file GPU, les tâches et les exigences ;
+- un nouvel objectif (cadré par le chef de projet) ou un ticket direct sur le dépôt courant ;
+- une ligne de commande (mêmes commandes que dans le terminal ; une commande d'agent devient un ordre si l'équipe travaille), avec la sortie de chaque commande ;
+- les ordres en attente, les tickets ouverts, la CI et le journal.
+
+Comme la fenêtre, la page ne fait que lire la base et lancer `orchestratix`. Elle est réservée au VPN : aucun service dans le cloud.
+
+```sh
+deploy/acces-distant/wireguard.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX
+```
+
+Le script crée un VPN WireGuard entre le PC (10.66.0.1) et le téléphone, démarré avec la machine, fait écouter la page sur `10.66.0.1:7878` et affiche deux QR codes : la configuration à scanner dans l'application WireGuard du téléphone, puis le lien d'entrée (avec le jeton `ORCHESTRATIX_WEB_JETON`, à ouvrir une seule fois : un cookie garde ensuite l'accès). Il reste à rediriger le port UDP 51820 de la box vers le PC. `--appareil NOM` ajoute un autre appareil.
+
+Réglages (`~/.config/orchestratix/env`) : `ORCHESTRATIX_WEB_ADRESSE` (défaut `127.0.0.1:7878`, `non` pour couper la page) et `ORCHESTRATIX_WEB_JETON`. Journal : `journalctl --user -u orchestratixd`.
 
 ## Installation en une commande
 
