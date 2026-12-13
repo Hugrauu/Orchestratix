@@ -56,6 +56,12 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$HOTE" ] || echec "indiquez l'adresse publique de votre box : --hote ADRESSE (voir --aide)."
+# Une adresse locale (la box vue de la maison, le PC…) ne marche pas depuis
+# la 4G : il faut l'adresse publique ou le nom DynDNS de la box.
+case "$HOTE" in
+    192.168.* | 10.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 127.* | localhost | *.local | *.lan | mafreebox.freebox.fr)
+        echec "$HOTE est une adresse locale : donnez l'adresse publique de la box (Freebox : Paramètres › Nom de domaine, ou État de la Freebox › Internet › Adresse IPv4)." ;;
+esac
 [[ "$APPAREIL" =~ ^[a-zA-Z0-9_-]+$ ]] || echec "nom d'appareil invalide (lettres, chiffres, - et _)."
 [[ "$PORT" =~ ^[0-9]+$ ]] || echec "port invalide : $PORT"
 [ "$(id -u)" != 0 ] || echec "lancez ce script avec votre compte (il demandera sudo)."
