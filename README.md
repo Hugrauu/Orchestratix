@@ -83,7 +83,7 @@ Comme la fenêtre, la page ne fait que lire la base et lancer `orchestratix`. El
 deploy/acces-distant/wireguard.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX
 ```
 
-Le script crée un VPN WireGuard entre le PC (10.66.0.1) et le téléphone, démarré avec la machine, fait écouter la page sur `10.66.0.1:7878` et affiche deux QR codes : la configuration à scanner dans l'application WireGuard du téléphone, puis le lien d'entrée (avec le jeton `ORCHESTRATIX_WEB_JETON`, à ouvrir une seule fois : un cookie garde ensuite l'accès). Il reste à rediriger le port UDP 51820 de la box vers le PC. `--appareil NOM` ajoute un autre appareil.
+Le script crée un VPN WireGuard entre le PC (10.66.0.1) et le téléphone, démarré avec la machine, fait écouter la page sur `10.66.0.1:7878` et affiche deux QR codes : la configuration à scanner dans l'application WireGuard du téléphone, puis le lien d'entrée (avec le jeton `ORCHESTRATIX_WEB_JETON`, à ouvrir une seule fois : un cookie garde ensuite l'accès). Il reste à rediriger le port UDP 51820 de la box vers le PC. `--hote` doit être l'adresse publique de la box (Freebox : Paramètres › Nom de domaine, `xxx.freeboxos.fr`), jamais une adresse locale comme 192.168.1.254 ; relancer le script avec une autre adresse met à jour la configuration et réaffiche le QR code. `--appareil NOM` ajoute un autre appareil.
 
 Réglages (`~/.config/orchestratix/env`) : `ORCHESTRATIX_WEB_ADRESSE` (défaut `127.0.0.1:7878`, `non` pour couper la page) et `ORCHESTRATIX_WEB_JETON`. Journal : `journalctl --user -u orchestratixd`.
 
