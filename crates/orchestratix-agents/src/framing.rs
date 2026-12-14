@@ -425,11 +425,14 @@ fn with_skills(
     )
 }
 
+/// Paramètres d'un appel du chef de projet. Hors tour de questions, il peut
+/// aussi poser une question à Hugo au lieu de répondre.
 fn ask_params<'a>(
     config: &'a ManagerConfig,
     goal: &Ticket,
     schema: Option<&'a str>,
 ) -> llm::Ask<'a> {
+    let questions_round = schema.is_some_and(|s| s.contains("\"questions\""));
     llm::Ask {
         model: &config.model,
         temperature: config.temperature,
@@ -439,6 +442,7 @@ fn ask_params<'a>(
         attempts: config.attempts,
         priority: goal.priority,
         ticket: goal.id,
+        role: (!questions_round).then_some(Role::ProjectManager),
     }
 }
 
@@ -808,7 +812,8 @@ pub fn parse_answers(text: &str) -> Vec<(QuestionId, String)> {
 }
 
 /// Importe les réponses d'Hugo écrites en commentaire des tickets Forgejo
-/// des objectifs d'un dépôt. Renvoie les questions nouvellement répondues.
+/// d'un dépôt (objectifs et tickets où un agent attend une réponse).
+/// Renvoie les questions nouvellement répondues.
 pub async fn import_answers(
     forge: &ForgejoClient,
     store: &mut Store,
@@ -819,7 +824,7 @@ pub async fn import_answers(
     };
     let mut answered = Vec::new();
     for t in store.tickets()? {
-        if !t.goal || t.repository.as_deref() != Some(repository) {
+        if t.repository.as_deref() != Some(repository) {
             continue;
         }
         let Some(issue) = t.issue else { continue };
@@ -835,8 +840,7 @@ pub async fn import_answers(
         for comment in forge.comments(&repo, issue).await? {
             for (id, answer) in parse_answers(&comment) {
                 if open.contains(&id) && !answered.contains(&id) {
-                    store.answer_question(id, &answer)?;
-                    store.add_note(t.id, &format!("Hugo a répondu à {id} : {answer}"))?;
+                    crate::questions::answer(store, id, &answer)?;
                     answered.push(id);
                 }
             }

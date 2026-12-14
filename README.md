@@ -76,6 +76,8 @@ orchestratix equipe
 4. **Réalisation**, sans vous : découpage en tâches à partir de l'architecture, tests écrits d'abord, code, CI, relecture, fusion, campagnes de vérification. Un ticket bloqué est toujours repris automatiquement, quitte à tout remettre à plat.
 5. **Recette** : quand une version est prête, `equipe` vous l'annonce ; vous jouez les démonstrations (`orchestratix recette`), puis `orchestratix livrer` crée la version dans Forgejo.
 
+N'importe quel agent peut aussi vous poser des questions pendant le travail, sans limite : le ticket attend votre réponse pendant que l'équipe continue le reste. En dev et en test, une question signale une spécification à améliorer : votre réponse est ajoutée au ticket et comptée dans les métriques.
+
 Tout est visible aussi dans Forgejo : chaque agent y a son compte, les tickets y sont recopiés avec leur état, et vous pouvez y écrire vos propres tickets.
 
 ### L'équipe
