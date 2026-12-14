@@ -124,7 +124,7 @@ impl App {
 
     fn refresh(&mut self) {
         self.machine = self.sampler.sample();
-        match Snapshot::load(&self.store) {
+        match Snapshot::load(&self.store, self.launcher.current_repository().as_deref()) {
             Ok(s) => {
                 self.snap = s;
                 self.error = None;
@@ -277,7 +277,7 @@ impl App {
     /// Choix du dépôt courant et création d'un dépôt.
     fn repository_picker(&mut self, ui: &mut egui::Ui) {
         let current = self.launcher.current_repository();
-        ui.label(RichText::new("Dépôt").color(MUTED));
+        ui.label(RichText::new("Projet en cours").color(MUTED));
         let mut choices = self.repos.clone();
         if let Some(c) = &current
             && !choices.contains(c)
@@ -311,15 +311,15 @@ impl App {
             })
             .response
             .on_hover_text(
-                "Dépôt sur lequel travaillent les agents (objectifs, ménage, matrice…). \
-Une équipe déjà lancée le prend en compte à son redémarrage.",
+                "Projet en cours : le seul dépôt sur lequel travaillent les agents. \
+Une équipe déjà lancée en change à son action suivante.",
             );
         if let Some(name) = picked {
             let ctx = ui.ctx().clone();
             self.launch_settings_command(&ctx, format!("depot choisir {}", quote(&name)));
         }
         if ui
-            .button("Nouveau dépôt…")
+            .button("Nouveau projet…")
             .on_hover_text("Crée un dépôt prêt pour les agents, avec des instructions de départ")
             .clicked()
         {
@@ -834,11 +834,11 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
         let mut create = None;
         egui::Modal::new(egui::Id::unique("nouveau-depot")).show(ctx, |ui| {
             ui.set_width(560.0);
-            ui.label(RichText::new("Nouveau dépôt").heading().strong());
+            ui.label(RichText::new("Nouveau projet").heading().strong());
             ui.label(
                 RichText::new(
                     "Dépôt privé dans Forgejo, avec un projet Godot 4 vide, les tests GUT en CI \
-et les comptes des agents. Il devient le dépôt courant.",
+et les comptes des agents. Il devient le projet en cours.",
                 )
                 .small()
                 .color(MUTED),
@@ -851,7 +851,7 @@ et les comptes des agents. Il devient le dépôt courant.",
                     .hint_text("casse-briques"),
             );
             ui.add_space(4.0);
-            ui.label("Instructions de départ");
+            ui.label("Indications pour le chef de projet");
             ui.add(
                 egui::TextEdit::multiline(instructions)
                     .desired_rows(6)
