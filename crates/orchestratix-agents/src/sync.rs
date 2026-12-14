@@ -16,13 +16,18 @@
 //! - les liens entre tickets sont des dépendances natives de Forgejo
 //!   (« bloqué par ») : un objectif est bloqué par ses tickets, et chaque
 //!   tâche par son ticket « [Tests] … », la rédaction des tests par le
-//!   testeur, qui se ferme quand les tests sont écrits (TDD).
+//!   testeur, qui se ferme quand les tests sont écrits (TDD) ;
+//! - chaque question d'un agent devient un ticket Forgejo à l'étiquette
+//!   `question`, assigné à Hugo (le propriétaire du dépôt) : sa réponse en
+//!   commentaire est transmise à l'agent, puis le ticket est fermé. Fermer
+//!   la question sans répondre laisse l'agent faire au mieux : rien ne
+//!   bloque l'équipe.
 
 use std::collections::{HashMap, HashSet};
 
 use orchestratix_core::{Priority, Ticket, TicketId, TicketStatus};
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, Issue, RepoRef};
-use orchestratix_store::{NewTicket, Store, StoreError};
+use orchestratix_store::{NewTicket, QuestionId, Store, StoreError};
 use tracing::{info, warn};
 
 /// Marqueur caché placé dans le texte des tickets publiés par Orchestratix.
@@ -38,6 +43,13 @@ pub const TESTS_LABEL: &str = "tests";
 /// Marqueur caché des tickets « rédaction des tests » (suivi du numéro de
 /// la tâche d'Orchestratix).
 pub(crate) const TESTS_MARKER: &str = "<!-- orchestratix tests=";
+/// Étiquette des questions des agents à Hugo.
+pub const QUESTION_LABEL: &str = "question";
+/// Marqueur caché des tickets de question (suivi du numéro interne).
+pub(crate) const QUESTION_MARKER: &str = "<!-- orchestratix question=";
+/// Réponse retenue quand Hugo ferme une question sans répondre.
+pub const NO_ANSWER: &str =
+    "Hugo a fermé la question sans répondre : fais au mieux avec ce que tu sais.";
 
 /// Bilan d'une synchronisation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -50,8 +62,10 @@ pub struct SyncReport {
     pub closed_by_hand: Vec<TicketId>,
     /// Tickets Forgejo mis à jour (état, texte ou journal).
     pub updated: usize,
-    /// Questions du cadrage auxquelles Hugo a répondu dans Forgejo.
-    pub answers: Vec<orchestratix_store::QuestionId>,
+    /// Questions publiées comme tickets Forgejo (question, numéro Forgejo).
+    pub questions: Vec<(QuestionId, u64)>,
+    /// Questions auxquelles Hugo a répondu (ou qu'il a fermées) dans Forgejo.
+    pub answers: Vec<QuestionId>,
     /// Décisions d'Hugo sur les dossiers à validation (architecture, …) :
     /// PR fusionnée ou fermée dans Forgejo.
     pub dossiers: Vec<crate::dossier::HugoDecision>,
@@ -96,6 +110,8 @@ pub async fn sync_repository(
             i.open
                 && !i.body.contains(MARKER)
                 && !i.body.contains(TESTS_MARKER)
+                && !i.body.contains(QUESTION_MARKER)
+                && !i.labels.iter().any(|l| l == QUESTION_LABEL)
                 && !linked.contains(&i.number)
         })
         .collect();
@@ -119,14 +135,22 @@ pub async fn sync_repository(
         report.imported.push(id);
     }
 
-    // Réponses d'Hugo aux questions du cadrage, écrites en commentaire.
+    // Questions des agents : publiées comme tickets assignés à Hugo, et
+    // ses réponses en commentaire transmises aux agents.
+    sync_questions(
+        forge,
+        store,
+        &repo,
+        repository,
+        &issues,
+        &labels,
+        &mut report,
+    )
+    .await?;
     let import_error = |e| match e {
         crate::framing::ImportError::Store(e) => SyncError::Store(e),
         crate::framing::ImportError::Forge(e) => SyncError::Forge(e),
     };
-    report.answers = crate::framing::import_answers(forge, store, repository)
-        .await
-        .map_err(import_error)?;
     // Validation ou refus des dossiers par Hugo (PR fusionnée ou fermée).
     report.dossiers = crate::dossier::import_decisions(forge, store, repository)
         .await
@@ -597,8 +621,118 @@ pub fn status_description(status: TicketStatus) -> &'static str {
     }
 }
 
-/// Crée les étiquettes d'Orchestratix qui manquent dans le dépôt.
-async fn ensure_labels(
+/// Publie les questions des agents et lit les réponses d'Hugo.
+async fn sync_questions(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    repo: &RepoRef,
+    repository: &str,
+    issues: &HashMap<u64, Issue>,
+    labels: &[(String, u64)],
+    report: &mut SyncReport,
+) -> Result<(), SyncError> {
+    let label: Vec<u64> = labels
+        .iter()
+        .filter(|(name, _)| name == QUESTION_LABEL)
+        .map(|(_, id)| *id)
+        .collect();
+    for q in store.questions(None)? {
+        if q.answer.is_some() {
+            continue;
+        }
+        let ticket = store.ticket(q.ticket)?;
+        if ticket.repository.as_deref() != Some(repository) {
+            continue;
+        }
+        let Some(number) = q.issue else {
+            let (title, body) = question_issue(&q, &ticket);
+            let n = forge.create_issue(repo, &title, &body, &label).await?;
+            // Hugo est le propriétaire du dépôt : la question lui revient.
+            if let Err(e) = forge.set_assignees(repo, n, &[repo.owner.as_str()]).await {
+                warn!(issue = n, error = %e, "question non assignée à Hugo");
+            }
+            store.set_question_issue(q.id, Some(n))?;
+            store.add_note(
+                ticket.id,
+                &format!("Question pour Hugo publiée dans Forgejo : #{n}"),
+            )?;
+            info!(ticket = %ticket.id, issue = n, "question publiée dans Forgejo");
+            report.questions.push((q.id, n));
+            continue;
+        };
+        let Some(issue) = issues.get(&number) else {
+            // Supprimée dans Forgejo : republiée au prochain passage.
+            store.set_question_issue(q.id, None)?;
+            continue;
+        };
+        let answer = forge
+            .comments(repo, number)
+            .await?
+            .into_iter()
+            .filter(|c| !crate::framing::signed_by_an_agent(c))
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !answer.is_empty() {
+            crate::questions::answer(store, q.id, &answer)?;
+            forge
+                .comment(
+                    repo,
+                    number,
+                    &format!(
+                        "Réponse transmise à l'agent {}, merci.\n\n---\n{}",
+                        q.asked_by.title().to_lowercase(),
+                        crate::framing::signature(orchestratix_core::Role::ProjectManager)
+                    ),
+                )
+                .await?;
+            if issue.open {
+                forge
+                    .update_issue(repo, number, &issue.title, &issue.body, false)
+                    .await?;
+            }
+            report.answers.push(q.id);
+        } else if !issue.open {
+            crate::questions::answer(store, q.id, NO_ANSWER)?;
+            report.answers.push(q.id);
+        }
+    }
+    Ok(())
+}
+
+/// Titre et texte du ticket Forgejo d'une question.
+fn question_issue(q: &orchestratix_store::Question, ticket: &Ticket) -> (String, String) {
+    const MAX: usize = 120;
+    let text = one_line(&q.text);
+    let title = if text.chars().count() <= MAX {
+        text.clone()
+    } else {
+        format!(
+            "{}…",
+            text.chars().take(MAX - 1).collect::<String>().trim_end()
+        )
+    };
+    let about = match ticket.issue {
+        Some(n) => format!("#{n} « {} »", ticket.title),
+        None => format!("le ticket {} « {} »", ticket.id, ticket.title),
+    };
+    let role = q.asked_by.title().to_lowercase();
+    let body = format!(
+        "{}\n\nQuestion de l'agent {role} sur {about}.\n\n\
+Répondez en commentaire : la réponse est transmise à l'agent, puis ce ticket est fermé. \
+L'équipe continue le reste en attendant. Fermer le ticket sans répondre laisse l'agent faire \
+au mieux.\n\n---\n{}\n{QUESTION_MARKER}{} -->",
+        q.text.trim(),
+        crate::framing::signature(q.asked_by),
+        q.id.0
+    );
+    (title, body)
+}
+
+/// Crée les étiquettes d'Orchestratix qui manquent dans le dépôt (aussi à
+/// la création d'un projet).
+pub async fn ensure_labels(
     forge: &ForgejoClient,
     repo: &RepoRef,
 ) -> Result<Vec<(String, u64)>, ForgejoError> {
@@ -640,6 +774,12 @@ async fn ensure_labels(
         TASK_LABEL.into(),
         "#006b75",
         "À importer comme tâche directe, sans découpage",
+        false,
+    ));
+    wanted.push((
+        QUESTION_LABEL.into(),
+        "#d876e3",
+        "Question d'un agent à Hugo : répondre en commentaire, la réponse est transmise à l'agent",
         false,
     ));
     let mut out = Vec::new();
@@ -715,5 +855,179 @@ mod tests {
         let numbers = HashMap::from([(g.id, 13)]);
         let body = render(&store, &g, &numbers).unwrap();
         assert!(body.contains(MARKER));
+    }
+
+    #[tokio::test]
+    async fn questions_become_forgejo_tickets_assigned_to_hugo() {
+        use orchestratix_core::Role;
+        use serde_json::json;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/cb/issues"))
+            .and(body_partial_json(json!({"labels": [42]})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 9})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/api/v1/repos/hugo/cb/issues/9"))
+            .and(body_partial_json(json!({"assignees": ["hugo"]})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let forge = ForgejoClient::new(&server.uri(), "t");
+        let repo = RepoRef::parse("hugo/cb").unwrap();
+        let labels = vec![(QUESTION_LABEL.to_string(), 42)];
+        let mut store = Store::open_in_memory().unwrap();
+        let t = store
+            .create_ticket(NewTicket {
+                title: "Balle".into(),
+                description: "La balle rebondit.".into(),
+                repository: Some("hugo/cb".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let q = crate::questions::record(
+            &mut store,
+            Role::Developer,
+            t.id,
+            &["Quelle vitesse ?".into()],
+        )
+        .unwrap();
+        let mut report = SyncReport::default();
+        let none = HashMap::new();
+        sync_questions(
+            &forge,
+            &mut store,
+            &repo,
+            "hugo/cb",
+            &none,
+            &labels,
+            &mut report,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.questions, [(q[0].id, 9)]);
+        assert_eq!(store.question(q[0].id).unwrap().reference(), "#9");
+        // Pas encore de réponse : le ticket attend, l'équipe continue.
+        assert!(crate::questions::waiting(&store, t.id).unwrap());
+
+        // Hugo répond en commentaire : la réponse passe à l'agent, le
+        // ticket Forgejo est fermé.
+        let (title, body) = question_issue(&store.question(q[0].id).unwrap(), &t);
+        assert!(body.contains(QUESTION_MARKER));
+        assert_eq!(title, "Quelle vitesse ?");
+        let issue = Issue {
+            number: 9,
+            title,
+            body,
+            open: true,
+            labels: vec![QUESTION_LABEL.into()],
+            author: "chef-de-projet".into(),
+        };
+        let issues = HashMap::from([(9, issue.clone())]);
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/cb/issues/9/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"body": "300 pixels par seconde"}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/cb/issues/9/comments"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/api/v1/repos/hugo/cb/issues/9"))
+            .and(body_partial_json(json!({"state": "closed"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut report = SyncReport::default();
+        sync_questions(
+            &forge,
+            &mut store,
+            &repo,
+            "hugo/cb",
+            &issues,
+            &labels,
+            &mut report,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.answers, [q[0].id]);
+        assert!(!crate::questions::waiting(&store, t.id).unwrap());
+        assert!(
+            store
+                .ticket(t.id)
+                .unwrap()
+                .description
+                .contains("300 pixels par seconde")
+        );
+        // Les métriques gardent la question de dev (spécification à revoir).
+        assert_eq!(crate::questions::work_questions(&store).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_question_closed_without_answer_does_not_block() {
+        use orchestratix_core::Role;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/cb/issues/5/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"body": "Réponse transmise à l'agent testeur, merci.\n\n---\nAgent chef de projet d'Orchestratix."}
+            ])))
+            .mount(&server)
+            .await;
+        let forge = ForgejoClient::new(&server.uri(), "t");
+        let repo = RepoRef::parse("hugo/cb").unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let t = store
+            .create_ticket(NewTicket {
+                title: "Score".into(),
+                repository: Some("hugo/cb".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let q =
+            crate::questions::record(&mut store, Role::Tester, t.id, &["Police ?".into()]).unwrap();
+        store.set_question_issue(q[0].id, Some(5)).unwrap();
+        let issue = Issue {
+            number: 5,
+            title: "Police ?".into(),
+            body: String::new(),
+            open: false,
+            labels: vec![QUESTION_LABEL.into()],
+            author: "chef-de-projet".into(),
+        };
+        let issues = HashMap::from([(5, issue)]);
+        let mut report = SyncReport::default();
+        sync_questions(
+            &forge,
+            &mut store,
+            &repo,
+            "hugo/cb",
+            &issues,
+            &[],
+            &mut report,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.answers, [q[0].id]);
+        assert_eq!(
+            store.question(q[0].id).unwrap().answer.as_deref(),
+            Some(NO_ANSWER)
+        );
     }
 }

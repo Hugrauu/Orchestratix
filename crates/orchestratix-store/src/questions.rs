@@ -1,8 +1,10 @@
-//! Questions des agents (chef de projet, architecte) au directeur (Hugo)
-//! sur un objectif, et leurs réponses.
+//! Questions des agents au directeur (Hugo) et leurs réponses.
+//!
+//! Chaque question est publiée comme ticket Forgejo (étiquette `question`,
+//! assigné à Hugo) : Hugo y répond en commentaire, ce qui garde une trace.
+//! La base garde la question et sa réponse pour les agents.
 
 use std::fmt;
-use std::str::FromStr;
 
 use orchestratix_core::{Role, TicketId};
 use rusqlite::{OptionalExtension, params};
@@ -10,30 +12,14 @@ use rusqlite::{OptionalExtension, params};
 use crate::activity::{parse_role, role_code};
 use crate::{NOW, Result, Store, StoreError};
 
-/// Identifiant d'une question, affiché `Q-3`.
+/// Identifiant interne d'une question. Pour Hugo, une question se désigne
+/// par le numéro de son ticket Forgejo ([`Question::issue`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QuestionId(pub u64);
 
 impl fmt::Display for QuestionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Q-{}", self.0)
-    }
-}
-
-impl FromStr for QuestionId {
-    type Err = String;
-
-    /// Accepte `Q-3`, `q3` ou `3`.
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        let t = s.trim();
-        let digits = t
-            .strip_prefix(['Q', 'q'])
-            .map(|d| d.trim_start_matches('-'))
-            .unwrap_or(t);
-        match digits.parse::<u64>() {
-            Ok(n) if n > 0 => Ok(Self(n)),
-            _ => Err(format!("« {s} » n'est pas un numéro de question (Q-3)")),
-        }
     }
 }
 
@@ -52,6 +38,19 @@ pub struct Question {
     pub text: String,
     /// La réponse d'Hugo, une fois donnée.
     pub answer: Option<String>,
+    /// Numéro du ticket Forgejo de la question, une fois publiée.
+    pub issue: Option<u64>,
+}
+
+impl Question {
+    /// Comment Hugo désigne la question : le numéro Forgejo (`#12`), ou
+    /// « question à publier » avant la synchronisation.
+    pub fn reference(&self) -> String {
+        match self.issue {
+            Some(n) => format!("#{n}"),
+            None => "question à publier".into(),
+        }
+    }
 }
 
 /// Étape du cadrage d'un objectif.
@@ -178,7 +177,7 @@ impl Store {
     pub fn question(&self, id: QuestionId) -> Result<Question> {
         self.conn
             .query_row(
-                "SELECT id, ticket_id, round, text, answer, asked_by FROM questions WHERE id = ?1",
+                "SELECT id, ticket_id, round, text, answer, asked_by, issue FROM questions WHERE id = ?1",
                 [id.0 as i64],
                 read,
             )
@@ -191,7 +190,7 @@ impl Store {
         Ok(self
             .conn
             .prepare(
-                "SELECT id, ticket_id, round, text, answer, asked_by FROM questions
+                "SELECT id, ticket_id, round, text, answer, asked_by, issue FROM questions
                  WHERE ?1 IS NULL OR ticket_id = ?1 ORDER BY id",
             )?
             .query_map([ticket.map(|t| t.0 as i64)], read)?
@@ -213,6 +212,18 @@ impl Store {
         }
         self.question(id)
     }
+
+    /// Retient (ou oublie) le numéro du ticket Forgejo d'une question.
+    pub fn set_question_issue(&mut self, id: QuestionId, issue: Option<u64>) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE questions SET issue = ?2 WHERE id = ?1",
+            params![id.0 as i64, issue.map(|n| n as i64)],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::QuestionNotFound(id));
+        }
+        Ok(())
+    }
 }
 
 fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
@@ -225,6 +236,7 @@ fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
         round: r.get(2)?,
         text: r.get(3)?,
         answer: r.get(4)?,
+        issue: r.get::<_, Option<i64>>(6)?.map(|n| n as u64),
     })
 }
 
@@ -291,8 +303,13 @@ mod tests {
             store.answer_question(QuestionId(9), "x"),
             Err(StoreError::QuestionNotFound(_))
         ));
-        assert_eq!("q3".parse::<QuestionId>(), Ok(QuestionId(3)));
-        assert_eq!("Q-12".parse::<QuestionId>(), Ok(QuestionId(12)));
-        assert!("R-1".parse::<QuestionId>().is_err());
+        assert_eq!(
+            store.question(qs[0].id).unwrap().reference(),
+            "question à publier"
+        );
+        store.set_question_issue(qs[0].id, Some(12)).unwrap();
+        assert_eq!(store.question(qs[0].id).unwrap().issue, Some(12));
+        assert_eq!(store.question(qs[0].id).unwrap().reference(), "#12");
+        assert!(store.set_question_issue(QuestionId(99), None).is_err());
     }
 }

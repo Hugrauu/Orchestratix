@@ -56,11 +56,8 @@ pub enum AskError {
 /// Texte d'erreur commun quand un agent attend Hugo.
 pub fn question_message(ids: &[QuestionId]) -> String {
     format!(
-        "question(s) posée(s) à Hugo ({}), le ticket attend sa réponse",
-        ids.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
+        "{} question(s) posée(s) à Hugo en tickets Forgejo (étiquette question), le ticket attend sa réponse",
+        ids.len()
     )
 }
 

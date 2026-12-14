@@ -95,7 +95,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -443,6 +443,16 @@ impl Store {
                 "BEGIN;
                 ALTER TABLE tickets ADD COLUMN game INTEGER NOT NULL DEFAULT 0;
                 PRAGMA user_version = 18;
+                COMMIT;",
+            )?;
+        }
+        if version < 19 {
+            // Chaque question devient un ticket Forgejo (étiquette question,
+            // assigné à Hugo) : son numéro est celui de Forgejo.
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE questions ADD COLUMN issue INTEGER;
+                PRAGMA user_version = 19;
                 COMMIT;",
             )?;
         }

@@ -916,6 +916,15 @@ impl ForgejoClient {
         self.send_no_content(req).await
     }
 
+    /// Assigne un ticket à des comptes (remplace les assignés).
+    pub async fn set_assignees(&self, repo: &RepoRef, number: u64, logins: &[&str]) -> Result<()> {
+        let req = self
+            .http
+            .patch(self.url(repo, &format!("/issues/{number}")))
+            .json(&serde_json::json!({ "assignees": logins }));
+        self.send_no_content(req).await
+    }
+
     /// Remplace les étiquettes d'un ticket.
     pub async fn set_issue_labels(
         &self,

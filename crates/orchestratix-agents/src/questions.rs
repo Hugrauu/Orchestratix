@@ -5,7 +5,10 @@
 //! s'il lui manque une information indispensable, de poser une question au
 //! lieu de répondre : une ligne `QUESTION POUR HUGO : …` en texte libre, ou
 //! le champ `question_pour_hugo` en JSON. La question est rangée sur le
-//! ticket, qui attend la réponse pendant que l'équipe continue le reste.
+//! ticket, qui attend la réponse pendant que l'équipe continue le reste ;
+//! la synchronisation la publie comme ticket Forgejo assigné à Hugo
+//! (étiquette `question`, voir [`crate::sync`]), où il répond en
+//! commentaire.
 //!
 //! En développement et en test, une question signale une spécification à
 //! améliorer : la réponse d'Hugo est ajoutée à la description du ticket et le
@@ -97,9 +100,9 @@ pub(crate) fn record(
         role.title()
     );
     for q in &asked {
-        note.push_str(&format!("\n{} : {}", q.id, q.text));
+        note.push_str(&format!("\n- {}", q.text));
     }
-    note.push_str("\nRépondre : « Q-… : réponse » en commentaire, sur la page web ou avec orchestratix repondre.");
+    note.push_str("\nChaque question devient un ticket Forgejo assigné à Hugo (étiquette question) : il y répond en commentaire.");
     store.add_note(ticket, &note)?;
     if is_work_role(role) {
         store.add_note(
