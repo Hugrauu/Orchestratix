@@ -43,7 +43,8 @@ UTILISATEUR=${USER:-$(id -un)}
 # Un compte Forgejo par agent : « compte:SUFFIXE » où SUFFIXE complète
 # ORCHESTRATIX_FORGEJO_TOKEN_SUFFIXE.
 AGENTS=(developpeur:DEVELOPPEUR relecteur:RELECTEUR testeur:TESTEUR integrateur:INTEGRATEUR
-    chef-de-projet:CHEF architecte:ARCHITECTE responsable-dev:RESPONSABLE_DEV menage:MENAGE)
+    chef-de-projet:CHEF game-designer:GAME_DESIGNER architecte:ARCHITECTE
+    responsable-dev:RESPONSABLE_DEV menage:MENAGE)
 DEPOT=jeu
 # Qwen3.6 35B-A3B (mélange d'experts, ~24 Go) : Ollama met les couches
 # communes sur la carte et les experts en mémoire vive.

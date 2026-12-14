@@ -57,6 +57,10 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../../skills/diagrammes-mermaid.md"),
     ),
     (
+        "document-game-design.md",
+        include_str!("../../../skills/document-game-design.md"),
+    ),
+    (
         "dossier-architecture.md",
         include_str!("../../../skills/dossier-architecture.md"),
     ),
@@ -89,8 +93,16 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../../skills/questions-au-directeur.md"),
     ),
     (
+        "questions-game-design.md",
+        include_str!("../../../skills/questions-game-design.md"),
+    ),
+    (
         "relecture-architecture.md",
         include_str!("../../../skills/relecture-architecture.md"),
+    ),
+    (
+        "relecture-game-design.md",
+        include_str!("../../../skills/relecture-game-design.md"),
     ),
     (
         "reprise-ticket-bloque.md",
@@ -132,6 +144,18 @@ pub const STEPS: &[(&str, &str)] = &[
     (
         "revue-architecture",
         "chef de projet : relecture du dossier d'architecture",
+    ),
+    (
+        "game-design",
+        "game designer : document de game design (jeu, équilibrage, ressenti)",
+    ),
+    (
+        "questions-game-design",
+        "game designer : questions à Hugo avant le document",
+    ),
+    (
+        "revue-game-design",
+        "chef de projet : relecture du document de game design",
     ),
     ("decoupage", "responsable dev : découpage en tâches"),
     ("code", "développeur"),
@@ -223,6 +247,7 @@ impl Role {
         match self {
             Role::ProjectManager => "chef-de-projet",
             Role::Architect => "architecte",
+            Role::GameDesigner => "game-designer",
             Role::DevLead => "responsable-dev",
             Role::Developer => "developpeur",
             Role::Reviewer => "relecteur",

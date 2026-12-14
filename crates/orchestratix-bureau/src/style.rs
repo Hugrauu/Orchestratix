@@ -16,6 +16,7 @@ pub const QUESTION: Color32 = Color32::from_rgb(0x7c, 0x3a, 0xed);
 pub fn team_color(team: Team) -> Color32 {
     match team {
         Team::Direction => Color32::from_rgb(0xa7, 0x8b, 0xfa),
+        Team::GameDesign => Color32::from_rgb(0xf4, 0x72, 0xb6),
         Team::Development => Color32::from_rgb(0x60, 0xa5, 0xfa),
         Team::Test => Color32::from_rgb(0xfb, 0xbf, 0x24),
         Team::Quality => Color32::from_rgb(0x2d, 0xd4, 0xbf),
@@ -30,7 +31,8 @@ pub fn role_color(role: Role) -> Color32 {
 /// Nom court d'une équipe pour la légende.
 pub fn team_legend(team: Team) -> &'static str {
     match team {
-        Team::Direction => "Direction · chef de projet",
+        Team::Direction => "Direction · chef de projet, architecte",
+        Team::GameDesign => "Game design · game designer",
         Team::Development => "Dev · responsable, dev, relecteur, testeur dev",
         Team::Test => "Test · chef testeur, testeur",
         Team::Quality => "Qualité · qualité, release",
