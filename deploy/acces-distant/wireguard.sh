@@ -17,9 +17,7 @@
 #   3. ajoute l'appareil (10.66.0.2, .3…) et affiche sa configuration en QR
 #      code, à scanner dans l'application WireGuard du téléphone ;
 #   4. fait écouter la page web d'Orchestratix sur 10.66.0.1:7878, garde le
-#      service actif même sans session ouverte, et affiche le lien d'entrée ;
-#   5. rend Forgejo joignable dans le VPN (10.66.0.1:3000), par un relais qui
-#      démarre et s'arrête avec le tunnel.
+#      service actif même sans session ouverte, et affiche le lien d'entrée.
 #
 # À faire ensuite sur la box : rediriger le port UDP (51820) vers ce PC.
 
@@ -32,7 +30,6 @@ INTERFACE=orchestratix
 RESEAU=10.66.0
 PORT=51820
 PORT_WEB=7878
-PORT_FORGEJO=3000
 HOTE=""
 APPAREIL=telephone
 TELEPHONE=1
@@ -159,22 +156,8 @@ if command -v ufw >/dev/null && sudo ufw status | grep -q "^Status: active"; the
     sudo ufw allow "$PORT/udp" comment "WireGuard Orchestratix" >/dev/null
     sudo ufw allow in on "$INTERFACE" to any port "$PORT_WEB" proto tcp \
         comment "Page web Orchestratix" >/dev/null
-    sudo ufw allow in on "$INTERFACE" to any port "$PORT_FORGEJO" proto tcp \
-        comment "Forgejo Orchestratix" >/dev/null
-    info "Pare-feu (ufw) : port $PORT/udp ouvert, page web et Forgejo ouverts au VPN seulement."
+    info "Pare-feu (ufw) : port $PORT/udp ouvert, page web ouverte au VPN seulement."
 fi
-
-# ---------------------------------------------------------------- Forgejo
-etape "Forgejo dans le VPN"
-DIR=$(cd "$(dirname "$0")" && pwd)
-for unite in orchestratix-forgejo-vpn.socket orchestratix-forgejo-vpn.service; do
-    sudo install -m 644 "$DIR/$unite" "/etc/systemd/system/$unite"
-done
-sudo systemctl daemon-reload
-# Lié au tunnel : démarre avec lui, s'arrête avec lui.
-sudo systemctl enable --quiet orchestratix-forgejo-vpn.socket
-sudo systemctl restart orchestratix-forgejo-vpn.socket
-info "Forgejo : http://$RESEAU.1:$PORT_FORGEJO depuis le téléphone (tunnel allumé)."
 
 # ---------------------------------------------------------------- Page web
 etape "Page web d'Orchestratix"
@@ -213,7 +196,6 @@ EOF
 qrencode -t ansiutf8 "$LIEN"
 info "Lien : $LIEN"
 info "Ensuite, la page est simplement http://$ADRESSE_WEB (à mettre en favori)."
-info "Forgejo : http://$RESEAU.1:$PORT_FORGEJO (connectez-vous avec votre compte Forgejo)."
 
 # ---------------------------------------------------------------- Box
 etape "Sur la box (une seule fois)"
