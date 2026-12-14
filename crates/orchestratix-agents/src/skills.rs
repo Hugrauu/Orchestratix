@@ -15,22 +15,41 @@ pub(crate) fn ticket_text(ticket: &Ticket) -> String {
     text
 }
 
+/// Qui travaille, à quelle étape, sur quoi.
+pub(crate) struct Usage<'a> {
+    /// Poste.
+    pub role: Role,
+    /// Étape de travail (voir [`orchestratix_core::STEPS`]).
+    pub step: &'a str,
+    /// Types du projet.
+    pub kinds: &'a [&'a str],
+    /// Texte de la tâche, pour les mots-clés.
+    pub text: &'a str,
+}
+
 /// Ajoute au prompt système les compétences du poste qui servent pour
 /// cette tâche, et note leurs noms dans le journal du ticket.
 pub(crate) fn system_with_skills(
     store: &mut Store,
     ticket: TicketId,
     skills: &SkillSet,
-    role: Role,
-    project_kinds: &[&str],
-    text: &str,
+    usage: Usage<'_>,
     system: String,
 ) -> Result<String, StoreError> {
+    debug_assert!(
+        orchestratix_core::STEPS
+            .iter()
+            .any(|(k, _)| *k == usage.step),
+        "étape inconnue {}",
+        usage.step
+    );
+    let role = usage.role;
     let selection = skills.select(
         role,
         &SkillContext {
-            project_kinds,
-            text,
+            project_kinds: usage.kinds,
+            text: usage.text,
+            step: usage.step,
         },
     );
     if !selection.used.is_empty() {

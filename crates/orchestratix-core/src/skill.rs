@@ -18,6 +18,8 @@
 //! - `projet` (facultatif) : type de projet exigé (`godot`).
 //! - `mots` (facultatif) : la compétence ne sert que si le ticket contient
 //!   l'un de ces mots.
+//! - `etapes` (facultatif) : la compétence ne sert qu'à ces étapes du travail
+//!   du poste (voir [`STEPS`]), par exemple `exigences` pour le chef de projet.
 //! - `actif: non` désactive une compétence du même nom (utile pour couper
 //!   une compétence de base depuis `~/.config/orchestratix/skills/`).
 //!
@@ -31,10 +33,89 @@ use std::path::Path;
 use crate::Role;
 
 /// Compétences fournies avec Orchestratix (dossier `skills/` du dépôt).
-const BUILTIN: &[(&str, &str)] = &[(
-    "godot4-gdscript.md",
-    include_str!("../../../skills/godot4-gdscript.md"),
-)];
+const BUILTIN: &[(&str, &str)] = &[
+    (
+        "choisir-i-a-d-t.md",
+        include_str!("../../../skills/choisir-i-a-d-t.md"),
+    ),
+    (
+        "decoupage-en-taches.md",
+        include_str!("../../../skills/decoupage-en-taches.md"),
+    ),
+    (
+        "decoupage-en-versions.md",
+        include_str!("../../../skills/decoupage-en-versions.md"),
+    ),
+    (
+        "developpement-tdd.md",
+        include_str!("../../../skills/developpement-tdd.md"),
+    ),
+    (
+        "exigences-smart.md",
+        include_str!("../../../skills/exigences-smart.md"),
+    ),
+    (
+        "godot4-gdscript.md",
+        include_str!("../../../skills/godot4-gdscript.md"),
+    ),
+    (
+        "grille-de-relecture.md",
+        include_str!("../../../skills/grille-de-relecture.md"),
+    ),
+    (
+        "inspection-analyse.md",
+        include_str!("../../../skills/inspection-analyse.md"),
+    ),
+    (
+        "note-architecture.md",
+        include_str!("../../../skills/note-architecture.md"),
+    ),
+    (
+        "questions-au-directeur.md",
+        include_str!("../../../skills/questions-au-directeur.md"),
+    ),
+    (
+        "reprise-ticket-bloque.md",
+        include_str!("../../../skills/reprise-ticket-bloque.md"),
+    ),
+    (
+        "securite-gdscript.md",
+        include_str!("../../../skills/securite-gdscript.md"),
+    ),
+    (
+        "tests-avant-le-code.md",
+        include_str!("../../../skills/tests-avant-le-code.md"),
+    ),
+    ("tests-gut.md", include_str!("../../../skills/tests-gut.md")),
+];
+
+/// Étapes de travail des postes, telles que les nomme l'en-tête `etapes`.
+pub const STEPS: &[(&str, &str)] = &[
+    ("questions", "chef de projet : questions au directeur"),
+    ("exigences", "chef de projet : écriture des exigences"),
+    (
+        "reecriture",
+        "chef de projet : réécriture d'une exigence refusée",
+    ),
+    ("versions", "chef de projet : découpage en versions"),
+    (
+        "plan",
+        "chef de projet : découpage d'un objectif sans cadrage",
+    ),
+    ("deblocage", "chef de projet : reprise d'un ticket bloqué"),
+    ("architecture", "responsable dev : note d'architecture"),
+    ("decoupage", "responsable dev : découpage en tâches"),
+    ("code", "développeur"),
+    ("relecture", "relecteur"),
+    ("tests", "testeur dev : tests écrits avant le code"),
+    ("plan-verification", "chef testeur : plan de vérification"),
+    ("campagne", "testeur : inspection ou analyse"),
+    ("smart", "responsable qualité : exigence SMART"),
+    (
+        "verifications",
+        "responsable qualité : relecture des vérifications",
+    ),
+];
 
 /// Budget par défaut des compétences ajoutées à un prompt, en caractères
 /// (environ 1 500 tokens).
@@ -72,6 +153,8 @@ pub struct Skill {
     pub project: Option<String>,
     /// Mots dont l'un doit figurer dans le ticket ; vide = toujours.
     pub keywords: Vec<String>,
+    /// Étapes où la compétence sert (voir [`STEPS`]) ; vide = toutes.
+    pub steps: Vec<String>,
     /// `false` pour désactiver la compétence.
     pub enabled: bool,
     /// Consignes données au modèle.
@@ -87,6 +170,8 @@ pub struct SkillContext<'a> {
     pub project_kinds: &'a [&'a str],
     /// Texte de la tâche (titre, description, critères), pour les `mots`.
     pub text: &'a str,
+    /// Étape de travail en cours (voir [`STEPS`]).
+    pub step: &'a str,
 }
 
 /// Types d'un projet, d'après les chemins de ses fichiers.
@@ -139,6 +224,7 @@ impl Skill {
             roles: Vec::new(),
             project: None,
             keywords: Vec::new(),
+            steps: Vec::new(),
             enabled: true,
             body: body.to_owned(),
             origin,
@@ -176,6 +262,20 @@ impl Skill {
                 }
                 "projet" => skill.project = Some(value.to_lowercase()).filter(|p| !p.is_empty()),
                 "mots" => skill.keywords = list().collect(),
+                "etapes" => {
+                    skill.steps = list().collect();
+                    if let Some(bad) = skill
+                        .steps
+                        .iter()
+                        .find(|s| !STEPS.iter().any(|(k, _)| k == s))
+                    {
+                        let known: Vec<&str> = STEPS.iter().map(|(k, _)| *k).collect();
+                        return Err(format!(
+                            "étape inconnue « {bad} » (étapes : {})",
+                            known.join(", ")
+                        ));
+                    }
+                }
                 "actif" => {
                     skill.enabled = match value.to_lowercase().as_str() {
                         "oui" | "true" => true,
@@ -205,6 +305,9 @@ impl Skill {
         if let Some(p) = &self.project
             && !context.project_kinds.contains(&p.as_str())
         {
+            return false;
+        }
+        if !self.steps.is_empty() && !self.steps.iter().any(|s| s == context.step) {
             return false;
         }
         if self.keywords.is_empty() {
@@ -356,6 +459,7 @@ mod tests {
     const GODOT: SkillContext<'static> = SkillContext {
         project_kinds: &["godot"],
         text: "Ajouter la raquette",
+        step: "code",
     };
 
     #[test]
@@ -389,6 +493,7 @@ mod tests {
             ("---\ncouleur: bleu\n---\nx", "couleur"),
             ("---\nnom: a\n---\n", "consigne"),
             ("---\nactif: peut-être\n---\nx", "actif"),
+            ("---\netapes: sieste\n---\nx", "sieste"),
         ] {
             let err = Skill::parse("a.md", text, SkillOrigin::User).unwrap_err();
             assert!(err.contains(why), "{text:?} → {err}");
@@ -415,18 +520,65 @@ mod tests {
     }
 
     #[test]
+    fn applies_only_at_listed_steps() {
+        let s = skill("---\nroles: chef-de-projet\netapes: exigences, reecriture\n---\nSMART");
+        assert_eq!(s.steps, vec!["exigences", "reecriture"]);
+        let at = |step| SkillContext {
+            step,
+            ..SkillContext::default()
+        };
+        assert!(s.applies(Role::ProjectManager, &at("exigences")));
+        assert!(s.applies(Role::ProjectManager, &at("reecriture")));
+        assert!(!s.applies(Role::ProjectManager, &at("questions")));
+    }
+
+    #[test]
     fn user_skill_replaces_or_disables_builtin() {
         let mut set = SkillSet::builtin();
-        assert!(!set.select(Role::Developer, &GODOT).used.is_empty());
+        let count = set.all().len();
+        let used = |set: &SkillSet| set.select(Role::Developer, &GODOT).used;
+        assert_eq!(used(&set), vec!["developpement-tdd", "godot4-gdscript"]);
         set.insert(skill("---\nnom: godot4-gdscript\nactif: non\n---\n"));
-        assert!(set.select(Role::Developer, &GODOT).used.is_empty());
+        assert_eq!(used(&set), vec!["developpement-tdd"]);
         set.insert(skill(
             "---\nnom: godot4-gdscript\nroles: developpeur\n---\nMa version",
         ));
-        let sel = set.select(Role::Developer, &GODOT);
-        assert_eq!(sel.used, vec!["godot4-gdscript"]);
-        assert!(sel.prompt.contains("Ma version"));
-        assert_eq!(set.all().len(), 1);
+        assert_eq!(used(&set), vec!["developpement-tdd", "godot4-gdscript"]);
+        assert!(
+            set.select(Role::Developer, &GODOT)
+                .prompt
+                .contains("Ma version")
+        );
+        assert_eq!(set.all().len(), count);
+    }
+
+    #[test]
+    fn every_role_with_a_model_has_builtin_skills() {
+        let set = SkillSet::builtin();
+        // Le responsable release ne fait appel à aucun modèle.
+        for role in Role::ALL.into_iter().filter(|r| *r != Role::ReleaseManager) {
+            assert!(
+                set.all().iter().any(|s| s.roles.contains(&role)),
+                "{role} sans compétence"
+            );
+        }
+        // Chaque étape a au moins une compétence de base.
+        for (step, _) in STEPS {
+            assert!(
+                set.all().iter().any(|s| s.steps.iter().any(|x| x == step)),
+                "étape {step} sans compétence"
+            );
+        }
+        // Le jeu de base tient dans le budget pour chaque poste et étape.
+        for role in Role::ALL {
+            for (step, _) in STEPS {
+                let context = SkillContext { step, ..GODOT };
+                assert!(
+                    set.select(role, &context).skipped.is_empty(),
+                    "{role} {step}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -477,6 +629,15 @@ mod tests {
             Skill::parse(file, text, SkillOrigin::BuiltIn)
                 .unwrap_or_else(|e| panic!("{file} : {e}"));
         }
+        // Chaque fichier de skills/ est bien embarqué.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+        let mut files: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        let embedded: Vec<&str> = BUILTIN.iter().map(|(f, _)| *f).collect();
+        assert_eq!(files, embedded);
         for role in Role::ALL {
             assert_eq!(Role::from_key(role.key()), Some(role));
         }
