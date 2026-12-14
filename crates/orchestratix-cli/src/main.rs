@@ -165,8 +165,9 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Prépare les dépôts de la forge.
-    #[command(subcommand)]
+    /// Projets de l'équipe : un projet = un dépôt Forgejo et ses tickets.
+    /// L'équipe ne travaille que sur le projet en cours.
+    #[command(subcommand, visible_alias = "projet")]
     Depot(DepotCommand),
     /// Choisit le modèle des agents.
     #[command(subcommand)]
@@ -394,13 +395,18 @@ enum DepotCommand {
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Liste les dépôts Forgejo accessibles avec votre jeton.
+    /// Liste les dépôts Forgejo accessibles avec votre jeton (sans les
+    /// archivés, sauf avec --tous).
     Liste {
+        /// Montre aussi les projets archivés, et marque le projet en cours.
+        #[arg(long)]
+        tous: bool,
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Choisit le dépôt courant, sur lequel travaillent les agents : il est
-    /// écrit dans ~/.config/orchestratix/env (ORCHESTRATIX_DEPOT).
+    /// Choisit le projet en cours, le seul sur lequel travaillent les agents :
+    /// il est écrit dans ~/.config/orchestratix/env (ORCHESTRATIX_DEPOT). Une
+    /// équipe lancée change de projet à son action suivante.
     Choisir {
         /// Dépôt Forgejo (proprietaire/nom).
         depot: String,
@@ -420,6 +426,34 @@ enum DepotCommand {
         /// Priorité de l'objectif.
         #[arg(short, long, value_enum, default_value_t = Priorite::Normale)]
         priorite: Priorite,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Archive un projet : son dépôt Forgejo passe en lecture seule, rien
+    /// n'est effacé (« depot restaurer » le rouvre). S'il était le projet en
+    /// cours, l'équipe s'arrête de travailler dessus.
+    Archiver {
+        /// Dépôt Forgejo (proprietaire/nom).
+        depot: String,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Rouvre un projet archivé (sans en faire le projet en cours).
+    Restaurer {
+        /// Dépôt Forgejo (proprietaire/nom).
+        depot: String,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
+    /// Efface un projet pour de bon : le dépôt Forgejo (code, tickets, PR)
+    /// et ses tickets en cours dans Orchestratix sont abandonnés.
+    /// Irréversible : retapez le nom avec --confirmer.
+    Supprimer {
+        /// Dépôt Forgejo (proprietaire/nom).
+        depot: String,
+        /// Le même nom, retapé, pour confirmer.
+        #[arg(long)]
+        confirmer: String,
         #[command(flatten)]
         forge: ForgeArgs,
     },
@@ -1177,12 +1211,28 @@ fn dispatch(cli: Cli) -> Result {
         Command::Depot(DepotCommand::Preparer { depot, forge }) => {
             runtime().block_on(preparer(&depot, &forge))
         }
-        Command::Depot(DepotCommand::Liste { forge }) => runtime().block_on(async {
+        Command::Depot(DepotCommand::Liste { tous: false, forge }) => runtime().block_on(async {
             for name in forge.client()?.user_repositories().await? {
                 println!("{name}");
             }
             Ok(())
         }),
+        Command::Depot(DepotCommand::Liste { tous: true, forge }) => runtime().block_on(async {
+            let projects = forge.client()?.projects().await?;
+            print!("{}", project_list(&projects, current_project().as_deref()));
+            Ok(())
+        }),
+        Command::Depot(DepotCommand::Archiver { depot, forge }) => {
+            runtime().block_on(archive_project(&depot, true, &forge))
+        }
+        Command::Depot(DepotCommand::Restaurer { depot, forge }) => {
+            runtime().block_on(archive_project(&depot, false, &forge))
+        }
+        Command::Depot(DepotCommand::Supprimer {
+            depot,
+            confirmer,
+            forge,
+        }) => runtime().block_on(delete_project(cli.base.clone(), &depot, &confirmer, &forge)),
         Command::Modele(ModelCommand::Liste) => runtime().block_on(async {
             for m in OllamaClient::new(&cli.ollama).installed_models().await? {
                 println!("{}", m.name);
@@ -1421,6 +1471,16 @@ async fn modeles(url: &str) -> Result {
     Ok(())
 }
 
+/// Projet en cours, relu à chaque appel : celui du fichier des réglages
+/// (écrit par `depot choisir`), sinon celui de l'environnement. Une équipe
+/// lancée change ainsi de projet sans redémarrer.
+fn current_project() -> Option<String> {
+    use orchestratix_view::command::{Launcher, load_settings};
+    Launcher::new("orchestratix".into(), None)
+        .with_settings(load_settings())
+        .current_repository()
+}
+
 /// Modèle de chaque rôle au prochain lancement de l'équipe, réflexion.
 fn print_model_settings(installed: &[orchestratix_ollama::InstalledModel]) {
     use orchestratix_view::command::{Launcher, load_settings};
@@ -1523,7 +1583,7 @@ fn etat(path: &std::path::Path, follow: bool) -> Result {
     sampler.sample();
     std::thread::sleep(std::time::Duration::from_millis(300));
     loop {
-        let snap = Snapshot::load(&store)?;
+        let snap = Snapshot::load(&store, current_project().as_deref())?;
         let machine = sampler.sample();
         if follow {
             // Efface l'écran du terminal.
@@ -1541,6 +1601,13 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
     use orchestratix_view::machine::megabytes;
     use std::fmt::Write;
     let mut o = String::new();
+    let _ = writeln!(
+        o,
+        "Projet en cours : {}",
+        snap.project
+            .as_deref()
+            .unwrap_or("aucun (orchestratix depot choisir proprietaire/nom)")
+    );
     let t = &snap.team;
     match (&t.running, &t.since) {
         (true, since) => {
@@ -2248,9 +2315,22 @@ async fn team_session<E: orchestratix_core::Engine>(
         .unwrap_or_default()
         .into_iter()
         .collect();
+    let mut project = None;
     loop {
-        // Forgejo d'abord : tickets ouverts ou fermés à la main par Hugo.
-        synchronize(&crew.forge.manager, store, depots, false).await;
+        // Hugo a pu changer de projet depuis la page web ou la fenêtre :
+        // l'équipe passe au nouveau à l'action suivante.
+        let now = current_project();
+        if now != project {
+            if let Some(p) = &now {
+                println!("Chef de projet : l'équipe travaille sur le projet {p}.");
+            }
+            project = now;
+        }
+        // Forgejo d'abord : tickets ouverts ou fermés à la main par Hugo,
+        // dans le projet en cours aussi s'il vient d'être choisi.
+        let mut synced = depots.to_vec();
+        synced.extend(project.clone());
+        synchronize(&crew.forge.manager, store, &synced, false).await;
         for goal in manager::close_finished_goals(store)? {
             println!("Chef de projet : objectif {goal} atteint.");
         }
@@ -2277,7 +2357,18 @@ async fn team_session<E: orchestratix_core::Engine>(
         // Après chaque action, la main revient au chef de projet.
         let next = match order_id.as_ref() {
             Some((_, step)) => Some(step.clone()),
-            None => manager::next_step(store, &skip, &untidy)?,
+            None => {
+                // Seul le projet en cours avance ; les autres attendent qu'Hugo
+                // y revienne.
+                let mut skip = skip.clone();
+                skip.extend(manager::outside_project(store, project.as_deref())?);
+                let untidy: BTreeSet<String> = untidy
+                    .iter()
+                    .filter(|r| project.as_deref() == Some(r.as_str()))
+                    .cloned()
+                    .collect();
+                manager::next_step(store, &skip, &untidy)?
+            }
         };
         let Some(step) = next else {
             // Des tickets mis de côté et du travail fusionné depuis le début
@@ -2930,9 +3021,9 @@ fn edit_settings(change: impl FnOnce(&str) -> String) -> Result {
     Ok(())
 }
 
-const CURRENT_REPOSITORY_NOTE: &str = "Pris en compte par la fenêtre et les nouveaux terminaux ; \
-dans un terminal déjà ouvert : source ~/.config/orchestratix/env. Une équipe déjà lancée garde \
-l'ancien dépôt jusqu'à son redémarrage.";
+const CURRENT_REPOSITORY_NOTE: &str = "Pris en compte par la fenêtre, la page web, l'équipe \
+déjà lancée (à son action suivante) et les nouveaux terminaux ; dans un terminal déjà ouvert : \
+source ~/.config/orchestratix/env.";
 
 /// Nouveau contenu du fichier des réglages après un `modele choisir`.
 fn model_settings(text: &str, model: Option<&str>, role: Option<&str>) -> Result<String> {
@@ -3046,7 +3137,7 @@ async fn create_repository(
     };
     let client = forge.client()?;
     let info = client
-        .create_repository(name, "Projet de l'équipe d'agents Orchestratix")
+        .create_repository(name, &project_description(goal.unwrap_or_default()))
         .await?;
     let repo = RepoRef::parse(&info.full_name)
         .ok_or_else(|| format!("nom de dépôt inattendu : {}", info.full_name))?;
@@ -3088,6 +3179,105 @@ async fn create_repository(
         }
     }
     Ok(())
+}
+
+/// Description du dépôt Forgejo d'un nouveau projet : la première ligne des
+/// indications d'Hugo, raccourcie.
+fn project_description(goal: &str) -> String {
+    const MAX: usize = 200;
+    let first = goal.lines().map(str::trim).find(|l| !l.is_empty());
+    let Some(first) = first else {
+        return "Projet de l'équipe d'agents Orchestratix".into();
+    };
+    if first.chars().count() <= MAX {
+        return first.to_string();
+    }
+    let cut: String = first.chars().take(MAX - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Liste des projets pour `depot liste --tous`.
+fn project_list(projects: &[orchestratix_forgejo::Project], current: Option<&str>) -> String {
+    let mut out = String::new();
+    for p in projects {
+        let mark = if Some(p.full_name.as_str()) == current {
+            "  (en cours)"
+        } else if p.archived {
+            "  (archivé)"
+        } else {
+            ""
+        };
+        out.push_str(&p.full_name);
+        out.push_str(mark);
+        if !p.description.is_empty() {
+            out.push_str(" : ");
+            out.push_str(&p.description);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Plus de projet en cours : l'équipe attend qu'Hugo en choisisse un. La
+/// valeur vide l'emporte sur celle de l'environnement.
+fn forget_current_project(depot: &str) -> Result {
+    if current_project().as_deref() == Some(depot) {
+        edit_settings(|text| set_setting(text, "ORCHESTRATIX_DEPOT", ""))?;
+        println!(
+            "Plus de projet en cours : l'équipe attend que vous en choisissiez un \
+(« depot choisir » ou la page web)."
+        );
+    }
+    Ok(())
+}
+
+async fn archive_project(depot: &str, archived: bool, forge: &ForgeArgs) -> Result {
+    let repo = RepoRef::parse(depot)
+        .ok_or_else(|| format!("dépôt « {depot} » invalide : attendu proprietaire/nom"))?;
+    forge.client()?.set_archived(&repo, archived).await?;
+    if archived {
+        println!("Projet {repo} archivé (lecture seule) : « depot restaurer {repo} » le rouvre.");
+        forget_current_project(depot)?;
+    } else {
+        println!("Projet {repo} restauré : « depot choisir {repo} » pour y remettre l'équipe.");
+    }
+    Ok(())
+}
+
+async fn delete_project(
+    base: Option<PathBuf>,
+    depot: &str,
+    confirmation: &str,
+    forge: &ForgeArgs,
+) -> Result {
+    let repo = RepoRef::parse(depot)
+        .ok_or_else(|| format!("dépôt « {depot} » invalide : attendu proprietaire/nom"))?;
+    if confirmation.trim() != depot {
+        return Err(format!(
+            "confirmation « {confirmation} » différente de « {depot} » : rien n'a été effacé"
+        )
+        .into());
+    }
+    let mut store = open_store(base)?;
+    forge.client()?.delete_repository(&repo).await?;
+    println!("Projet {repo} effacé de Forgejo.");
+    let abandoned = abandon_project_tickets(&mut store, depot)?;
+    if abandoned > 0 {
+        println!("{abandoned} ticket(s) en cours abandonné(s) dans Orchestratix.");
+    }
+    forget_current_project(depot)
+}
+
+/// Abandonne les tickets pas encore finis d'un projet effacé.
+fn abandon_project_tickets(store: &mut Store, depot: &str) -> Result<usize> {
+    let mut n = 0;
+    for mut t in store.tickets()? {
+        if t.repository.as_deref() == Some(depot) && !t.status().is_final() {
+            store.transition(&mut t, TicketStatus::Abandoned, "Projet supprimé par Hugo")?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
@@ -3511,7 +3701,10 @@ fn gib(bytes: u64) -> String {
 
 #[cfg(test)]
 mod settings_tests {
-    use super::{model_settings, remove_setting, set_setting};
+    use super::{
+        Store, TicketStatus, abandon_project_tickets, model_settings, project_description,
+        project_list, remove_setting, set_setting,
+    };
 
     #[test]
     fn choosing_a_model_for_everyone_clears_role_choices() {
@@ -3532,6 +3725,65 @@ export ORCHESTRATIX_MODELE_RELECTEUR=gpt-oss:20b\nexport ORCHESTRATIX_DEPOT=hugo
         assert!(model_settings(text, Some("x"), Some("stagiaire")).is_err());
         assert!(model_settings(text, None, Some("developpeur")).is_err());
         assert_eq!(remove_setting("export A=1\n", "A"), "");
+    }
+
+    #[test]
+    fn a_new_project_is_described_by_the_first_line_of_its_indications() {
+        assert_eq!(
+            project_description("\n  Un casse-briques  \nAvec des bonus"),
+            "Un casse-briques"
+        );
+        assert_eq!(
+            project_description(" "),
+            "Projet de l'équipe d'agents Orchestratix"
+        );
+        let long = project_description(&"é".repeat(300));
+        assert_eq!(long.chars().count(), 200);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn project_list_marks_the_current_and_archived_projects() {
+        let p = |name: &str, description: &str, archived| orchestratix_forgejo::Project {
+            full_name: name.into(),
+            description: description.into(),
+            archived,
+        };
+        assert_eq!(
+            project_list(
+                &[
+                    p("hugo/cb", "Casse-briques", false),
+                    p("hugo/jeu", "", true),
+                    p("hugo/x", "", false)
+                ],
+                Some("hugo/cb")
+            ),
+            "hugo/cb  (en cours) : Casse-briques\nhugo/jeu  (archivé)\nhugo/x\n"
+        );
+    }
+
+    #[test]
+    fn deleting_a_project_abandons_its_unfinished_tickets_only() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut new = |repo: &str| {
+            store
+                .create_ticket(orchestratix_store::NewTicket {
+                    title: "Balle".into(),
+                    repository: Some(repo.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .id
+        };
+        let gone = new("hugo/jeu");
+        let kept = new("hugo/cb");
+        assert_eq!(abandon_project_tickets(&mut store, "hugo/jeu").unwrap(), 1);
+        assert_eq!(
+            store.ticket(gone).unwrap().status(),
+            TicketStatus::Abandoned
+        );
+        assert_eq!(store.ticket(kept).unwrap().status(), TicketStatus::New);
+        assert_eq!(abandon_project_tickets(&mut store, "hugo/jeu").unwrap(), 0);
     }
 
     #[test]

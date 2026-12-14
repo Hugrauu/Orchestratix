@@ -656,6 +656,22 @@ pub fn close_finished_goals(store: &mut Store) -> Result<Vec<TicketId>, StoreErr
     Ok(closed)
 }
 
+/// Tickets d'un autre projet que le projet en cours (`proprietaire/nom`) :
+/// l'équipe les laisse de côté tant qu'Hugo n'y revient pas. Sans projet en
+/// cours (le projet a été archivé ou supprimé), elle n'en prend aucun. Un
+/// ticket sans dépôt reste dans tous les projets.
+pub fn outside_project(
+    store: &Store,
+    project: Option<&str>,
+) -> Result<HashSet<TicketId>, StoreError> {
+    Ok(store
+        .tickets()?
+        .into_iter()
+        .filter(|t| t.repository.as_deref().is_some_and(|r| Some(r) != project))
+        .map(|t| t.id)
+        .collect())
+}
+
 /// Prochain ticket sur lequel faire travailler l'équipe : le plus prioritaire,
 /// puis le premier dans l'ordre de découpage. Les objectifs, les tickets
 /// bloqués ou finis et ceux de `skip` sont ignorés.
@@ -1384,6 +1400,38 @@ mod tests {
     use std::time::Duration;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn the_team_only_works_on_the_current_project() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut ticket = |repo: Option<&str>| {
+            store
+                .create_ticket(NewTicket {
+                    title: "Balle".into(),
+                    repository: repo.map(Into::into),
+                    ..Default::default()
+                })
+                .unwrap()
+                .id
+        };
+        let here = ticket(Some("hugo/cb"));
+        let there = ticket(Some("hugo/jeu"));
+        let nowhere = ticket(None);
+        assert_eq!(
+            outside_project(&store, Some("hugo/cb")).unwrap(),
+            HashSet::from([there])
+        );
+        // Sans projet en cours (archivé ou supprimé), l'équipe attend.
+        assert_eq!(
+            outside_project(&store, None).unwrap(),
+            HashSet::from([here, there])
+        );
+        let skip = outside_project(&store, Some("hugo/cb")).unwrap();
+        let steps = pending_steps(&store, &skip, &BTreeSet::new()).unwrap();
+        let tickets: Vec<_> = steps.iter().filter_map(Step::ticket).collect();
+        assert!(tickets.contains(&here) && tickets.contains(&nowhere));
+        assert!(!tickets.contains(&there));
+    }
 
     #[test]
     fn director_orders_become_steps_of_the_current_ticket_state() {

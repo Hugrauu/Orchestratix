@@ -60,8 +60,10 @@ Tout revient à l'identique : mêmes comptes, mêmes jetons, mêmes dépôts, m�
 Trois façons de piloter l'équipe, qui font exactement la même chose (elles lancent toutes la commande `orchestratix`) :
 
 - **La fenêtre** (menu › Orchestratix) : l'open space vu de dessus, chaque agent à son bureau, la salle GPU, la file d'attente à la machine à café, l'état de la machine et de la CI, et une ligne de commande. Clic droit sur l'icône › « Ouvrir en rendu CPU » pour ne prendre aucune mémoire vidéo aux modèles.
-- **La page web**, depuis le téléphone à travers le VPN : lancer ou arrêter l'équipe, répondre aux questions, créer un objectif ou un ticket, suivre tickets, métriques, journal et CI, mettre à jour Orchestratix. Elle n'est jamais exposée sur Internet. `deploy/acces-distant/desactiver-vpn.sh` coupe tout accès extérieur, `activer-vpn.sh` le rallume.
+- **La page web**, depuis le téléphone à travers le VPN : voir le projet en cours, en changer, créer, archiver ou supprimer un projet (onglet Projets), lancer ou arrêter l'équipe, répondre aux questions, créer un objectif ou un ticket, suivre tickets, métriques, journal et CI, mettre à jour Orchestratix. Elle n'est jamais exposée sur Internet. `deploy/acces-distant/desactiver-vpn.sh` coupe tout accès extérieur, `activer-vpn.sh` le rallume.
 - **Le terminal** : `orchestratix --help` liste les commandes.
+
+Un projet, c'est un dépôt Forgejo avec son propre suivi de tickets. L'équipe ne travaille que sur le projet en cours : en changer (`orchestratix depot choisir proprietaire/nom`, la page web ou la fenêtre) est pris en compte à l'action suivante, sans relancer l'équipe ; les autres projets attendent, rien n'est perdu. Retirer un projet l'archive (lecture seule, `depot restaurer` le rouvre) ; `depot supprimer NOM --confirmer NOM` l'efface pour de bon.
 
 Le cycle d'un projet :
 

@@ -84,6 +84,19 @@ pub struct Repository {
     pub empty: bool,
 }
 
+/// Dépôt vu comme un projet de l'équipe.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Project {
+    /// `proprietaire/nom`.
+    pub full_name: String,
+    /// Description du dépôt dans Forgejo.
+    #[serde(default)]
+    pub description: String,
+    /// Archivé : en lecture seule, l'équipe n'y travaille plus.
+    #[serde(default)]
+    pub archived: bool,
+}
+
 /// Fichier présent dans l'arborescence d'une branche.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeFile {
@@ -343,15 +356,24 @@ impl ForgejoClient {
         self.send(self.http.get(self.url(repo, ""))).await
     }
 
-    /// Dépôts accessibles au compte du jeton (`proprietaire/nom`), triés.
+    /// Dépôts de travail accessibles au compte du jeton (`proprietaire/nom`),
+    /// triés ; les dépôts archivés sont laissés de côté.
     pub async fn user_repositories(&self) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Raw {
-            full_name: String,
-        }
-        let mut out = Vec::new();
+        Ok(self
+            .projects()
+            .await?
+            .into_iter()
+            .filter(|p| !p.archived)
+            .map(|p| p.full_name)
+            .collect())
+    }
+
+    /// Tous les dépôts accessibles au compte du jeton, archivés compris,
+    /// triés par nom.
+    pub async fn projects(&self) -> Result<Vec<Project>> {
+        let mut out: Vec<Project> = Vec::new();
         for page in 1.. {
-            let list: Vec<Raw> = self
+            let list: Vec<Project> = self
                 .send(
                     self.http
                         .get(format!("{}/user/repos", self.api))
@@ -359,14 +381,29 @@ impl ForgejoClient {
                 )
                 .await?;
             let last = list.len() < 50;
-            out.extend(list.into_iter().map(|r| r.full_name));
+            out.extend(list);
             if last || page >= 40 {
                 break;
             }
         }
-        out.sort();
-        out.dedup();
+        out.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+        out.dedup_by(|a, b| a.full_name == b.full_name);
         Ok(out)
+    }
+
+    /// Archive un dépôt (lecture seule, restaurable) ou le restaure.
+    pub async fn set_archived(&self, repo: &RepoRef, archived: bool) -> Result<()> {
+        let req = self
+            .http
+            .patch(self.url(repo, ""))
+            .json(&serde_json::json!({ "archived": archived }));
+        self.send_no_content(req).await
+    }
+
+    /// Efface un dépôt pour de bon (code, tickets, PR).
+    pub async fn delete_repository(&self, repo: &RepoRef) -> Result<()> {
+        self.send_no_content(self.http.delete(self.url(repo, "")))
+            .await
     }
 
     /// Crée un dépôt privé au nom du compte du jeton, avec un premier
@@ -1250,6 +1287,56 @@ mod tests {
         );
         let repo = RepoRef::parse("hugo/briques").unwrap();
         forge.add_collaborator(&repo, "testeur").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lists_projects_and_archives_restores_or_deletes_them() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/repos"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"full_name": "hugo/jeu", "description": "Pong", "archived": true},
+                {"full_name": "hugo/briques", "description": "", "archived": false}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/api/v1/repos/hugo/jeu"))
+            .and(body_json(json!({"archived": false})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/v1/repos/hugo/jeu"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let forge = ForgejoClient::new(&server.uri(), "secret");
+        assert_eq!(
+            forge.projects().await.unwrap(),
+            vec![
+                Project {
+                    full_name: "hugo/briques".into(),
+                    description: String::new(),
+                    archived: false
+                },
+                Project {
+                    full_name: "hugo/jeu".into(),
+                    description: "Pong".into(),
+                    archived: true
+                },
+            ]
+        );
+        // Un dépôt archivé n'est plus proposé comme dépôt de travail.
+        assert_eq!(
+            forge.user_repositories().await.unwrap(),
+            vec!["hugo/briques".to_string()]
+        );
+        forge.set_archived(&repo(), false).await.unwrap();
+        forge.delete_repository(&repo()).await.unwrap();
     }
 
     #[tokio::test]
