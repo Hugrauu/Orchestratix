@@ -86,7 +86,7 @@ pub(crate) fn role_code(role: Role) -> &'static str {
     }
 }
 
-fn parse_role(code: &str) -> Result<Role> {
+pub(crate) fn parse_role(code: &str) -> Result<Role> {
     Role::ALL
         .into_iter()
         .find(|r| role_code(*r) == code)
