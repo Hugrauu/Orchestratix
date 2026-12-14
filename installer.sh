@@ -453,6 +453,18 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
         [ "$code" = 204 ] || attention "$compte n'a pas pu être ajouté au dépôt ($code)."
     done
     info "Comptes des agents : droit d'écriture sur le dépôt."
+    # Les questions des agents deviennent des tickets « question » assignés au
+    # compte d'Hugo ($UTILISATEUR, propriétaire du dépôt) : il y répond en
+    # commentaire. Orchestratix crée aussi l'étiquette à la synchronisation.
+    if [ "$(api GET "/repos/$DEPOT_COMPLET/labels?limit=100")" = 200 ] \
+        && grep -q '"name":"question"' "$REPONSE"; then
+        info "Étiquette question : déjà présente."
+    else
+        code=$(api POST "/repos/$DEPOT_COMPLET/labels" '{"name": "question", "color": "#d876e3",
+            "description": "Question d'"'"'un agent à Hugo : répondre en commentaire, la réponse est transmise à l'"'"'agent"}')
+        [ "$code" = 201 ] || attention "étiquette question non créée ($code) : la synchronisation réessaiera."
+        [ "$code" != 201 ] || info "Étiquette question créée : les questions des agents seront assignées à $UTILISATEUR."
+    fi
 
     etape "Exécuteur de CI"
     mkdir -p "$RUNNER_DIR"

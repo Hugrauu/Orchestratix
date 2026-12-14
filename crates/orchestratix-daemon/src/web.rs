@@ -165,7 +165,6 @@ fn router(state: AppState) -> Router {
         .route("/modeles/choisir", post(choose_model))
         .route("/commande", post(run_command))
         .route("/commande/{id}", get(show_run))
-        .route("/repondre", post(answer))
         .route("/dossier", post(decide_dossier))
         .route("/nouveau", post(create))
         .route("/equipe/lancer", post(start_team))
@@ -509,7 +508,8 @@ impl Tab {
 /// Ce que montrent les onglets, lu dans la base et sur la machine.
 struct Board {
     snapshot: Snapshot,
-    questions: Vec<(Question, String)>,
+    /// Questions sans réponse, avec le titre et le dépôt du ticket.
+    questions: Vec<(Question, String, Option<String>)>,
     /// Dossiers (architecture, …) qui attendent Hugo, avec le titre de
     /// l'objectif.
     dossiers: Vec<(Dossier, String)>,
@@ -622,8 +622,11 @@ fn load_board(state: &Shared) -> Result<Board, String> {
     let mut questions = Vec::new();
     for q in store.questions(None).map_err(|e| e.to_string())? {
         if q.answer.is_none() {
-            let goal = store.ticket(q.ticket).map(|t| t.title).unwrap_or_default();
-            questions.push((q, goal));
+            let (goal, repo) = store
+                .ticket(q.ticket)
+                .map(|t| (t.title, t.repository))
+                .unwrap_or_default();
+            questions.push((q, goal, repo));
         }
     }
     let mut dossiers = Vec::new();
@@ -776,25 +779,10 @@ async fn run_command(State(state): State<AppState>, Form(f): Form<CommandForm>) 
     }
 }
 
-#[derive(Deserialize)]
-struct AnswerForm {
-    question: String,
-    reponse: String,
-}
-
 /// Mot entre guillemets pour [`split_words`], guillemets et antislashs
 /// protégés.
 fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// Ligne de commande `repondre`.
-fn answer_line(question: &str, answer: &str) -> String {
-    format!(
-        "repondre {} {}",
-        quote(question.trim()),
-        quote(answer.trim())
-    )
 }
 
 #[derive(Deserialize)]
@@ -1014,17 +1002,6 @@ async fn confirm_removal(Query(q): Query<RemovalQuery>) -> Response {
         nav(Some(Tab::Projects), 0)
     );
     Html(page("Retirer un projet", &body, None)).into_response()
-}
-
-async fn answer(State(state): State<AppState>, Form(f): Form<AnswerForm>) -> Response {
-    if f.reponse.trim().is_empty() {
-        return error_page("la réponse est vide.");
-    }
-    let label = format!("repondre {}", f.question.trim());
-    match state.launch(&label, &[answer_line(&f.question, &f.reponse)]) {
-        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
-        Err(e) => error_page(&e),
-    }
 }
 
 #[derive(Deserialize)]
@@ -1439,21 +1416,31 @@ fn home_tab(b: &mut String, board: &Board) {
             "<h2>{} question(s) des agents</h2><section>",
             board.questions.len()
         );
-        for (q, goal) in &board.questions {
+        b.push_str(
+            "<p class=\"muted\">Chaque question est un ticket Forgejo qui vous est assigné \
+             (étiquette « question ») : répondez-y en commentaire, la réponse est transmise à \
+             l'agent. L'équipe continue le reste en attendant.</p>",
+        );
+        for (q, goal, repo) in &board.questions {
+            // Forgejo est servi par cette même page (même origine).
+            let link = match (repo, q.issue) {
+                (Some(r), Some(n)) => format!(
+                    "<a href=\"/{}/issues/{n}\">Répondre dans Forgejo (#{n})</a>",
+                    escape(r)
+                ),
+                _ => "<span class=\"muted\">Publiée dans Forgejo à la prochaine \
+                      synchronisation</span>"
+                    .to_string(),
+            };
             let _ = write!(
                 b,
-                "<div class=\"q\"><div class=\"muted\">{} · {} · ticket {} {} · tour {}</div>\
-                 <p>{}</p><form method=\"post\" action=\"/repondre\">\
-                 <input type=\"hidden\" name=\"question\" value=\"{}\">\
-                 <textarea name=\"reponse\" rows=\"3\" required></textarea>\
-                 <button>Répondre</button></form></div>",
-                q.id,
+                "<div class=\"q\"><div class=\"muted\">{} · ticket {} {} · tour {}</div>\
+                 <p>{}</p><p>{link}</p></div>",
                 q.asked_by.title().to_lowercase(),
                 q.ticket,
                 escape(goal),
                 q.round,
                 escape(&q.text),
-                q.id
             );
         }
         b.push_str("</section>");
@@ -2127,7 +2114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn questions_are_shown_and_answers_run_the_command() {
+    async fn questions_link_to_their_forgejo_ticket() {
         let dir = temp_dir();
         let st = state(&dir);
         {
@@ -2136,12 +2123,18 @@ mod tests {
                 .create_ticket(NewTicket {
                     title: "Un casse-briques <rapide>".into(),
                     goal: true,
+                    repository: Some("hugo/cb".into()),
                     ..NewTicket::default()
                 })
                 .unwrap();
-            store
-                .ask_questions(goal.id, 1, &["Combien de niveaux ?".to_string()])
+            let q = store
+                .ask_questions(
+                    goal.id,
+                    1,
+                    &["Combien de niveaux ?".to_string(), "Souris ?".to_string()],
+                )
                 .unwrap();
+            store.set_question_issue(q[0].id, Some(7)).unwrap();
         }
         let app = router(st.clone());
         let html = text(
@@ -2153,40 +2146,9 @@ mod tests {
         .await;
         assert!(html.contains("Combien de niveaux ?"));
         assert!(html.contains("casse-briques &lt;rapide&gt;"));
-        assert!(html.contains("value=\"Q-1\""));
-
-        let r = app
-            .clone()
-            .oneshot(request(
-                "POST",
-                "/repondre",
-                true,
-                "question=Q-1&reponse=Trois+%22grands%22+niveaux",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::SEE_OTHER);
-        assert_eq!(r.headers()[header::LOCATION], "/commande/1");
-
-        // echo répète les arguments reçus : la réponse arrive entière.
-        let mut output = String::new();
-        for _ in 0..50 {
-            output = text(
-                app.clone()
-                    .oneshot(request("GET", "/commande/1", true, ""))
-                    .await
-                    .unwrap(),
-            )
-            .await;
-            if output.contains("réussie") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(
-            output.contains("repondre Q-1 Trois &quot;grands&quot; niveaux"),
-            "{output}"
-        );
+        assert!(html.contains("href=\"/hugo/cb/issues/7\""));
+        assert!(html.contains("prochaine"));
+        assert!(!html.contains("/repondre"));
     }
 
     #[tokio::test]
@@ -2647,10 +2609,6 @@ mod tests {
         assert!(same_secret("abc", "abc"));
         assert!(!same_secret("abc", "abd"));
         assert!(!same_secret("abc", "ab"));
-        assert_eq!(
-            split_words(&answer_line("Q-2", "l'écran \"large\" \\o/")).unwrap(),
-            ["repondre", "Q-2", "l'écran \"large\" \\o/"]
-        );
         let form = |decision: &str, motif: &str| DossierForm {
             sorte: "architecture".into(),
             objectif: 4,
