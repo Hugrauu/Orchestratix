@@ -52,9 +52,9 @@ pub struct SyncReport {
     pub updated: usize,
     /// Questions du cadrage auxquelles Hugo a répondu dans Forgejo.
     pub answers: Vec<orchestratix_store::QuestionId>,
-    /// Décisions d'Hugo sur les dossiers d'architecture (PR fusionnée ou
-    /// fermée dans Forgejo).
-    pub architectures: Vec<crate::architect::HugoDecision>,
+    /// Décisions d'Hugo sur les dossiers à validation (architecture, …) :
+    /// PR fusionnée ou fermée dans Forgejo.
+    pub dossiers: Vec<crate::dossier::HugoDecision>,
 }
 
 /// Échec de la synchronisation.
@@ -127,8 +127,8 @@ pub async fn sync_repository(
     report.answers = crate::framing::import_answers(forge, store, repository)
         .await
         .map_err(import_error)?;
-    // Validation ou refus de l'architecture par Hugo (PR fusionnée ou fermée).
-    report.architectures = crate::architect::import_decisions(forge, store, repository)
+    // Validation ou refus des dossiers par Hugo (PR fusionnée ou fermée).
+    report.dossiers = crate::dossier::import_decisions(forge, store, repository)
         .await
         .map_err(import_error)?;
 

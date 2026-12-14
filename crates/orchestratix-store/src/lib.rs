@@ -42,16 +42,16 @@ pub enum StoreError {
 }
 
 mod activity;
-mod architectures;
 mod ci;
+mod dossiers;
 mod links;
 mod orders;
 mod questions;
 mod releases;
 mod requirements;
 pub use activity::{Activity, Busy, FeedItem, TeamStatus};
-pub use architectures::{Architecture, ArchitectureStatus};
 pub use ci::{CiRecord, CiVerdict, MAIN_BRANCH};
+pub use dossiers::{Dossier, DossierKind, DossierStatus};
 pub use orders::{Order, OrderKind, OrderStatus};
 pub use questions::{Framing, Question, QuestionId};
 pub use releases::Release;
@@ -95,7 +95,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -409,6 +409,33 @@ impl Store {
                 PRAGMA user_version = 16;
                 COMMIT;",
             )?;
+        }
+        if version < 17 {
+            // Les dossiers à validation (architecture, …) partagent une table.
+            conn.execute_batch(&format!(
+                "BEGIN;
+                CREATE TABLE dossiers (
+                    kind         TEXT NOT NULL,
+                    objective_id INTEGER NOT NULL REFERENCES tickets(id),
+                    repository   TEXT NOT NULL,
+                    status       TEXT NOT NULL,
+                    content      TEXT NOT NULL DEFAULT '',
+                    pull_request INTEGER,
+                    refusals     INTEGER NOT NULL DEFAULT 0,
+                    proposals    INTEGER NOT NULL DEFAULT 0,
+                    note         TEXT NOT NULL DEFAULT '',
+                    updated_at   TEXT NOT NULL DEFAULT ({NOW}),
+                    PRIMARY KEY (kind, objective_id)
+                );
+                INSERT INTO dossiers (kind, objective_id, repository, status, content,
+                                      pull_request, refusals, proposals, note, updated_at)
+                    SELECT 'architecture', objective_id, repository, status, content,
+                           pull_request, refusals, proposals, note, updated_at
+                    FROM architectures;
+                DROP TABLE architectures;
+                PRAGMA user_version = 17;
+                COMMIT;"
+            ))?;
         }
         Ok(Self { conn })
     }

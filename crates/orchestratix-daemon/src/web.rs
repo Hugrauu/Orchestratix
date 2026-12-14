@@ -33,7 +33,7 @@ use axum::routing::{get, post};
 use orchestratix_agents::metrics::{self, Metrics};
 use orchestratix_core::{Ticket, TicketStatus};
 use orchestratix_ollama::{InstalledModel, LoadedModel, OllamaClient};
-use orchestratix_store::{Architecture, CiVerdict, Question, Store};
+use orchestratix_store::{CiVerdict, Dossier, DossierKind, Question, Store};
 use orchestratix_view::command::{COMMANDS, Launcher, ROLE_MODELS, Run, interrupt, split_words};
 use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot, ci_name};
 use serde::Deserialize;
@@ -166,7 +166,7 @@ fn router(state: AppState) -> Router {
         .route("/commande", post(run_command))
         .route("/commande/{id}", get(show_run))
         .route("/repondre", post(answer))
-        .route("/architecture", post(decide_architecture))
+        .route("/dossier", post(decide_dossier))
         .route("/nouveau", post(create))
         .route("/equipe/lancer", post(start_team))
         .route("/equipe/arreter", post(stop_team))
@@ -312,10 +312,13 @@ async fn portal(State(state): State<AppState>) -> Response {
             .iter()
             .filter(|q| q.answer.is_none())
             .count();
-        let architectures = orchestratix_agents::architect::awaiting_hugo(&store)
-            .ok()?
-            .len();
-        Some(questions + architectures)
+        let mut dossiers = 0;
+        for kind in DossierKind::ALL {
+            dossiers += orchestratix_agents::dossier::awaiting_hugo(&store, kind)
+                .ok()?
+                .len();
+        }
+        Some(questions + dossiers)
     })
     .await
     .ok()
@@ -507,9 +510,9 @@ impl Tab {
 struct Board {
     snapshot: Snapshot,
     questions: Vec<(Question, String)>,
-    /// Dossiers d'architecture qui attendent Hugo, avec le titre de
+    /// Dossiers (architecture, …) qui attendent Hugo, avec le titre de
     /// l'objectif.
-    architectures: Vec<(Architecture, String)>,
+    dossiers: Vec<(Dossier, String)>,
     tickets: Vec<Ticket>,
     metrics: Metrics,
     machine: MachineStats,
@@ -623,11 +626,15 @@ fn load_board(state: &Shared) -> Result<Board, String> {
             questions.push((q, goal));
         }
     }
-    let mut architectures = Vec::new();
-    for id in orchestratix_agents::architect::awaiting_hugo(&store).map_err(|e| e.to_string())? {
-        if let Some(a) = store.architecture(id).map_err(|e| e.to_string())? {
-            let goal = store.ticket(id).map(|t| t.title).unwrap_or_default();
-            architectures.push((a, goal));
+    let mut dossiers = Vec::new();
+    for kind in DossierKind::ALL {
+        for id in
+            orchestratix_agents::dossier::awaiting_hugo(&store, kind).map_err(|e| e.to_string())?
+        {
+            if let Some(d) = store.dossier(kind, id).map_err(|e| e.to_string())? {
+                let goal = store.ticket(id).map(|t| t.title).unwrap_or_default();
+                dossiers.push((d, goal));
+            }
         }
     }
     let repository = state.launcher().current_repository();
@@ -656,7 +663,7 @@ fn load_board(state: &Shared) -> Result<Board, String> {
     Ok(Board {
         snapshot,
         questions,
-        architectures,
+        dossiers,
         tickets,
         metrics,
         machine,
@@ -791,7 +798,9 @@ fn answer_line(question: &str, answer: &str) -> String {
 }
 
 #[derive(Deserialize)]
-struct ArchitectureForm {
+struct DossierForm {
+    /// Commande de la sorte de dossier, par exemple « architecture ».
+    sorte: String,
     objectif: u64,
     /// « valider » ou « refuser ».
     decision: String,
@@ -799,15 +808,22 @@ struct ArchitectureForm {
     motif: String,
 }
 
-/// Ligne de commande de la décision d'Hugo sur un dossier d'architecture.
-fn architecture_line(form: &ArchitectureForm) -> Result<String, String> {
+/// Ligne de commande de la décision d'Hugo sur un dossier (architecture, …).
+fn dossier_line(form: &DossierForm) -> Result<String, String> {
+    let spec = DossierKind::ALL
+        .into_iter()
+        .map(orchestratix_agents::dossier::spec)
+        .find(|s| s.command == form.sorte)
+        .ok_or_else(|| format!("sorte de dossier inconnue : {}", form.sorte))?;
     match form.decision.as_str() {
-        "valider" => Ok(format!("architecture valider {}", form.objectif)),
-        "refuser" if form.motif.trim().is_empty() => {
-            Err("dites ce qui ne va pas, pour que l'architecte puisse reprendre.".into())
-        }
+        "valider" => Ok(format!("{} valider {}", spec.command, form.objectif)),
+        "refuser" if form.motif.trim().is_empty() => Err(format!(
+            "dites ce qui ne va pas, pour que {} puisse reprendre.",
+            spec.author_name
+        )),
         "refuser" => Ok(format!(
-            "architecture refuser {} --motif {}",
+            "{} refuser {} --motif {}",
+            spec.command,
             form.objectif,
             quote(form.motif.trim())
         )),
@@ -815,15 +831,12 @@ fn architecture_line(form: &ArchitectureForm) -> Result<String, String> {
     }
 }
 
-async fn decide_architecture(
-    State(state): State<AppState>,
-    Form(f): Form<ArchitectureForm>,
-) -> Response {
-    let line = match architecture_line(&f) {
+async fn decide_dossier(State(state): State<AppState>, Form(f): Form<DossierForm>) -> Response {
+    let line = match dossier_line(&f) {
         Ok(l) => l,
         Err(e) => return error_page(&e),
     };
-    let label = format!("architecture {} {}", f.decision, f.objectif);
+    let label = format!("{} {} {}", f.sorte, f.decision, f.objectif);
     match state.launch(&label, &[line]) {
         Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
         Err(e) => error_page(&e),
@@ -1217,7 +1230,7 @@ fn nav(current: Option<Tab>, questions: usize) -> String {
 }
 
 fn render_tab(tab: Tab, board: &Board) -> String {
-    let mut b = nav(Some(tab), board.questions.len() + board.architectures.len());
+    let mut b = nav(Some(tab), board.questions.len() + board.dossiers.len());
     b.push_str("<main>");
     current_project(&mut b, board);
     match tab {
@@ -1442,31 +1455,37 @@ fn home_tab(b: &mut String, board: &Board) {
         b.push_str("</section>");
     }
 
-    // Le dossier d'architecture, approuvé par le chef de projet, attend
-    // aussi Hugo : rien de l'objectif n'est découpé avant sa décision.
-    for (a, goal) in &board.architectures {
+    // Les dossiers (architecture, …) approuvés par le chef de projet
+    // attendent aussi Hugo : la suite de l'objectif attend sa décision.
+    for (a, goal) in &board.dossiers {
+        let spec = orchestratix_agents::dossier::spec(a.kind);
         let pr = a
             .pull_request
             .map(|n| format!(" (PR n° {n} dans Forgejo)"))
             .unwrap_or_default();
         let _ = write!(
             b,
-            "<h2>Architecture à valider</h2><section><div class=\"q\">\
+            "<h2>{} à valider</h2><section><div class=\"q\">\
              <div class=\"muted\">objectif {} {} · {}{}</div>\
-             <details><summary>Lire le dossier</summary><pre>{}</pre></details>\
-             <form method=\"post\" action=\"/architecture\">\
+             <details><summary>Lire le document</summary><pre>{}</pre></details>\
+             <form method=\"post\" action=\"/dossier\">\
+             <input type=\"hidden\" name=\"sorte\" value=\"{}\">\
              <input type=\"hidden\" name=\"objectif\" value=\"{}\">\
              <button name=\"decision\" value=\"valider\">Valider</button></form>\
-             <form method=\"post\" action=\"/architecture\">\
+             <form method=\"post\" action=\"/dossier\">\
+             <input type=\"hidden\" name=\"sorte\" value=\"{}\">\
              <input type=\"hidden\" name=\"objectif\" value=\"{}\">\
              <textarea name=\"motif\" rows=\"3\" placeholder=\"Ce qui ne va pas\" required></textarea>\
              <button name=\"decision\" value=\"refuser\">Refuser</button></form></div></section>",
+            spec.title,
             a.objective,
             escape(goal),
             escape(&a.repository),
             pr,
             escape(&a.content),
+            spec.command,
             a.objective.0,
+            spec.command,
             a.objective.0
         );
     }
@@ -2177,12 +2196,19 @@ mod tests {
                 })
                 .unwrap();
             store
-                .propose_architecture(goal.id, "hugo/cb", "# Architecture <Jeu>", Some(7))
+                .propose_dossier(
+                    DossierKind::Architecture,
+                    goal.id,
+                    "hugo/cb",
+                    "# Architecture <Jeu>",
+                    Some(7),
+                )
                 .unwrap();
             store
-                .set_architecture_status(
+                .set_dossier_status(
+                    DossierKind::Architecture,
                     goal.id,
-                    orchestratix_store::ArchitectureStatus::AwaitingHugo,
+                    orchestratix_store::DossierStatus::AwaitingHugo,
                     None,
                 )
                 .unwrap();
@@ -2202,9 +2228,9 @@ mod tests {
             .clone()
             .oneshot(request(
                 "POST",
-                "/architecture",
+                "/dossier",
                 true,
-                "objectif=1&decision=valider",
+                "sorte=architecture&objectif=1&decision=valider",
             ))
             .await
             .unwrap();
@@ -2274,7 +2300,7 @@ mod tests {
         Board {
             snapshot: Snapshot::default(),
             questions: Vec::new(),
-            architectures: Vec::new(),
+            dossiers: Vec::new(),
             tickets: Vec::new(),
             metrics: Metrics::default(),
             machine: MachineStats::default(),
@@ -2611,19 +2637,23 @@ mod tests {
             split_words(&answer_line("Q-2", "l'écran \"large\" \\o/")).unwrap(),
             ["repondre", "Q-2", "l'écran \"large\" \\o/"]
         );
-        let form = |decision: &str, motif: &str| ArchitectureForm {
+        let form = |decision: &str, motif: &str| DossierForm {
+            sorte: "architecture".into(),
             objectif: 4,
             decision: decision.into(),
             motif: motif.into(),
         };
         assert_eq!(
-            architecture_line(&form("valider", "")).unwrap(),
+            dossier_line(&form("valider", "")).unwrap(),
             "architecture valider 4"
         );
         assert_eq!(
-            split_words(&architecture_line(&form("refuser", "Trop \"lourd\"")).unwrap()).unwrap(),
+            split_words(&dossier_line(&form("refuser", "Trop \"lourd\"")).unwrap()).unwrap(),
             ["architecture", "refuser", "4", "--motif", "Trop \"lourd\""]
         );
-        assert!(architecture_line(&form("refuser", "  ")).is_err());
+        assert!(dossier_line(&form("refuser", "  ")).is_err());
+        let mut other = form("valider", "");
+        other.sorte = "equipe".into();
+        assert!(dossier_line(&other).is_err());
     }
 }

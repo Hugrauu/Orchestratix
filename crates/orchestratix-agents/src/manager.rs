@@ -1962,7 +1962,7 @@ mod tests {
 
     #[tokio::test]
     async fn flattening_requests_an_architecture_revision() {
-        use orchestratix_store::{ArchitectureStatus, Framing};
+        use orchestratix_store::{DossierStatus, Framing};
         let forge = forge_mock().await;
         let client = ForgejoClient::new(&forge.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
@@ -1970,10 +1970,21 @@ mod tests {
             create_goal(&mut store, "Un casse-briques", "hugo/cb", Priority::Normal).unwrap();
         store.set_framing(goal, Framing::Written).unwrap();
         store
-            .propose_architecture(goal, "hugo/cb", "# Architecture", None)
+            .propose_dossier(
+                orchestratix_store::DossierKind::Architecture,
+                goal,
+                "hugo/cb",
+                "# Architecture",
+                None,
+            )
             .unwrap();
         store
-            .set_architecture_status(goal, ArchitectureStatus::Approved, None)
+            .set_dossier_status(
+                orchestratix_store::DossierKind::Architecture,
+                goal,
+                DossierStatus::Approved,
+                None,
+            )
             .unwrap();
         let id = exhausted_task(&mut store, 2);
         // Le plus ancien ancêtre de la tâche dépend de l'objectif.
@@ -1991,8 +2002,11 @@ mod tests {
         })
         .await
         .unwrap();
-        let a = store.architecture(goal).unwrap().unwrap();
-        assert_eq!(a.status, ArchitectureStatus::ToWrite);
+        let a = store
+            .dossier(orchestratix_store::DossierKind::Architecture, goal)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.status, DossierStatus::ToWrite);
         assert!(a.note.contains(&format!("ticket {id}")), "{}", a.note);
     }
 
