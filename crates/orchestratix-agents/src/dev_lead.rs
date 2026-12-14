@@ -25,7 +25,7 @@ use tracing::{info, warn};
 use crate::developer::repository_context;
 use crate::manager::{
     GoalPlan, ManagerConfig, ManagerError, TASK_RULES, Task, check_tasks, create_tasks, cut,
-    list_ids, parse_decision, repo_of,
+    parse_decision, repo_of,
 };
 use crate::{llm, skills};
 
@@ -40,7 +40,8 @@ pub async fn split_global<E: Engine>(
     let mut global = store.ticket(id)?;
     if !global.goal || global.parent.is_none() {
         return Err(ManagerError::NotReady(format!(
-            "le ticket {id} n'est pas un ticket global"
+            "le ticket {} n'est pas un ticket global",
+            global.reference()
         )));
     }
     if !matches!(
@@ -50,19 +51,23 @@ pub async fn split_global<E: Engine>(
         || store.framing(id)? != Framing::Off
     {
         return Err(ManagerError::NotReady(format!(
-            "le ticket global {id} est déjà découpé (état « {} »)",
+            "le ticket global {} est déjà découpé (état « {} »)",
+            global.reference(),
             global.status()
         )));
     }
     let repo = repo_of(&global)?;
-    info!(global = %id, repo = %repo, "responsable dev : découpage");
+    info!(global = id.0, repo = %repo, "responsable dev : découpage");
     match split(queue, forge, store, &global, &repo, config).await {
         Ok((summary, tasks, prompt_tokens, completion_tokens)) => {
             let tickets = create_tasks(
                 store,
                 &global,
                 &tasks,
-                &format!("Planifié par le responsable dev (ticket global {id})"),
+                &format!(
+                    "Planifié par le responsable dev (ticket global {})",
+                    global.reference()
+                ),
             )?;
             for (ticket, task) in tickets.iter().zip(&tasks) {
                 let reqs: Vec<RequirementId> = task
@@ -79,7 +84,7 @@ pub async fn split_global<E: Engine>(
                     "Responsable dev ({}) : découpé en {} tâche(s) : {}. {summary}",
                     config.model,
                     tickets.len(),
-                    list_ids(&tickets)
+                    store.references(&tickets)
                 ),
             )?;
             Ok(GoalPlan {
@@ -93,7 +98,7 @@ pub async fn split_global<E: Engine>(
         // Question posée à Hugo : le ticket global attend sa réponse.
         Err(e @ ManagerError::Question(_)) => Err(e),
         Err(e) => {
-            warn!(global = %id, error = %e, "découpage impossible");
+            warn!(global = id.0, error = %e, "découpage impossible");
             let note = format!("Responsable dev : découpage impossible ({e})");
             if global.status() == TicketStatus::Blocked {
                 store.add_note(id, &note)?;
@@ -138,7 +143,9 @@ async fn split<E: Engine>(
 
     let mut prompt = format!(
         "# Ticket global {} : {}\n\n{}\n\n",
-        global.id, global.title, global.description
+        global.reference(),
+        global.title,
+        global.description
     );
     prompt.push_str("# Exigences à servir\n\n");
     for r in &reqs {
@@ -162,7 +169,12 @@ async fn split<E: Engine>(
     if !others.is_empty() {
         prompt.push_str("\n# Tâches déjà connues (ne les recrée pas)\n\n");
         for t in others.iter().take(40) {
-            prompt.push_str(&format!("- {} [{}] {}\n", t.id, t.status(), t.title));
+            prompt.push_str(&format!(
+                "- {} [{}] {}\n",
+                t.reference(),
+                t.status(),
+                t.title
+            ));
         }
     }
     prompt.push_str(&format!("\n# Dépôt {repo}\n\n{context}"));

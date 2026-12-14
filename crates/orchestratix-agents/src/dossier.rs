@@ -455,7 +455,7 @@ Le chef de projet le relit d'abord. Ensuite, **Hugo** :\n\
 - **fusionne** cette PR pour valider {} : {} ;\n\
 - ou la **ferme** avec un commentaire qui dit ce qui ne va pas : {} la réécrit.",
         capitalize(spec.document),
-        objective.id,
+        objective.reference(),
         objective.title,
         spec.author_label.to_lowercase(),
         spec.subject,
@@ -585,8 +585,9 @@ pub async fn review<E: Engine>(
         .filter(|d| d.status == DossierStatus::Proposed)
     else {
         return Err(ManagerError::NotReady(format!(
-            "aucun {} à relire pour l'objectif {id}",
-            spec.document
+            "aucun {} à relire pour l'objectif {}",
+            spec.document,
+            store.reference(id)
         )));
     };
     let objective = store.ticket(id)?;
@@ -782,8 +783,9 @@ fn pending_for_hugo(
         })
         .ok_or_else(|| {
             ManagerError::NotReady(format!(
-                "aucun {} en attente de décision pour l'objectif {id}",
-                spec.document
+                "aucun {} en attente de décision pour l'objectif {}",
+                spec.document,
+                store.reference(id)
             ))
         })
 }
@@ -809,8 +811,9 @@ pub async fn approve(
                     &MergeRequest {
                         style: MergeStyle::Squash,
                         title: &format!(
-                            "{} de l'objectif {id} validé par Hugo",
-                            capitalize(spec.document)
+                            "{} de l'objectif {} validé par Hugo",
+                            capitalize(spec.document),
+                            store.reference(id)
                         ),
                         message: "",
                         head_sha: &pr.head_sha,

@@ -509,8 +509,8 @@ impl Office {
                             5.0,
                         ));
                     }
-                    let ticket = act.ticket.map(|t| format!(" · {t}")).unwrap_or_default();
-                    let mut lines = vec![format!("{}{ticket}", a.role.title())];
+                    // L'étape nomme déjà le ticket (« ticket n° 3 → … »).
+                    let mut lines = vec![a.role.title().to_string()];
                     lines.push(act.step.clone());
                     if act.busy == Busy::Generating {
                         lines.push(format!("génère… {} tokens", act.tokens));

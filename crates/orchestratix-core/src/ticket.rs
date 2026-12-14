@@ -8,12 +8,6 @@ use crate::agent::AgentId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TicketId(pub u64);
 
-impl fmt::Display for TicketId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "#{}", self.0)
-    }
-}
-
 /// Priorité d'un ticket, de la plus basse à la plus haute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Priority {
@@ -152,8 +146,11 @@ impl std::error::Error for TransitionError {}
 /// Un ticket : une demande avec un seul responsable, un état et un historique.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
-    /// Identifiant unique.
+    /// Identifiant unique, interne à Orchestratix.
     pub id: TicketId,
+    /// Numéro du ticket dans son projet, montré à Hugo : chaque projet
+    /// compte ses tickets à partir de 1.
+    pub number: u64,
     /// Titre court.
     pub title: String,
     /// Description libre.
@@ -201,6 +198,7 @@ impl Ticket {
     pub fn new(id: TicketId, title: impl Into<String>) -> Self {
         Self {
             id,
+            number: id.0,
             title: title.into(),
             description: String::new(),
             acceptance_criteria: Vec::new(),
@@ -220,6 +218,13 @@ impl Ticket {
             status: TicketStatus::New,
             history: vec![TicketStatus::New],
         }
+    }
+
+    /// Référence montrée à Hugo : `n° 3`, le numéro dans le projet. Pas de
+    /// `#3` : Forgejo en ferait un lien vers son propre ticket n° 3, qui
+    /// n'est pas celui-ci.
+    pub fn reference(&self) -> String {
+        format!("n° {}", self.number)
     }
 
     /// État actuel.

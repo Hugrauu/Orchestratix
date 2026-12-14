@@ -19,8 +19,16 @@ pub enum StoreError {
     #[error("base de données : {0}")]
     Sql(#[from] rusqlite::Error),
     /// Le ticket demandé n'existe pas.
-    #[error("le ticket {0} n'existe pas")]
+    #[error("le ticket d'identifiant interne {} n'existe pas", .0.0)]
     NotFound(TicketId),
+    /// Aucun ticket ne porte ce numéro dans ce projet.
+    #[error("le projet {repository} n'a pas de ticket n° {number}")]
+    NumberNotFound {
+        /// Projet (`proprietaire/nom`).
+        repository: String,
+        /// Numéro cherché.
+        number: u64,
+    },
     /// Changement d'état refusé.
     #[error(transparent)]
     Transition(#[from] TransitionError),
@@ -95,7 +103,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -456,6 +464,21 @@ impl Store {
                 COMMIT;",
             )?;
         }
+        if version < 20 {
+            // Chaque projet numérote ses tickets à partir de 1 ; l'identifiant
+            // global reste interne.
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE tickets ADD COLUMN number INTEGER NOT NULL DEFAULT 0;
+                UPDATE tickets SET number = (
+                    SELECT COUNT(*) FROM tickets AS earlier
+                    WHERE earlier.repository IS tickets.repository AND earlier.id <= tickets.id
+                );
+                CREATE UNIQUE INDEX tickets_number ON tickets(repository, number);
+                PRAGMA user_version = 20;
+                COMMIT;",
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -463,8 +486,9 @@ impl Store {
     pub fn create_ticket(&mut self, new: NewTicket) -> Result<Ticket> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO tickets (title, description, acceptance_criteria, priority, status, repository, parent, goal, anomaly)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO tickets (title, description, acceptance_criteria, priority, status, repository, parent, goal, anomaly, number)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                     (SELECT COALESCE(MAX(number), 0) + 1 FROM tickets WHERE repository IS ?6))",
             params![
                 new.title,
                 new.description,
@@ -500,6 +524,43 @@ impl Store {
         let history = self.history(id)?;
         let status = ticket.status();
         Ok(ticket.restore(status, history))
+    }
+
+    /// Le ticket qui porte ce numéro dans ce projet.
+    pub fn ticket_by_number(&self, repository: &str, number: u64) -> Result<TicketId> {
+        self.conn
+            .query_row(
+                "SELECT id FROM tickets WHERE repository = ?1 AND number = ?2",
+                params![repository, number as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|id| TicketId(id as u64))
+            .ok_or_else(|| StoreError::NumberNotFound {
+                repository: repository.to_string(),
+                number,
+            })
+    }
+
+    /// Référence d'un ticket montrée à Hugo (`n° 3`, son numéro dans le
+    /// projet), pour les messages qui n'ont que son identifiant.
+    pub fn reference(&self, id: TicketId) -> String {
+        self.conn
+            .query_row(
+                "SELECT number FROM tickets WHERE id = ?1",
+                [id.0 as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| format!("n° {n}"))
+            .unwrap_or_else(|_| format!("d'identifiant interne {}", id.0))
+    }
+
+    /// Références de plusieurs tickets, séparées par des virgules.
+    pub fn references(&self, ids: &[TicketId]) -> String {
+        ids.iter()
+            .map(|&id| self.reference(id))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Tous les tickets, du plus prioritaire au moins prioritaire, puis du plus ancien au plus récent.
@@ -559,7 +620,9 @@ impl Store {
                 "UPDATE tickets SET title = ?2, description = ?3, acceptance_criteria = ?4,
                     priority = ?5, assignee = ?6, parent = ?7, repository = ?8, branch = ?9,
                     pull_request = ?10, review_feedback = ?11, approved_commit = ?12, tested_commit = ?13,
-                    issue = ?14, updated_at = {NOW}
+                    issue = ?14, updated_at = {NOW},
+                    number = CASE WHEN repository IS ?8 THEN number ELSE
+                        (SELECT COALESCE(MAX(number), 0) + 1 FROM tickets WHERE repository IS ?8) END
                  WHERE id = ?1"
             ),
             params![
@@ -611,7 +674,7 @@ impl Store {
             // Ticket absent, ou modifié entre-temps par quelqu'un d'autre.
             return Err(StoreError::Corrupt(format!(
                 "le ticket {} n'est plus à l'état « {} » en base",
-                ticket.id,
+                ticket.reference(),
                 ticket.status()
             )));
         }
@@ -675,6 +738,7 @@ fn read_ticket(r: &Row<'_>) -> rusqlite::Result<Result<Ticket>> {
     let priority: i64 = r.get("priority")?;
     let criteria: String = r.get("acceptance_criteria")?;
     let mut t = Ticket::new(TicketId(id as u64), r.get::<_, String>("title")?);
+    t.number = r.get::<_, i64>("number")? as u64;
     t.description = r.get("description")?;
     t.assignee = r
         .get::<_, Option<i64>>("assignee")?
@@ -906,6 +970,98 @@ mod tests {
             store.ticket(TicketId(42)),
             Err(StoreError::NotFound(TicketId(42)))
         ));
+    }
+
+    #[test]
+    fn each_project_numbers_its_tickets_from_one() {
+        let mut store = Store::open_in_memory().unwrap();
+        let in_repo = |repo: &str, title: &str| NewTicket {
+            title: title.into(),
+            repository: Some(repo.into()),
+            ..Default::default()
+        };
+        let a1 = store.create_ticket(in_repo("hugo/jeu", "a")).unwrap();
+        let a2 = store.create_ticket(in_repo("hugo/jeu", "b")).unwrap();
+        let b1 = store.create_ticket(in_repo("hugo/cb", "c")).unwrap();
+        let a3 = store.create_ticket(in_repo("hugo/jeu", "d")).unwrap();
+        assert_eq!([a1.number, a2.number, b1.number, a3.number], [1, 2, 1, 3]);
+        // Le numéro est relu tel quel.
+        assert_eq!(store.ticket(b1.id).unwrap().number, 1);
+        assert_eq!(
+            store.tickets().unwrap().iter().map(|t| t.number).max(),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_ticket_moved_to_another_project_takes_its_next_number() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_ticket(sample()).unwrap();
+        let mut loose = store
+            .create_ticket(NewTicket {
+                title: "sans projet".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        loose.repository = Some("hugo/jeu".into());
+        store.update(&loose).unwrap();
+        assert_eq!(store.ticket(loose.id).unwrap().number, 2);
+        // Un autre changement ne touche pas au numéro.
+        loose.title = "renommé".into();
+        store.update(&loose).unwrap();
+        assert_eq!(store.ticket(loose.id).unwrap().number, 2);
+    }
+
+    #[test]
+    fn a_ticket_is_found_by_its_number_in_a_project() {
+        let mut store = Store::open_in_memory().unwrap();
+        for repo in ["hugo/jeu", "hugo/jeu", "hugo/cb"] {
+            store
+                .create_ticket(NewTicket {
+                    title: repo.into(),
+                    repository: Some(repo.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(store.ticket_by_number("hugo/cb", 1).unwrap(), TicketId(3));
+        assert_eq!(store.ticket_by_number("hugo/jeu", 2).unwrap(), TicketId(2));
+        assert!(matches!(
+            store.ticket_by_number("hugo/cb", 2),
+            Err(StoreError::NumberNotFound { number: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn upgrading_numbers_existing_tickets_per_project() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '', acceptance_criteria TEXT NOT NULL DEFAULT '[]',
+                priority INTEGER NOT NULL, status TEXT NOT NULL, assignee INTEGER,
+                parent INTEGER, repository TEXT, branch TEXT, pull_request INTEGER,
+                review_rejections INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
+             CREATE TABLE ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL, at TEXT NOT NULL DEFAULT '', status TEXT,
+                note TEXT NOT NULL DEFAULT '');
+             INSERT INTO tickets (title, priority, status, repository) VALUES
+                ('a', 1, 'new', 'hugo/jeu'), ('b', 1, 'new', 'hugo/cb'),
+                ('c', 1, 'new', 'hugo/jeu'), ('d', 1, 'new', NULL);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        let mut store = Store::init(conn).unwrap();
+        let numbers: Vec<_> = store.tickets().unwrap().iter().map(|t| t.number).collect();
+        assert_eq!(numbers, [1, 1, 2, 1]);
+        let next = store
+            .create_ticket(NewTicket {
+                title: "e".into(),
+                repository: Some("hugo/cb".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(next.number, 2);
     }
 
     #[test]

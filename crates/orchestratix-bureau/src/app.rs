@@ -206,7 +206,7 @@ impl App {
             .state
         {
             AgentState::Busy(a) => a.ticket,
-            AgentState::Waiting(steps) => steps.first().and_then(|s| s.ticket()),
+            AgentState::Waiting(steps) => steps.first().and_then(|(s, _)| s.ticket()),
             AgentState::Free => None,
         }
     }
@@ -620,7 +620,7 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
                     ui.label(RichText::new(&f.time).color(MUTED));
                     ui.label(format!(
                         "{} {}",
-                        f.ticket,
+                        f.reference(),
                         f.note.lines().next().unwrap_or("")
                     ));
                 });

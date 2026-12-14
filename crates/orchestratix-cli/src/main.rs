@@ -60,6 +60,12 @@ struct Cli {
     #[arg(long, global = true, env = "ORCHESTRATIX_DB")]
     base: Option<PathBuf>,
 
+    /// Projet (proprietaire/nom) où chercher les numéros de tickets donnés
+    /// en argument ; par défaut le projet en cours. Chaque projet numérote
+    /// ses tickets à partir de 1.
+    #[arg(long, global = true)]
+    projet: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -522,7 +528,8 @@ enum TicketCommand {
     Abandonner {
         /// Numéros des tickets.
         tickets: Vec<u64>,
-        /// Abandonne tous les tickets et objectifs pas encore terminés.
+        /// Abandonne tous les tickets et objectifs pas encore terminés du
+        /// projet (de --projet, sinon le projet en cours).
         #[arg(long)]
         tous: bool,
     },
@@ -892,6 +899,25 @@ const DEFAULT_THINKING: u32 = 4096;
 /// Budget de réflexion choisi en ligne de commande.
 static THINKING: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
+/// Projet choisi par `--projet` pour lire les numéros de tickets.
+static PROJECT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Le ticket qui porte ce numéro dans le projet de `--projet`, sinon dans
+/// le projet en cours : chaque projet numérote ses tickets à partir de 1.
+fn ticket_number(store: &Store, number: u64) -> Result<TicketId> {
+    let project = chosen_project().ok_or("aucun projet en cours : choisissez-en un (orchestratix projet choisir) ou précisez --projet")?;
+    ticket_in(store, &project, number)
+}
+
+/// Projet de `--projet`, sinon le projet en cours.
+fn chosen_project() -> Option<String> {
+    PROJECT.get().cloned().flatten().or_else(current_project)
+}
+
+fn ticket_in(store: &Store, project: &str, number: u64) -> Result<TicketId> {
+    Ok(store.ticket_by_number(project, number)?)
+}
+
 /// Client Ollama avec les réglages de la ligne de commande.
 fn ollama_client(url: &str) -> OllamaClient {
     OllamaClient::new(url).with_thinking(*THINKING.get().unwrap_or(&DEFAULT_THINKING))
@@ -900,6 +926,7 @@ fn ollama_client(url: &str) -> OllamaClient {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let _ = THINKING.set(cli.reflexion);
+    let _ = PROJECT.set(cli.projet.clone());
     // Journal sur la sortie d'erreur : ce que font les agents et le modèle,
     // pour ne jamais rester devant un écran figé. ORCHESTRATIX_LOG=debug
     // pour plus de détails, =warn pour moins.
@@ -1001,7 +1028,8 @@ fn director_order(cli: &Cli) -> Result<bool> {
             store.set_game(id, *jeu)?;
             let o = store.create_order(kind, Some(id), None, &label)?;
             println!(
-                "Objectif {id} enregistré. L'équipe travaille : ordre {} en attente, le chef de projet s'en occupe juste après l'étape en cours.",
+                "Objectif {} enregistré. L'équipe travaille : ordre {} en attente, le chef de projet s'en occupe juste après l'étape en cours.",
+                store.reference(id),
                 o.id
             );
         }
@@ -1019,8 +1047,7 @@ fn director_order(cli: &Cli) -> Result<bool> {
             }
         }
         _ => {
-            let id = TicketId(ticket.expect("commande sur un ticket"));
-            store.ticket(id)?;
+            let id = ticket_number(&store, ticket.expect("commande sur un ticket"))?;
             let o = store.create_order(kind, Some(id), None, &label)?;
             println!(
                 "L'équipe travaille : ordre {} en attente, traité juste après l'étape en cours (orchestratix ordre liste).",
@@ -1170,7 +1197,7 @@ fn dispatch(cli: Cli) -> Result {
                             priorite.into(),
                         )?;
                         store.set_game(id, jeu)?;
-                        println!("Objectif {id} enregistré.");
+                        println!("Objectif {} enregistré.", store.reference(id));
                         let mode = if sans_cadrage {
                             Mode::Plan
                         } else {
@@ -1197,13 +1224,9 @@ fn dispatch(cli: Cli) -> Result {
         } => open_store(cli.base).and_then(|mut store| {
             let client = forge.accounts()?.manager;
             runtime().block_on(async {
-                orchestratix_agents::manager::relaunch_by_hugo(
-                    &client,
-                    &mut store,
-                    TicketId(ticket),
-                )
-                .await?;
-                println!("Ticket {ticket} relancé depuis la branche principale.");
+                let id = ticket_number(&store, ticket)?;
+                orchestratix_agents::manager::relaunch_by_hugo(&client, &mut store, id).await?;
+                println!("Ticket n° {ticket} relancé depuis la branche principale.");
                 Ok(())
             })
         }),
@@ -1290,8 +1313,9 @@ fn dispatch(cli: Cli) -> Result {
         Command::Etat { suivre } => db_path(cli.base).and_then(|path| etat(&path, suivre)),
         Command::Integrer { ticket, forge } => open_store(cli.base).and_then(|mut store| {
             let client = forge.accounts()?.integrator;
+            let id = ticket_number(&store, ticket)?;
             runtime()
-                .block_on(integrate(&client, &mut store, TicketId(ticket)))
+                .block_on(integrate(&client, &mut store, id))
                 .map(|_| ())
         }),
         Command::Depot(DepotCommand::Preparer { depot, forge }) => {
@@ -1894,7 +1918,7 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
         let _ = writeln!(o, "\nFil d'actualité :");
         for f in snap.feed.iter().take(8) {
             let note = f.note.lines().next().unwrap_or("");
-            let _ = writeln!(o, "  {} {} {note}", f.time, f.ticket);
+            let _ = writeln!(o, "  {} {} {note}", f.time, f.reference());
         }
     }
     if let Some(rss) = m.self_rss {
@@ -1934,10 +1958,20 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
                 }
             }
             store.link_ticket_requirements(t.id, &exigences)?;
-            println!("Ticket {} créé : {}", t.id, t.title);
+            println!("Ticket {} créé : {}", t.reference(), t.title);
         }
         TicketCommand::Liste => {
-            let tickets = store.tickets()?;
+            // Les numéros ne valent que dans un projet : seuls ceux du
+            // projet choisi sont listés.
+            let project = chosen_project();
+            let tickets: Vec<_> = store
+                .tickets()?
+                .into_iter()
+                .filter(|t| project.is_none() || t.repository == project)
+                .collect();
+            if let Some(p) = &project {
+                println!("Projet {p}");
+            }
             if tickets.is_empty() {
                 println!(
                     "Aucun ticket. Exemple : orchestratix ticket creer \"Afficher le score\" --depot hugo/jeu"
@@ -1955,11 +1989,13 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
                 } else if t.anomaly {
                     "anomalie".to_string()
                 } else {
-                    t.parent.map(|p| format!("↳ {p}")).unwrap_or_default()
+                    t.parent
+                        .map(|p| format!("↳ {}", store.reference(p)))
+                        .unwrap_or_default()
                 };
                 println!(
                     "{:>5}  {:<10} {:<8} {:<9} {:<40} {pr}",
-                    t.id.to_string(),
+                    t.number,
                     t.status().label(),
                     t.priority.label(),
                     kind,
@@ -1969,14 +2005,19 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
         }
         TicketCommand::Abandonner { tickets, tous } => {
             let ids: Vec<TicketId> = if tous {
+                let project = chosen_project();
                 store
                     .tickets()?
                     .into_iter()
                     .filter(|t| !t.status().is_final())
+                    .filter(|t| project.is_none() || t.repository == project)
                     .map(|t| t.id)
                     .collect()
             } else {
-                tickets.into_iter().map(TicketId).collect()
+                tickets
+                    .into_iter()
+                    .map(|n| ticket_number(store, n))
+                    .collect::<Result<_>>()?
             };
             if ids.is_empty() {
                 return Err("aucun ticket à abandonner (donnez des numéros ou --tous)".into());
@@ -1984,19 +2025,19 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
             for id in ids {
                 let mut t = store.ticket(id)?;
                 if t.status().is_final() {
-                    println!("Ticket {id} déjà {}.", t.status());
+                    println!("Ticket {} déjà {}.", t.reference(), t.status());
                     continue;
                 }
                 store.transition(&mut t, TicketStatus::Abandoned, "Abandonné par Hugo")?;
-                println!("Ticket {id} abandonné : {}", t.title);
+                println!("Ticket {} abandonné : {}", t.reference(), t.title);
             }
             println!(
                 "Lancez « orchestratix menage » pour fermer leurs PR et supprimer leurs branches."
             );
         }
         TicketCommand::Voir { ticket } => {
-            let t = store.ticket(TicketId(ticket))?;
-            println!("Ticket {} : {}", t.id, t.title);
+            let t = store.ticket(ticket_number(store, ticket)?)?;
+            println!("Ticket {} : {}", t.reference(), t.title);
             println!("État : {}   Priorité : {}", t.status(), t.priority);
             if t.goal {
                 println!("Objectif, découpé en : {}", {
@@ -2005,14 +2046,14 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
                         "(pas encore découpé)".to_string()
                     } else {
                         kids.iter()
-                            .map(|k| k.id.to_string())
+                            .map(|k| k.reference())
                             .collect::<Vec<_>>()
                             .join(", ")
                     }
                 });
             }
             if let Some(p) = t.parent {
-                println!("Issu de : {p}");
+                println!("Issu de : {}", store.reference(p));
             }
             if let Some(r) = &t.repository {
                 println!("Dépôt : {r}");
@@ -2079,6 +2120,10 @@ fn agents(
 ) -> Result {
     let path = db_path(base)?;
     let mut store = open_store(Some(path.clone()))?;
+    let ticket = match mode {
+        Mode::Team { .. } => TicketId(0),
+        _ => ticket_number(&store, ticket)?,
+    };
     let observer = gpu_observer(&path)?;
     let meter = match &mode {
         Mode::Team { depots, .. } => Some((
@@ -2087,15 +2132,7 @@ fn agents(
         )),
         _ => None,
     };
-    let work = run_agents(
-        ollama,
-        forge,
-        team,
-        &mut store,
-        TicketId(ticket),
-        mode,
-        observer,
-    );
+    let work = run_agents(ollama, forge, team, &mut store, ticket, mode, observer);
     runtime().block_on(async {
         match meter {
             // Le compteur et la veille de la CI tournent tant que l'équipe
@@ -2348,7 +2385,7 @@ async fn cycle<E: orchestratix_core::Engine>(
         }
         let t = store.ticket(id)?;
         if t.status() == TicketStatus::Done {
-            println!("Ticket {id} terminé.");
+            println!("Ticket {id} terminé.", id = store.reference(id));
             break;
         }
         if t.tested_commit.is_none() {
@@ -2372,7 +2409,10 @@ async fn cycle<E: orchestratix_core::Engine>(
             }
         }
         if !merge {
-            println!("Ticket {id} : pull request testée et approuvée, prête à être fusionnée.");
+            println!(
+                "Ticket {id} : pull request testée et approuvée, prête à être fusionnée.",
+                id = store.reference(id)
+            );
             break;
         }
         // Intégration au fil de l'eau : chaque ticket vert part dans main.
@@ -2395,7 +2435,11 @@ async fn plan<E: orchestratix_core::Engine>(
     } else {
         ("Chef de projet", &crew.manager, &crew.forge.manager)
     };
-    eprintln!("{who} ({}) : découpage de {id}…", config.model);
+    eprintln!(
+        "{who} ({}) : découpage de {id}…",
+        config.model,
+        id = store.reference(id)
+    );
     let plan =
         orchestratix_agents::manager::plan_goal(crew.queue, forge, store, id, config).await?;
     println!("{who} : {}", plan.summary);
@@ -2412,7 +2456,7 @@ async fn plan<E: orchestratix_core::Engine>(
 fn print_tickets(store: &Store, ids: &[TicketId]) -> Result {
     for id in ids {
         let t = store.ticket(*id)?;
-        println!("  {} {}", t.id, t.title);
+        println!("  {} {}", t.reference(), t.title);
         for c in &t.acceptance_criteria {
             println!("      - {c}");
         }
@@ -2427,7 +2471,8 @@ async fn unblock<E: orchestratix_core::Engine>(
 ) -> Result<Resolution> {
     eprintln!(
         "Le chef de projet ({}) reprend le ticket bloqué {id}…",
-        crew.manager.model
+        crew.manager.model,
+        id = store.reference(id)
     );
     let r = orchestratix_agents::manager::resolve_blocked(
         crew.queue,
@@ -2447,14 +2492,24 @@ async fn unblock<E: orchestratix_core::Engine>(
                 .map(|n| format!(", PR n° {n} fermée"))
                 .unwrap_or_default();
             let what = if *rewritten { " et réécrit" } else { "" };
-            println!("Chef de projet : ticket {id} relancé{what}{pr} ({reason}).");
+            println!(
+                "Chef de projet : ticket {id} relancé{what}{pr} ({reason}).",
+                id = store.reference(id)
+            );
         }
         Resolution::Split { into, reason } => {
-            println!("Chef de projet : ticket {id} redécoupé ({reason}) :");
+            println!(
+                "Chef de projet : ticket {id} redécoupé ({reason}) :",
+                id = store.reference(id)
+            );
             print_tickets(store, into)?;
         }
         Resolution::Planned(plan) => {
-            println!("Chef de projet : objectif {id} découpé. {}", plan.summary);
+            println!(
+                "Chef de projet : objectif {id} découpé. {}",
+                plan.summary,
+                id = store.reference(id)
+            );
             print_tickets(store, &plan.tickets)?;
         }
     }
@@ -2524,7 +2579,10 @@ async fn team_session<E: orchestratix_core::Engine>(
         synced.extend(project.clone());
         synchronize(&crew.forge.manager, store, &synced, false).await;
         for goal in manager::close_finished_goals(store)? {
-            println!("Chef de projet : objectif {goal} atteint.");
+            println!(
+                "Chef de projet : objectif {goal} atteint.",
+                goal = store.reference(goal)
+            );
         }
         // Les ordres d'Hugo passent d'abord, avant ce que le chef de projet
         // avait prévu.
@@ -2607,11 +2665,16 @@ async fn team_session<E: orchestratix_core::Engine>(
                 continue;
             }
             if is_task && started.insert(id) {
-                println!("\n=== Ticket {id} : {} ===", store.ticket(id)?.title);
+                println!(
+                    "\n=== Ticket {id} : {} ===",
+                    store.ticket(id)?.title,
+                    id = store.reference(id)
+                );
             }
         }
-        println!("Chef de projet : {step}.");
-        store.begin_step(step.role(), step.ticket(), &step.to_string())?;
+        let described = step.describe(store);
+        println!("Chef de projet : {described}.");
+        store.begin_step(step.role(), step.ticket(), &described)?;
         let before = step.ticket().map(|id| store.ticket(id)).transpose()?;
         let result = match &step {
             Step::Tidy(repo) => {
@@ -2694,7 +2757,7 @@ async fn team_session<E: orchestratix_core::Engine>(
             // Ticket bloqué : le chef de projet le reprend à l'action suivante.
             Err(e) if after.status() == TicketStatus::Blocked => {
                 failures = 0;
-                eprintln!("Ticket {id} bloqué : {e}");
+                eprintln!("Ticket {id} bloqué : {e}", id = store.reference(id));
                 if matches!(step, Step::Unblock(_) | Step::Plan(_) | Step::Split(_)) {
                     skip.insert(id);
                 }
@@ -2703,7 +2766,7 @@ async fn team_session<E: orchestratix_core::Engine>(
             // réponse, ce n'est pas une panne.
             Err(e) if orchestratix_agents::questions::waiting(store, id)? => {
                 failures = 0;
-                println!("Ticket {id} : {e}.");
+                println!("Ticket {id} : {e}.", id = store.reference(id));
             }
             Err(e) => {
                 // Une erreur sur un ticket ne doit pas arrêter l'équipe : il
@@ -2712,7 +2775,10 @@ async fn team_session<E: orchestratix_core::Engine>(
                 if failures >= MAX_FAILURES_IN_A_ROW {
                     return Err(e);
                 }
-                eprintln!("Ticket {id} mis de côté pour cette séance : {e}");
+                eprintln!(
+                    "Ticket {id} mis de côté pour cette séance : {e}",
+                    id = store.reference(id)
+                );
                 store.add_note(
                     id,
                     &format!("Chef de projet : ticket mis de côté pour cette séance ({e})"),
@@ -2738,11 +2804,13 @@ async fn team_session<E: orchestratix_core::Engine>(
         match phase {
             Phase::AwaitingAnswers(q) => println!(
                 "\nObjectif {id} : {} question(s) attendent votre réponse (orchestratix questions).",
-                q.len()
+                q.len(),
+                id = store.reference(*id)
             ),
             Phase::AwaitingBaseline(r) => println!(
                 "\nObjectif {id} : {} exigence(s) attendent votre validation (orchestratix exigence liste, puis exigence valider).",
-                r.len()
+                r.len(),
+                id = store.reference(*id)
             ),
             _ => {}
         }
@@ -2754,14 +2822,16 @@ async fn team_session<E: orchestratix_core::Engine>(
             waiting_dossiers = true;
             println!(
                 "\nObjectif {id} : {} attend vos réponses à ses questions (orchestratix questions).",
-                spec.author_name
+                spec.author_name,
+                id = store.reference(id)
             );
         }
         for id in orchestratix_agents::dossier::awaiting_hugo(store, kind)? {
             waiting_dossiers = true;
             println!(
                 "\nObjectif {id} : {}",
-                dossier_waiting_line(store, spec, id)?
+                dossier_waiting_line(store, spec, id)?,
+                id = store.reference(id)
             );
         }
     }
@@ -2778,7 +2848,7 @@ async fn team_session<E: orchestratix_core::Engine>(
             "\nTickets mis de côté pendant cette séance (aucun progrès au dernier tour), repris automatiquement à la prochaine (orchestratix equipe) :"
         );
         for t in &later {
-            println!("  {} {}", t.id, t.title);
+            println!("  {} {}", t.reference(), t.title);
         }
     }
     if later.is_empty() && !waiting_dossiers && framing.iter().all(|(_, p)| !p.waits_for_hugo()) {
@@ -2803,10 +2873,16 @@ async fn synchronize(
         match orchestratix_agents::sync::sync_repository(forge, store, &repo).await {
             Ok(r) => {
                 for id in &r.imported {
-                    println!("Forgejo ({repo}) : ticket {id} importé.");
+                    println!(
+                        "Forgejo ({repo}) : ticket {id} importé.",
+                        id = store.reference(*id)
+                    );
                 }
                 for id in &r.closed_by_hand {
-                    println!("Forgejo ({repo}) : ticket {id} fermé à la main, abandonné.");
+                    println!(
+                        "Forgejo ({repo}) : ticket {id} fermé à la main, abandonné.",
+                        id = store.reference(*id)
+                    );
                 }
                 for d in &r.dossiers {
                     use orchestratix_agents::dossier::{HugoDecision, spec};
@@ -2815,14 +2891,18 @@ async fn synchronize(
                             let s = spec(*kind);
                             println!(
                                 "Forgejo ({repo}) : {} de l'objectif {id} validé par Hugo, {}.",
-                                s.document, s.next
+                                s.document,
+                                s.next,
+                                id = store.reference(*id)
                             )
                         }
                         HugoDecision::Rejected(kind, id, _) => {
                             let s = spec(*kind);
                             println!(
                                 "Forgejo ({repo}) : {} de l'objectif {id} refusé par Hugo, {} le reprend.",
-                                s.document, s.author_name
+                                s.document,
+                                s.author_name,
+                                id = store.reference(*id)
                             )
                         }
                     }
@@ -2978,7 +3058,8 @@ async fn develop<E: orchestratix_core::Engine>(
     let (queue, forge, config) = (crew.queue, &crew.forge.developer, &crew.dev);
     eprintln!(
         "Le développeur ({}) travaille sur le ticket {id}…",
-        config.model
+        config.model,
+        id = store.reference(id)
     );
     let outcome = orchestratix_agents::work_on_ticket(queue, forge, store, id, config).await?;
     println!("Développeur : {}", outcome.summary);
@@ -3006,7 +3087,11 @@ async fn review<E: orchestratix_core::Engine>(
     id: TicketId,
 ) -> Result<orchestratix_agents::ReviewOutcome> {
     let (queue, forge, config) = (crew.queue, &crew.forge.reviewer, &crew.reviewer);
-    eprintln!("Le relecteur ({}) relit le ticket {id}…", config.model);
+    eprintln!(
+        "Le relecteur ({}) relit le ticket {id}…",
+        config.model,
+        id = store.reference(id)
+    );
     let outcome = orchestratix_agents::review_ticket(queue, forge, store, id, config).await?;
     let verdict = match outcome.verdict {
         Verdict::Approved => "approuvée",
@@ -3044,7 +3129,10 @@ async fn test<E: orchestratix_core::Engine>(
         return Ok(None);
     }
     let (forge, config) = (&crew.forge.tester, &crew.tester);
-    eprintln!("Le testeur attend la CI du ticket {id}…");
+    eprintln!(
+        "Le testeur attend la CI du ticket {id}…",
+        id = store.reference(id)
+    );
     let outcome = orchestratix_agents::check_ci(forge, store, id, config).await?;
     match outcome.verdict {
         TestVerdict::Passed => {
@@ -3072,7 +3160,8 @@ async fn write_tests<E: orchestratix_core::Engine>(
     let (queue, forge, config) = (crew.queue, &crew.forge.tester, &crew.tester);
     eprintln!(
         "Le testeur ({}) écrit d'abord les tests du ticket {id}…",
-        config.model
+        config.model,
+        id = store.reference(id)
     );
     let w = orchestratix_agents::write_tests(queue, forge, store, id, config).await?;
     println!("Testeur : {}", w.summary);
@@ -3091,7 +3180,10 @@ async fn write_tests<E: orchestratix_core::Engine>(
 /// Lance l'intégrateur. Renvoie vrai si le cycle est fini (fusion, conflit
 /// ou escalade), faux si le ticket repart chez le développeur.
 async fn integrate(forge: &ForgejoClient, store: &mut Store, id: TicketId) -> Result<bool> {
-    eprintln!("L'intégrateur vérifie le ticket {id}…");
+    eprintln!(
+        "L'intégrateur vérifie le ticket {id}…",
+        id = store.reference(id)
+    );
     let outcome = orchestratix_agents::integrate_ticket(
         forge,
         store,
@@ -3110,16 +3202,23 @@ async fn integrate(forge: &ForgejoClient, store: &mut Store, id: TicketId) -> Re
                     "Intégrateur : PR n° {pull_request} mise à jour avec la branche principale, CI au vert."
                 );
             }
-            println!("Intégrateur : PR n° {pull_request} fusionnée. Ticket {id} terminé.");
+            println!(
+                "Intégrateur : PR n° {pull_request} fusionnée. Ticket {id} terminé.",
+                id = store.reference(id)
+            );
             true
         }
         AlreadyMerged { pull_request } => {
-            println!("Intégrateur : PR n° {pull_request} déjà fusionnée. Ticket {id} terminé.");
+            println!(
+                "Intégrateur : PR n° {pull_request} déjà fusionnée. Ticket {id} terminé.",
+                id = store.reference(id)
+            );
             true
         }
         Conflict { pull_request } => {
             println!(
-                "Intégrateur : PR n° {pull_request} en conflit avec la branche principale. Ticket {id} bloqué pour le chef de projet."
+                "Intégrateur : PR n° {pull_request} en conflit avec la branche principale. Ticket {id} bloqué pour le chef de projet.",
+                id = store.reference(id)
             );
             true
         }
@@ -3384,7 +3483,8 @@ async fn create_repository(
                 orchestratix_agents::manager::create_goal(store, text, &info.full_name, priority)?;
             store.set_framing(id, orchestratix_store::Framing::Interview)?;
             println!(
-                "Objectif {id} enregistré : le chef de projet le cadre au prochain tour de l'équipe."
+                "Objectif {id} enregistré : le chef de projet le cadre au prochain tour de l'équipe.",
+                id = store.reference(id)
             );
         }
     }
@@ -3528,7 +3628,8 @@ async fn design<E: orchestratix_core::Engine>(
         "{} ({}) prépare le {} de l'objectif {id}…",
         capitalized(spec.author_name),
         config.model,
-        spec.document
+        spec.document,
+        id = store.reference(id)
     );
     let out = match kind {
         DossierKind::Architecture => {
@@ -3577,7 +3678,9 @@ async fn review_dossier<E: orchestratix_core::Engine>(
     use orchestratix_agents::dossier::{self, ReviewOutcome};
     eprintln!(
         "Le chef de projet ({}) relit le {} de l'objectif {id}…",
-        crew.manager.model, spec.document
+        crew.manager.model,
+        spec.document,
+        id = store.reference(id)
     );
     match dossier::review(
         crew.queue,
@@ -3611,9 +3714,13 @@ fn dossier_waiting_line(
     spec: &orchestratix_agents::dossier::DossierSpec,
     id: TicketId,
 ) -> Result<String> {
-    let d = store
-        .dossier(spec.kind, id)?
-        .ok_or_else(|| format!("aucun {} pour l'objectif {id}", spec.document))?;
+    let d = store.dossier(spec.kind, id)?.ok_or_else(|| {
+        format!(
+            "aucun {} pour l'objectif {id}",
+            spec.document,
+            id = store.reference(id)
+        )
+    })?;
     let (n, cmd, subject) = (id.0, spec.command, spec.subject);
     Ok(match d.pull_request {
         Some(pr) => format!(
@@ -3645,7 +3752,7 @@ async fn dossier(
                 let goal = store.ticket(d.objective)?;
                 println!(
                     "{} {} — {} — {}{}",
-                    d.objective,
+                    goal.reference(),
                     goal.title,
                     d.repository,
                     d.status.label(),
@@ -3663,7 +3770,8 @@ async fn dossier(
             println!(
                 "{} de l'objectif {id} validé : {}.",
                 capitalized(spec.document),
-                spec.next
+                spec.next,
+                id = store.reference(id)
             );
         }
         DossierCommand::Refuser { objectif, motif } => {
@@ -3680,7 +3788,8 @@ async fn dossier(
             println!(
                 "{} de l'objectif {id} refusé : {} le réécrit.",
                 capitalized(spec.document),
-                spec.author_name
+                spec.author_name,
+                id = store.reference(id)
             );
         }
     }
@@ -3709,18 +3818,23 @@ async fn frame<E: orchestratix_core::Engine>(
     let config = if quality {
         eprintln!(
             "Le responsable qualité ({}) relit les exigences de l'objectif {id}…",
-            crew.quality.model
+            crew.quality.model,
+            id = store.reference(id)
         );
         &crew.quality
     } else {
         eprintln!(
             "Le chef de projet ({}) cadre l'objectif {id}…",
-            crew.manager.model
+            crew.manager.model,
+            id = store.reference(id)
         );
         &crew.manager
     };
     let out = framing::frame(crew.queue, &crew.forge.manager, store, id, config).await?;
-    println!("Chef de projet : objectif {id}, {out}.");
+    println!(
+        "Chef de projet : objectif {id}, {out}.",
+        id = store.reference(id)
+    );
     match &out {
         FramingOutcome::Asked(questions) => {
             for q in questions {
@@ -3778,7 +3892,11 @@ fn questions(store: &Store, all: bool) -> Result {
     let mut current = None;
     for q in qs {
         if current != Some(q.ticket) {
-            println!("Objectif {} : {}", q.ticket, store.ticket(q.ticket)?.title);
+            println!(
+                "Objectif {} : {}",
+                store.reference(q.ticket),
+                store.ticket(q.ticket)?.title
+            );
             current = Some(q.ticket);
         }
         println!(
@@ -3810,7 +3928,8 @@ async fn plan_verification<E: orchestratix_core::Engine>(
 ) -> Result {
     eprintln!(
         "Le chef testeur ({}) écrit le plan de vérification de l'objectif {id}…",
-        crew.test_team.model
+        crew.test_team.model,
+        id = store.reference(id)
     );
     let ids =
         orchestratix_agents::test_team::plan_verification(crew.queue, store, id, &crew.test_team)
@@ -3842,7 +3961,8 @@ async fn review_verifications<E: orchestratix_core::Engine>(
 ) -> Result {
     eprintln!(
         "Le responsable qualité ({}) relit le plan de vérification de l'objectif {id}…",
-        crew.quality.model
+        crew.quality.model,
+        id = store.reference(id)
     );
     let (accepted, rejected) =
         orchestratix_agents::quality::review_verifications(crew.queue, store, id, &crew.quality)
@@ -3876,7 +3996,10 @@ async fn security(forge: &ForgejoClient, store: &mut Store, extra: &[String]) ->
                     );
                 }
                 for id in &opened {
-                    println!("Sécurité ({repo}) : anomalie {id} ouverte.");
+                    println!(
+                        "Sécurité ({repo}) : anomalie {id} ouverte.",
+                        id = store.reference(*id)
+                    );
                 }
             }
             Err(orchestratix_agents::quality::SecurityError::Forge(e)) if e.is_not_found() => {
@@ -3899,7 +4022,8 @@ async fn campaign<E: orchestratix_core::Engine>(
 ) -> Result {
     eprintln!(
         "Le testeur ({}) vérifie les exigences du ticket global {id}…",
-        crew.test_team.model
+        crew.test_team.model,
+        id = store.reference(id)
     );
     let r = orchestratix_agents::test_team::run_campaign(
         crew.queue,
@@ -3919,7 +4043,11 @@ async fn campaign<E: orchestratix_core::Engine>(
         println!("  {v} : {reason}");
     }
     for a in &r.anomalies {
-        println!("  Anomalie ouverte : {a} {}", store.ticket(*a)?.title);
+        println!(
+            "  Anomalie ouverte : {a} {}",
+            store.ticket(*a)?.title,
+            a = store.reference(*a)
+        );
     }
     if r.waiting_ci {
         println!("  Tests en attente du verdict de la CI de la branche principale.");
@@ -4083,6 +4211,28 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn ticket_numbers_are_read_in_the_project() {
+        use orchestratix_store::{NewTicket, Store};
+        let mut store = Store::open_in_memory().unwrap();
+        for repo in ["hugo/jeu", "hugo/cb"] {
+            store
+                .create_ticket(NewTicket {
+                    title: repo.into(),
+                    repository: Some(repo.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let id = super::ticket_in(&store, "hugo/cb", 1).unwrap();
+        assert_eq!(
+            store.ticket(id).unwrap().repository.as_deref(),
+            Some("hugo/cb")
+        );
+        let err = super::ticket_in(&store, "hugo/cb", 2).unwrap_err();
+        assert_eq!(err.to_string(), "le projet hugo/cb n'a pas de ticket n° 2");
     }
 
     #[test]

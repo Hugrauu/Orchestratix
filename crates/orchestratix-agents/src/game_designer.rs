@@ -102,7 +102,9 @@ pub fn approved_text(store: &Store, id: TicketId) -> Result<Option<String>, Stor
 fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError> {
     let mut prompt = format!(
         "# Objectif {} : {}\n\n{}\n",
-        objective.id, objective.title, objective.description
+        objective.reference(),
+        objective.title,
+        objective.description
     );
     let questions = store.questions(Some(objective.id))?;
     if !questions.is_empty() {
@@ -125,7 +127,8 @@ pub async fn design<E: Engine>(
 ) -> Result<DesignOutcome, ManagerError> {
     if !objectives_to_design(store)?.contains(&id) {
         return Err(ManagerError::NotReady(format!(
-            "l'objectif {id} n'attend pas de document de game design"
+            "l'objectif {} n'attend pas de document de game design",
+            store.reference(id)
         )));
     }
     let objective = store.ticket(id)?;
@@ -139,7 +142,9 @@ pub async fn design<E: Engine>(
     // Le dialogue du cadrage est déjà dans le contexte commun.
     let mut prompt = format!(
         "# Objectif {} : {}\n\n{}\n",
-        objective.id, objective.title, objective.description
+        objective.reference(),
+        objective.title,
+        objective.description
     );
     prompt.push_str(&dossier::author_context(forge, store, &SPEC, &objective, &info, &tree).await?);
 
@@ -150,7 +155,7 @@ pub async fn design<E: Engine>(
         return Ok(DesignOutcome::Asked(asked));
     }
 
-    info!(objective = %id, repo = %repo, "game designer : document de game design");
+    info!(objective = id.0, repo = %repo, "game designer : document de game design");
     let system = skills::system_with_skills(
         store,
         id,

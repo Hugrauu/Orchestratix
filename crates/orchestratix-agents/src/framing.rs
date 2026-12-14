@@ -115,14 +115,7 @@ impl fmt::Display for FramingOutcome {
                 rejected.len()
             ),
             FramingOutcome::Rewritten(r) => write!(f, "exigences réécrites : {}", ids(r)),
-            FramingOutcome::Planned(t) => write!(
-                f,
-                "tickets globaux créés : {}",
-                t.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            FramingOutcome::Planned(t) => write!(f, "tickets globaux créés : {}", t.len()),
             FramingOutcome::Waiting(p) => match p {
                 Phase::AwaitingAnswers(q) => write!(f, "{} question(s) attendent Hugo", q.len()),
                 Phase::AwaitingBaseline(r) => {
@@ -233,7 +226,8 @@ pub async fn frame<E: Engine>(
         .ok_or_else(|| ManagerError::NotReady("aucun dépôt « proprietaire/nom » associé".into()))?;
     let result = match phase(store, id)? {
         Phase::None => Err(ManagerError::NotReady(format!(
-            "l'objectif {id} n'est pas en cours de cadrage"
+            "l'objectif {} n'est pas en cours de cadrage",
+            goal.reference()
         ))),
         p @ (Phase::AwaitingAnswers(_) | Phase::AwaitingBaseline(_) | Phase::GameDesign) => {
             Ok(FramingOutcome::Waiting(p))
@@ -295,7 +289,11 @@ fn requirement_lines(reqs: &[Requirement]) -> String {
 /// Contexte du chef de projet : objectif, dialogue avec Hugo, exigences
 /// déjà écrites.
 fn interview_context(goal: &Ticket, questions: &[Question], known: &[Requirement]) -> String {
-    let mut context = format!("# Objectif {}\n\n{}\n\n", goal.id, goal.description);
+    let mut context = format!(
+        "# Objectif {}\n\n{}\n\n",
+        goal.reference(),
+        goal.description
+    );
     if !questions.is_empty() {
         context.push_str(&format!(
             "# Questions déjà posées et réponses d'Hugo\n\n{}\n",
@@ -447,7 +445,7 @@ devient une exigence dont le critère dit qu'Hugo le constate en jouant.\n\n"
     .await?;
     let origin = format!(
         "objectif {} ({})",
-        goal.id,
+        goal.reference(),
         if questions.is_empty() {
             "sans question".to_string()
         } else {
@@ -650,7 +648,7 @@ async fn rewrite<E: Engine>(
         let prompt = format!(
             "# Objectif {}\n\n{}\n\n# Réponses d'Hugo\n\n{}\n# Exigence à réécrire : {}\n\n\
 Énoncé : {}\nCritère : {}\nPriorité : {}\nVersion : {}\n\nMotif du refus : {}\n",
-            goal.id,
+            goal.reference(),
             goal.description,
             transcript(&questions),
             req.id,
@@ -705,7 +703,7 @@ async fn plan_versions<E: Engine>(
         .collect();
     let prompt = format!(
         "# Objectif {}\n\n{}\n\n# Exigences validées par Hugo\n\n{}",
-        goal.id,
+        goal.reference(),
         goal.description,
         requirement_lines(&reqs)
     );
@@ -758,13 +756,10 @@ async fn plan_versions<E: Engine>(
             "Chef de projet ({}) : {} ticket(s) global(aux) : {}. {reason}",
             config.model,
             ids.len(),
-            ids.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            store.references(&ids)
         ),
     )?;
-    info!(goal = %goal.id, tickets = ids.len(), "versions planifiées");
+    info!(goal = goal.id.0, tickets = ids.len(), "versions planifiées");
     Ok(FramingOutcome::Planned(ids))
 }
 
@@ -776,7 +771,7 @@ async fn notify(forge: &ForgejoClient, repo: &RepoRef, goal: &Ticket, body: &str
     };
     let body = format!("{body}\n\n---\n{SIGNATURE}");
     if let Err(e) = forge.comment(repo, n, &body).await {
-        warn!(goal = %goal.id, error = %e, "commentaire Forgejo impossible");
+        warn!(goal = goal.id.0, error = %e, "commentaire Forgejo impossible");
     }
 }
 
@@ -1315,7 +1310,7 @@ mod tests {
         };
         assert_eq!(ids.len(), 3);
         let r = store.requirement(ids[0]).unwrap();
-        assert_eq!(r.origin, "objectif #1 (réponses Q-1 à Q-2)");
+        assert_eq!(r.origin, "objectif n° 1 (réponses Q-1 à Q-2)");
 
         // Relecture SMART par la qualité, puis attente de la validation d'Hugo.
         assert_eq!(phase(&store, goal).unwrap(), Phase::Check(ids.clone()));

@@ -63,12 +63,21 @@ pub struct TeamStatus {
 pub struct FeedItem {
     /// Ticket concerné.
     pub ticket: TicketId,
+    /// Son numéro dans le projet.
+    pub number: u64,
     /// Titre du ticket.
     pub title: String,
     /// Heure locale (HH:MM).
     pub time: String,
     /// Texte du journal.
     pub note: String,
+}
+
+impl FeedItem {
+    /// Référence du ticket montrée à Hugo (`n° 3`).
+    pub fn reference(&self) -> String {
+        format!("n° {}", self.number)
+    }
 }
 
 pub(crate) fn role_code(role: Role) -> &'static str {
@@ -266,7 +275,7 @@ impl Store {
     /// récente à la plus ancienne.
     pub fn recent_events(&self, limit: usize) -> Result<Vec<FeedItem>> {
         let mut stmt = self.conn.prepare(
-            "SELECT e.ticket_id, t.title, strftime('%H:%M', e.at, 'localtime'), e.note
+            "SELECT e.ticket_id, t.title, strftime('%H:%M', e.at, 'localtime'), e.note, t.number
              FROM ticket_events e JOIN tickets t ON t.id = e.ticket_id
              ORDER BY e.id DESC LIMIT ?1",
         )?;
@@ -276,6 +285,7 @@ impl Store {
                 title: r.get(1)?,
                 time: r.get(2)?,
                 note: r.get(3)?,
+                number: r.get::<_, i64>(4)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
