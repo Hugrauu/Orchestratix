@@ -103,7 +103,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -455,6 +455,16 @@ impl Store {
             )?;
         }
         if version < 19 {
+            // Chaque question devient un ticket Forgejo (étiquette question,
+            // assigné à Hugo) : son numéro est celui de Forgejo.
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE questions ADD COLUMN issue INTEGER;
+                PRAGMA user_version = 19;
+                COMMIT;",
+            )?;
+        }
+        if version < 20 {
             // Chaque projet numérote ses tickets à partir de 1 ; l'identifiant
             // global reste interne.
             conn.execute_batch(
@@ -465,7 +475,7 @@ impl Store {
                     WHERE earlier.repository IS tickets.repository AND earlier.id <= tickets.id
                 );
                 CREATE UNIQUE INDEX tickets_number ON tickets(repository, number);
-                PRAGMA user_version = 19;
+                PRAGMA user_version = 20;
                 COMMIT;",
             )?;
         }
