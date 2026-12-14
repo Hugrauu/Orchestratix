@@ -63,6 +63,8 @@ pub struct Config {
 }
 
 struct Shared {
+    /// Adresse d'écoute de la page (celle du PC dans le VPN, en général).
+    address: SocketAddr,
     token: String,
     base: PathBuf,
     launcher: Launcher,
@@ -81,6 +83,7 @@ pub async fn serve(config: Config) {
     // Le disque surveillé est celui de la base.
     let disk = config.base.parent().unwrap_or(&config.base).to_path_buf();
     let app = router(Arc::new(Shared {
+        address,
         token: config.token,
         base: config.base,
         launcher: config.launcher,
@@ -326,6 +329,8 @@ struct Board {
     metrics: Metrics,
     machine: MachineStats,
     repository: Option<String>,
+    /// Adresse de Forgejo vue du navigateur, sans « / » final.
+    forgejo: String,
     runs: Vec<(u64, String, Option<bool>)>,
     update: Option<(Progress, String)>,
     /// Lu seulement pour l'onglet des modèles.
@@ -342,6 +347,24 @@ struct ProjectView {
     open: usize,
     /// Tickets terminés.
     done: usize,
+}
+
+/// Port de Forgejo, relayé dans le VPN par `orchestratix-forgejo-vpn.socket`.
+const FORGEJO_PORT: u16 = 3000;
+
+/// Adresse de Forgejo pour le navigateur qui ouvre la page : dans le VPN,
+/// la même adresse que la page (le relais écoute à côté) ; en local,
+/// celle des réglages.
+fn forgejo_link(page: SocketAddr, setting: Option<String>) -> String {
+    let ip = page.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        setting
+            .unwrap_or_else(|| orchestratix_forgejo::DEFAULT_URL.into())
+            .trim_end_matches('/')
+            .to_string()
+    } else {
+        format!("http://{}", SocketAddr::new(ip, FORGEJO_PORT))
+    }
 }
 
 /// Lit les projets dans Forgejo (5 secondes au plus) et compte leurs
@@ -473,6 +496,10 @@ fn load_board(state: &Shared) -> Result<Board, String> {
         metrics,
         machine,
         repository,
+        forgejo: forgejo_link(
+            state.address,
+            state.launcher().setting("ORCHESTRATIX_FORGEJO_URL"),
+        ),
         runs,
         update: state.updater.as_ref().map(|u| (u.progress(), u.log_text())),
         models: None,
@@ -1057,7 +1084,10 @@ fn current_project(b: &mut String, board: &Board) {
         Some(r) => {
             let _ = write!(
                 b,
-                "<p class=\"project\">Projet en cours : <a href=\"/projets\">{}</a></p>",
+                "<p class=\"project\">Projet en cours : <a href=\"/projets\">{}</a> · \
+                 <a href=\"{}/{}\" target=\"_blank\">dans Forgejo</a></p>",
+                escape(r),
+                escape(&board.forgejo),
                 escape(r)
             );
         }
@@ -1104,11 +1134,12 @@ fn projects_tab(b: &mut String, board: &Board) {
         .iter()
         .find(|p| Some(p.project.full_name.as_str()) == current)
     {
+        let name = escape(&p.project.full_name);
         let _ = write!(
             b,
-            "<h2>En cours</h2><section><strong>{}</strong>{}\
-             <br><span class=\"muted\">{}</span></section>",
-            escape(&p.project.full_name),
+            "<h2>En cours</h2><section><strong><a href=\"{}/{name}\" target=\"_blank\">\
+             {name}</a></strong>{}<br><span class=\"muted\">{}</span></section>",
+            escape(&board.forgejo),
             description(p),
             counts(p)
         );
@@ -1123,13 +1154,15 @@ fn projects_tab(b: &mut String, board: &Board) {
             let name = escape(&p.project.full_name);
             let _ = write!(
                 b,
-                "<div class=\"q\"><strong>{name}</strong>{}\
+                "<div class=\"q\"><strong><a href=\"{}/{name}\" target=\"_blank\">{name}</a>\
+                 </strong>{}\
                  <br><span class=\"muted\">{}</span><div class=\"row\">\
                  <form method=\"post\" action=\"/projets\">\
                  <input type=\"hidden\" name=\"nom\" value=\"{name}\">\
                  <button name=\"action\" value=\"choisir\">Travailler sur ce projet</button>\
                  </form><a href=\"/projets/retirer?nom={}\">Archiver ou supprimer…</a>\
                  </div></div>",
+                escape(&board.forgejo),
                 description(p),
                 counts(p),
                 url_encode(&p.project.full_name)
@@ -1765,6 +1798,7 @@ mod tests {
         Store::open(&base).unwrap();
         // « echo » tient lieu du programme orchestratix : il répète la commande.
         Arc::new(Shared {
+            address: "127.0.0.1:7878".parse().unwrap(),
             token: "secret".into(),
             base,
             launcher: Launcher::new("echo".into(), None),
@@ -2072,6 +2106,7 @@ mod tests {
             metrics: Metrics::default(),
             machine: MachineStats::default(),
             repository: None,
+            forgejo: "http://10.66.0.1:3000".into(),
             runs: Vec::new(),
             update,
             models: None,
@@ -2159,6 +2194,9 @@ mod tests {
         let html = render_tab(Tab::Projects, &b);
         // Le projet en cours, partout dans le bandeau et en tête de l'onglet.
         assert!(html.contains("Projet en cours : <a href=\"/projets\">hugo/cb</a>"));
+        // Forgejo, ouvert à travers le VPN.
+        assert!(html.contains("href=\"http://10.66.0.1:3000/hugo/cb\""));
+        assert!(html.contains("href=\"http://10.66.0.1:3000/hugo/jeu\""));
         assert!(html.contains("Description de hugo/cb") && html.contains("2 ticket(s) ouvert(s)"));
         // Changer de projet : un bouton par autre projet actif.
         assert_eq!(html.matches("value=\"choisir\"").count(), 1);
@@ -2299,6 +2337,25 @@ mod tests {
         assert!(html.contains("<option value=\"gemma4:26b\" selected>"));
         assert!(html.contains("non installé") && html.contains("Comme les autres"));
         assert!(html.contains("0.40.21"));
+    }
+
+    #[test]
+    fn forgejo_is_opened_at_the_address_of_the_page() {
+        let at = |a: &str| a.parse::<SocketAddr>().unwrap();
+        // Page dans le VPN : Forgejo aussi, par son relais.
+        assert_eq!(
+            forgejo_link(at("10.66.0.1:7878"), None),
+            "http://10.66.0.1:3000"
+        );
+        // Page locale : l'adresse de Forgejo des réglages.
+        assert_eq!(
+            forgejo_link(at("127.0.0.1:7878"), Some("http://127.0.0.1:3000/".into())),
+            "http://127.0.0.1:3000"
+        );
+        assert_eq!(
+            forgejo_link(at("127.0.0.1:7878"), None),
+            orchestratix_forgejo::DEFAULT_URL.trim_end_matches('/')
+        );
     }
 
     #[test]
