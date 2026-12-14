@@ -33,7 +33,7 @@ use axum::routing::{get, post};
 use orchestratix_agents::metrics::{self, Metrics};
 use orchestratix_core::{Ticket, TicketStatus};
 use orchestratix_ollama::{InstalledModel, LoadedModel, OllamaClient};
-use orchestratix_store::{CiVerdict, Question, Store};
+use orchestratix_store::{Architecture, CiVerdict, Question, Store};
 use orchestratix_view::command::{COMMANDS, Launcher, ROLE_MODELS, Run, interrupt, split_words};
 use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot, ci_name};
 use serde::Deserialize;
@@ -139,6 +139,7 @@ fn router(state: AppState) -> Router {
         .route("/commande", post(run_command))
         .route("/commande/{id}", get(show_run))
         .route("/repondre", post(answer))
+        .route("/architecture", post(decide_architecture))
         .route("/nouveau", post(create))
         .route("/equipe/lancer", post(start_team))
         .route("/equipe/arreter", post(stop_team))
@@ -308,6 +309,9 @@ impl Tab {
 struct Board {
     snapshot: Snapshot,
     questions: Vec<(Question, String)>,
+    /// Dossiers d'architecture qui attendent Hugo, avec le titre de
+    /// l'objectif.
+    architectures: Vec<(Architecture, String)>,
     tickets: Vec<Ticket>,
     metrics: Metrics,
     machine: MachineStats,
@@ -369,6 +373,13 @@ fn load_board(state: &Shared) -> Result<Board, String> {
             questions.push((q, goal));
         }
     }
+    let mut architectures = Vec::new();
+    for id in orchestratix_agents::architect::awaiting_hugo(&store).map_err(|e| e.to_string())? {
+        if let Some(a) = store.architecture(id).map_err(|e| e.to_string())? {
+            let goal = store.ticket(id).map(|t| t.title).unwrap_or_default();
+            architectures.push((a, goal));
+        }
+    }
     let tickets = store
         .tickets()
         .map_err(|e| e.to_string())?
@@ -392,6 +403,7 @@ fn load_board(state: &Shared) -> Result<Board, String> {
     Ok(Board {
         snapshot,
         questions,
+        architectures,
         tickets,
         metrics,
         machine,
@@ -513,6 +525,46 @@ fn answer_line(question: &str, answer: &str) -> String {
         quote(question.trim()),
         quote(answer.trim())
     )
+}
+
+#[derive(Deserialize)]
+struct ArchitectureForm {
+    objectif: u64,
+    /// « valider » ou « refuser ».
+    decision: String,
+    #[serde(default)]
+    motif: String,
+}
+
+/// Ligne de commande de la décision d'Hugo sur un dossier d'architecture.
+fn architecture_line(form: &ArchitectureForm) -> Result<String, String> {
+    match form.decision.as_str() {
+        "valider" => Ok(format!("architecture valider {}", form.objectif)),
+        "refuser" if form.motif.trim().is_empty() => {
+            Err("dites ce qui ne va pas, pour que l'architecte puisse reprendre.".into())
+        }
+        "refuser" => Ok(format!(
+            "architecture refuser {} --motif {}",
+            form.objectif,
+            quote(form.motif.trim())
+        )),
+        other => Err(format!("décision inconnue : {other}")),
+    }
+}
+
+async fn decide_architecture(
+    State(state): State<AppState>,
+    Form(f): Form<ArchitectureForm>,
+) -> Response {
+    let line = match architecture_line(&f) {
+        Ok(l) => l,
+        Err(e) => return error_page(&e),
+    };
+    let label = format!("architecture {} {}", f.decision, f.objectif);
+    match state.launch(&label, &[line]) {
+        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
+        Err(e) => error_page(&e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -782,7 +834,7 @@ fn nav(current: Option<Tab>, questions: usize) -> String {
 }
 
 fn render_tab(tab: Tab, board: &Board) -> String {
-    let mut b = nav(Some(tab), board.questions.len());
+    let mut b = nav(Some(tab), board.questions.len() + board.architectures.len());
     b.push_str("<main>");
     match tab {
         Tab::Home => home_tab(&mut b, board),
@@ -869,6 +921,35 @@ fn home_tab(b: &mut String, board: &Board) {
             );
         }
         b.push_str("</section>");
+    }
+
+    // Le dossier d'architecture, approuvé par le chef de projet, attend
+    // aussi Hugo : rien de l'objectif n'est découpé avant sa décision.
+    for (a, goal) in &board.architectures {
+        let pr = a
+            .pull_request
+            .map(|n| format!(" (PR n° {n} dans Forgejo)"))
+            .unwrap_or_default();
+        let _ = write!(
+            b,
+            "<h2>Architecture à valider</h2><section><div class=\"q\">\
+             <div class=\"muted\">objectif {} {} · {}{}</div>\
+             <details><summary>Lire le dossier</summary><pre>{}</pre></details>\
+             <form method=\"post\" action=\"/architecture\">\
+             <input type=\"hidden\" name=\"objectif\" value=\"{}\">\
+             <button name=\"decision\" value=\"valider\">Valider</button></form>\
+             <form method=\"post\" action=\"/architecture\">\
+             <input type=\"hidden\" name=\"objectif\" value=\"{}\">\
+             <textarea name=\"motif\" rows=\"3\" placeholder=\"Ce qui ne va pas\" required></textarea>\
+             <button name=\"decision\" value=\"refuser\">Refuser</button></form></div></section>",
+            a.objective,
+            escape(goal),
+            escape(&a.repository),
+            pr,
+            escape(&a.content),
+            a.objective.0,
+            a.objective.0
+        );
     }
 
     if !s.feed.is_empty() {
@@ -1555,6 +1636,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn architecture_waiting_for_hugo_is_shown_with_its_buttons() {
+        let dir = temp_dir();
+        let st = state(&dir);
+        {
+            let mut store = Store::open(&st.base).unwrap();
+            let goal = store
+                .create_ticket(NewTicket {
+                    title: "Un casse-briques".into(),
+                    goal: true,
+                    ..NewTicket::default()
+                })
+                .unwrap();
+            store
+                .propose_architecture(goal.id, "hugo/cb", "# Architecture <Jeu>", Some(7))
+                .unwrap();
+            store
+                .set_architecture_status(
+                    goal.id,
+                    orchestratix_store::ArchitectureStatus::AwaitingHugo,
+                    None,
+                )
+                .unwrap();
+        }
+        let app = router(st.clone());
+        let html = text(
+            app.clone()
+                .oneshot(request("GET", "/", true, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(html.contains("Architecture à valider"));
+        assert!(html.contains("# Architecture &lt;Jeu&gt;"));
+        assert!(html.contains("PR n° 7"));
+        let r = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/architecture",
+                true,
+                "objectif=1&decision=valider",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
     async fn the_team_has_its_own_buttons() {
         let dir = temp_dir();
         let app = router(state(&dir));
@@ -1617,6 +1746,7 @@ mod tests {
         Board {
             snapshot: Snapshot::default(),
             questions: Vec::new(),
+            architectures: Vec::new(),
             tickets: Vec::new(),
             metrics: Metrics::default(),
             machine: MachineStats::default(),
@@ -1725,5 +1855,19 @@ mod tests {
             split_words(&answer_line("Q-2", "l'écran \"large\" \\o/")).unwrap(),
             ["repondre", "Q-2", "l'écran \"large\" \\o/"]
         );
+        let form = |decision: &str, motif: &str| ArchitectureForm {
+            objectif: 4,
+            decision: decision.into(),
+            motif: motif.into(),
+        };
+        assert_eq!(
+            architecture_line(&form("valider", "")).unwrap(),
+            "architecture valider 4"
+        );
+        assert_eq!(
+            split_words(&architecture_line(&form("refuser", "Trop \"lourd\"")).unwrap()).unwrap(),
+            ["architecture", "refuser", "4", "--motif", "Trop \"lourd\""]
+        );
+        assert!(architecture_line(&form("refuser", "  ")).is_err());
     }
 }
