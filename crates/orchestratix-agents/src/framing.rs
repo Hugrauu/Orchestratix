@@ -1,8 +1,8 @@
 //! Cadrage d'un objectif par le chef de projet.
 //!
 //! 1. **Questions** : le chef de projet interroge Hugo, le directeur, par
-//!    tours de quelques questions courtes (au moins un tour, au plus
-//!    [`ManagerConfig::interview_rounds`]). Les questions sont publiées en
+//!    tours de questions courtes, sans limite de tours ni de questions (au
+//!    moins un tour), jusqu'à ce que les réponses suffisent. Les questions sont publiées en
 //!    commentaire du ticket Forgejo de l'objectif ; Hugo répond en commentaire
 //!    (`Q-3 : sa réponse`) ou avec `orchestratix repondre`. L'équipe continue
 //!    les autres tickets en attendant.
@@ -228,11 +228,17 @@ pub async fn frame<E: Engine>(
 }
 
 /// Dialogue du cadrage : questions posées et réponses d'Hugo.
-fn transcript(questions: &[Question]) -> String {
+/// Questions et réponses déjà échangées, pour le modèle.
+pub(crate) fn transcript(questions: &[Question]) -> String {
     let mut s = String::new();
     for q in questions {
+        let by = if q.asked_by == Role::ProjectManager {
+            String::new()
+        } else {
+            format!(" ({})", q.asked_by.title().to_lowercase())
+        };
         s.push_str(&format!(
-            "- {} {}\n  Réponse d'Hugo : {}\n",
+            "- {}{by} {}\n  Réponse d'Hugo : {}\n",
             q.id,
             q.text,
             q.answer.as_deref().unwrap_or("(pas de réponse)")
@@ -289,32 +295,28 @@ async fn interview<E: Engine>(
         ));
     }
 
-    if rounds < config.interview_rounds {
-        // Au moins un tour de questions : Hugo veut un besoin interrogé.
+    // Questions sans limite (choix d'Hugo), au moins un tour : le chef de
+    // projet arrête quand les réponses suffisent.
+    {
         let allowed: &[&str] = if rounds == 0 {
             &["ask"]
         } else {
             &["ask", "ready"]
         };
-        let max = config.max_questions;
-        let prompt = format!(
-            "{context}Tour de questions {} sur {} au plus.",
-            rounds + 1,
-            config.interview_rounds
-        );
+        let prompt = format!("{context}Tour de questions {}.", rounds + 1);
         let system = with_skills(
             store,
             goal,
             config,
             "questions",
-            questions_system_prompt(max, allowed),
+            questions_system_prompt(allowed),
         )?;
         let answer = llm::ask(
             queue,
             store,
             ask_params(config, goal, Some(&questions_schema(allowed))),
             vec![ChatMessage::system(system), ChatMessage::user(prompt)],
-            |raw| parse_questions(raw, allowed, max, &questions),
+            |raw| parse_questions(raw, allowed, &questions),
         )
         .await?;
         if let Some(texts) = answer.value {
@@ -331,12 +333,18 @@ async fn interview<E: Engine>(
                         .join(", ")
                 ),
             )?;
-            notify(forge, repo, goal, &questions_comment(&asked)).await;
+            notify(
+                forge,
+                repo,
+                goal,
+                &questions_comment(Role::ProjectManager, &asked),
+            )
+            .await;
             return Ok(FramingOutcome::Asked(asked));
         }
     }
 
-    // Les réponses suffisent (ou le nombre de tours est atteint) : on écrit.
+    // Les réponses suffisent : on écrit.
     let max = config.max_requirements;
     let system = with_skills(
         store,
@@ -683,8 +691,47 @@ async fn notify(forge: &ForgejoClient, repo: &RepoRef, goal: &Ticket, body: &str
     }
 }
 
-fn questions_comment(asked: &[Question]) -> String {
-    let mut s = String::from("Questions du chef de projet pour cadrer l'objectif :\n\n");
+/// Publie les questions d'un agent en commentaire du ticket Forgejo de
+/// l'objectif, signées de son poste. Un échec n'arrête rien.
+pub(crate) async fn publish_questions(
+    forge: &ForgejoClient,
+    repo: &RepoRef,
+    goal: &Ticket,
+    role: Role,
+    asked: &[Question],
+) {
+    let Some(n) = goal.issue else {
+        return;
+    };
+    let body = format!(
+        "{}\n\n---\n{}",
+        questions_comment(role, asked),
+        signature(role)
+    );
+    if let Err(e) = forge.comment(repo, n, &body).await {
+        warn!(goal = %goal.id, error = %e, "commentaire Forgejo impossible");
+    }
+}
+
+/// Signature des commentaires d'un agent dans Forgejo.
+fn signature(role: Role) -> String {
+    format!("Agent {} d'Orchestratix.", role.title().to_lowercase())
+}
+
+/// Vrai si le commentaire est signé par un agent (et pas écrit par Hugo).
+fn signed_by_an_agent(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim();
+        l.starts_with("Agent ") && l.ends_with("d'Orchestratix.")
+    })
+}
+
+fn questions_comment(role: Role, asked: &[Question]) -> String {
+    let mut s = if role == Role::ProjectManager {
+        String::from("Questions du chef de projet pour cadrer l'objectif :\n\n")
+    } else {
+        format!("Questions de l'agent {} :\n\n", role.title().to_lowercase())
+    };
     for q in asked {
         s.push_str(&format!("**{}.** {}\n\n", q.id, q.text));
     }
@@ -724,7 +771,7 @@ réécriture : `orchestratix exigence etat EXG-… a-reprendre --note \"motif\"`
 /// (les lignes suivantes, jusqu'à la prochaine question, complètent la
 /// réponse).
 pub fn parse_answers(text: &str) -> Vec<(QuestionId, String)> {
-    if text.contains(SIGNATURE) {
+    if text.contains(SIGNATURE) || signed_by_an_agent(text) {
         return Vec::new();
     }
     let mut out: Vec<(QuestionId, String)> = Vec::new();
@@ -811,7 +858,7 @@ pub enum ImportError {
 
 // --- Dialogue avec le modèle ---------------------------------------------
 
-fn questions_schema(decisions: &[&str]) -> String {
+pub(crate) fn questions_schema(decisions: &[&str]) -> String {
     format!(
         r#"{{
   "type": "object",
@@ -826,16 +873,16 @@ fn questions_schema(decisions: &[&str]) -> String {
     )
 }
 
-fn questions_system_prompt(max: usize, allowed: &[&str]) -> String {
-    let mut s = format!(
+fn questions_system_prompt(allowed: &[&str]) -> String {
+    let mut s = String::from(
         "Tu es chef de projet dans une équipe logicielle. Hugo, le directeur, te confie un \
 objectif. Avant d'écrire le cahier des charges, tu l'interroges pour lever les ambiguïtés et \
 obtenir des exigences mesurables.
 
 Réponds uniquement avec un objet JSON de la forme \
-{{\"decision\": \"ask\", \"reason\": \"…\", \"questions\": [\"…\"]}}.
+{\"decision\": \"ask\", \"reason\": \"…\", \"questions\": [\"…\"]}.
 
-- decision \"ask\" : 1 à {max} questions courtes, une seule idée par question, auxquelles Hugo \
+- decision \"ask\" : autant de questions courtes qu'il en faut (au moins une), une seule idée par question, auxquelles Hugo \
 peut répondre en une phrase : valeurs chiffrées (nombre, taille, vitesse, durée), choix entre \
 deux ou trois options que tu proposes, priorités, ce qui est hors du périmètre, plateforme et \
 commandes. Termine chaque question par « ? ».
@@ -853,10 +900,9 @@ des exigences précises et mesurables.",
     s
 }
 
-fn parse_questions(
+pub(crate) fn parse_questions(
     raw: &str,
     allowed: &[&str],
-    max: usize,
     asked: &[Question],
 ) -> Result<Option<Vec<String>>, String> {
     #[derive(Deserialize)]
@@ -897,13 +943,8 @@ fn parse_questions(
     if out.is_empty() && allowed.contains(&"ready") {
         return Ok(None);
     }
-    // Trop de questions : on garde les premières.
-    out.truncate(max);
     if out.is_empty() {
-        return Err(format!(
-            "{} question(s), il en faut entre 1 et {max}",
-            out.len()
-        ));
+        return Err("aucune question nouvelle : il en faut au moins une".into());
     }
     Ok(Some(out))
 }
@@ -1205,26 +1246,28 @@ mod tests {
         // Rien de neuf : les réponses suffisent, on passe aux exigences.
         let only_old = raw(&["Quelle taille pour le score ?"]);
         assert_eq!(
-            parse_questions(&only_old, &["ask", "ready"], 3, &asked).unwrap(),
+            parse_questions(&only_old, &["ask", "ready"], &asked).unwrap(),
             None
         );
         let mixed = raw(&["quelle taille pour le SCORE", "Combien de vies ?"]);
         assert_eq!(
-            parse_questions(&mixed, &["ask", "ready"], 3, &asked).unwrap(),
+            parse_questions(&mixed, &["ask", "ready"], &asked).unwrap(),
             Some(vec!["Combien de vies ?".to_string()])
         );
-        // Trop de questions : on garde les premières.
-        let many = raw(&["A ?", "B ?", "C ?", "D ?"]);
+        // Pas de limite au nombre de questions (choix d'Hugo).
+        let many = raw(&["A ?", "B ?", "C ?", "D ?", "E ?", "F ?", "G ?"]);
         assert_eq!(
-            parse_questions(&many, &["ask"], 2, &[]).unwrap(),
-            Some(vec!["A ?".to_string(), "B ?".to_string()])
+            parse_questions(&many, &["ask"], &[])
+                .unwrap()
+                .unwrap()
+                .len(),
+            7
         );
     }
 
     fn cfg() -> ManagerConfig {
         ManagerConfig {
             model: "test".into(),
-            interview_rounds: 2,
             ..Default::default()
         }
     }
@@ -1399,15 +1442,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_round_writes_requirements_without_asking() {
+    async fn many_rounds_until_the_answers_suffice() {
         let server = forge().await;
         let client = ForgejoClient::new(&server.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
         let goal = framed_goal(&mut store);
-        let config = ManagerConfig {
-            interview_rounds: 1,
-            ..cfg()
-        };
+        let config = cfg();
+        // Quatre tours déjà faits : le chef de projet peut encore demander.
+        for round in 1..=4 {
+            let q = store
+                .ask_questions(goal, round, &[format!("Question {round} ?")])
+                .unwrap();
+            store.answer_question(q[0].id, "oui").unwrap();
+        }
+        let more = json!({"decision": "ask", "reason": "x",
+            "questions": ["Combien de niveaux ?"]})
+        .to_string();
+        let out = with_queue(&[&more], async |q| {
+            frame(q, &client, &mut store, goal, &config).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(&out, FramingOutcome::Asked(q) if q[0].round == 5));
+    }
+
+    #[tokio::test]
+    async fn ready_writes_requirements() {
+        let server = forge().await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = framed_goal(&mut store);
+        let config = cfg();
         store
             .ask_questions(goal, 1, &["Combien de vies ?".into()])
             .unwrap();
@@ -1416,7 +1481,8 @@ mod tests {
             req("Le jeu doit donner 3 vies", "3 vies au départ", "v0.1")
         ]})
         .to_string();
-        let out = with_queue(&[&good], async |q| {
+        let ready = json!({"decision": "ready", "reason": "ok", "questions": []}).to_string();
+        let out = with_queue(&[&ready, &good], async |q| {
             frame(q, &client, &mut store, goal, &config).await
         })
         .await
@@ -1462,7 +1528,9 @@ mod tests {
                 (QuestionId(6), "Q-7. pas une réponse".to_string()),
             ]
         );
-        assert!(parse_answers(&questions_comment(&[])).is_empty());
+        assert!(parse_answers(&questions_comment(Role::ProjectManager, &[])).is_empty());
+        let architect = format!("Q-4 : exemple\n\n---\n{}", signature(Role::Architect));
+        assert!(parse_answers(&architect).is_empty());
     }
 
     #[tokio::test]

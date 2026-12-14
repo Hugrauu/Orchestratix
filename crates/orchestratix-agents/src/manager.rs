@@ -63,10 +63,6 @@ pub struct ManagerConfig {
     pub max_tickets: usize,
     /// Nombre de relances d'un même ticket avant de passer la main à Hugo.
     pub max_restarts: usize,
-    /// Nombre maximal de tours de questions à Hugo pendant le cadrage.
-    pub interview_rounds: u32,
-    /// Nombre maximal de questions par tour.
-    pub max_questions: usize,
     /// Nombre maximal d'exigences écrites d'un coup.
     pub max_requirements: usize,
     /// Compétences de l'équipe : chaque appel ajoute celles du poste qui
@@ -85,8 +81,6 @@ impl Default for ManagerConfig {
             max_context_chars: 24_000,
             max_tickets: 8,
             max_restarts: 2,
-            interview_rounds: 3,
-            max_questions: 5,
             max_requirements: 12,
             skills: SkillSet::default(),
         }

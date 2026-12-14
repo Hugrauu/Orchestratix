@@ -897,22 +897,23 @@ fn home_tab(b: &mut String, board: &Board) {
 
     // Les questions : c'est ce qui attend Hugo.
     if board.questions.is_empty() {
-        b.push_str("<h2>Questions du chef de projet</h2><section><p class=\"muted\">Aucune question en attente.</p></section>");
+        b.push_str("<h2>Questions des agents</h2><section><p class=\"muted\">Aucune question en attente.</p></section>");
     } else {
         let _ = write!(
             b,
-            "<h2>{} question(s) du chef de projet</h2><section>",
+            "<h2>{} question(s) des agents</h2><section>",
             board.questions.len()
         );
         for (q, goal) in &board.questions {
             let _ = write!(
                 b,
-                "<div class=\"q\"><div class=\"muted\">{} · objectif {} {} · tour {}</div>\
+                "<div class=\"q\"><div class=\"muted\">{} · {} · objectif {} {} · tour {}</div>\
                  <p>{}</p><form method=\"post\" action=\"/repondre\">\
                  <input type=\"hidden\" name=\"question\" value=\"{}\">\
                  <textarea name=\"reponse\" rows=\"3\" required></textarea>\
                  <button>Répondre</button></form></div>",
                 q.id,
+                q.asked_by.title().to_lowercase(),
                 q.ticket,
                 escape(goal),
                 q.round,
