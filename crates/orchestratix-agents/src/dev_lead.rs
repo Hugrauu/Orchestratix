@@ -193,6 +193,7 @@ async fn split<E: Engine>(
             priority: global.priority,
             ticket: global.id,
             role: Some(Role::DevLead),
+            web: config.web.for_role(Role::DevLead),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {

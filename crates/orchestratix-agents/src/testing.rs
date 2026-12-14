@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use orchestratix_core::{ChatMessage, ChatRequest, ChatResponse, Engine};
+use orchestratix_core::{ChatMessage, ChatRequest, ChatResponse, Engine, ToolCall};
 use orchestratix_scheduler::{GpuQueue, QueueConfig};
 
 #[derive(Clone)]
@@ -17,10 +17,28 @@ pub struct Exhausted;
 
 impl Engine for Scripted {
     type Error = Exhausted;
-    async fn chat(&self, _: &ChatRequest) -> Result<ChatResponse, Exhausted> {
+    async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, Exhausted> {
         let content = self.0.lock().unwrap().pop_front().ok_or(Exhausted)?;
+        // « OUTIL nom {arguments} » : le modèle appelle un outil, s'il lui
+        // est proposé.
+        let message = match content.strip_prefix("OUTIL ") {
+            Some(call) => {
+                let (name, arguments) = call.split_once(' ').unwrap_or((call, "{}"));
+                let mut m = ChatMessage::assistant("");
+                if request.tools.iter().any(|t| t.name == name) {
+                    m.tool_calls.push(ToolCall {
+                        name: name.into(),
+                        arguments: arguments.into(),
+                    });
+                } else {
+                    m.content = format!("outil {name} non proposé");
+                }
+                m
+            }
+            None => ChatMessage::assistant(content),
+        };
         Ok(ChatResponse {
-            message: ChatMessage::assistant(content),
+            message,
             prompt_tokens: 100,
             completion_tokens: 10,
             duration: Duration::ZERO,

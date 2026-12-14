@@ -59,6 +59,9 @@ pub struct TesterConfig {
     pub poll_interval: Duration,
     /// Compétences de l'équipe (celles du testeur dev sont ajoutées au prompt).
     pub skills: SkillSet,
+    /// Recherche web en lecture seule (coupée si SearXNG n'est pas
+    /// configuré, ou par poste).
+    pub web: crate::web::WebAccess,
 }
 
 impl Default for TesterConfig {
@@ -75,6 +78,7 @@ impl Default for TesterConfig {
             ci_timeout: Duration::from_secs(30 * 60),
             poll_interval: Duration::from_secs(10),
             skills: SkillSet::default(),
+            web: crate::web::WebAccess::default(),
         }
     }
 }
@@ -278,6 +282,7 @@ async fn write<E: Engine>(
             priority: ticket.priority,
             ticket: ticket.id,
             role: Some(Role::DevTester),
+            web: config.web.for_role(Role::DevTester),
         },
         messages,
         |raw| parse_tests(raw, &tree, config.max_test_files),

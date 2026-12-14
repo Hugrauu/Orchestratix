@@ -308,6 +308,7 @@ pub async fn design<E: Engine>(
             priority: objective.priority,
             ticket: id,
             role: None,
+            web: config.web.for_role(Role::Architect),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| parse_architecture(raw, &reqs),

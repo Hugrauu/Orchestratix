@@ -276,6 +276,7 @@ pub async fn interview<E: Engine>(
             priority: objective.priority,
             ticket: objective.id,
             role: Some(spec.author),
+            web: config.web.for_role(spec.author),
         },
         vec![
             ChatMessage::system(system),
@@ -640,6 +641,7 @@ pub async fn review<E: Engine>(
                 priority: objective.priority,
                 ticket: id,
                 role: Some(Role::ProjectManager),
+                web: config.web.for_role(Role::ProjectManager),
             },
             vec![ChatMessage::system(system), ChatMessage::user(prompt)],
             parse_review,
