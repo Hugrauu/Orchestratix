@@ -90,6 +90,8 @@ pub async fn split_global<E: Engine>(
                 completion_tokens,
             })
         }
+        // Question posée à Hugo : le ticket global attend sa réponse.
+        Err(e @ ManagerError::Question(_)) => Err(e),
         Err(e) => {
             warn!(global = %id, error = %e, "découpage impossible");
             let note = format!("Responsable dev : découpage impossible ({e})");
@@ -190,6 +192,7 @@ async fn split<E: Engine>(
             attempts: config.attempts,
             priority: global.priority,
             ticket: global.id,
+            role: Some(Role::DevLead),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {

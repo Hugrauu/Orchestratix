@@ -759,7 +759,7 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
             }
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 for (goal, qs) in by_goal {
-                    ui.label(RichText::new(format!("Objectif #{goal}")).color(MUTED));
+                    ui.label(RichText::new(format!("Ticket #{goal}")).color(MUTED));
                     for (q, answer) in qs {
                         ui.label(
                             RichText::new(format!(

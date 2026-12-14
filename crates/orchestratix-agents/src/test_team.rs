@@ -240,6 +240,7 @@ pub async fn plan_verification<E: Engine>(
             attempts: config.attempts,
             priority: goal.priority,
             ticket: goal.id,
+            role: Some(Role::TestLead),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| parse_plan(raw, max, &todo),
@@ -683,6 +684,7 @@ async fn judge<E: Engine>(
             attempts: config.attempts,
             priority: global.priority,
             ticket: global.id,
+            role: Some(Role::Tester),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {

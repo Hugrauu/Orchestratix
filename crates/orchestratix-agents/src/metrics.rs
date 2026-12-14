@@ -28,6 +28,9 @@ pub struct Metrics {
     pub restarts: usize,
     /// Redécoupages faits par le chef de projet.
     pub splits: usize,
+    /// Questions posées à Hugo en cours de réalisation (dev et test) :
+    /// signe de spécifications à améliorer.
+    pub work_questions: usize,
 }
 
 impl Metrics {
@@ -116,6 +119,7 @@ pub fn compute(store: &Store) -> Result<Metrics, StoreError> {
     if lead_count > 0 {
         m.average_lead_time_secs = Some(lead_total / lead_count as f64);
     }
+    m.work_questions = crate::questions::work_questions(store)?;
     Ok(m)
 }
 
