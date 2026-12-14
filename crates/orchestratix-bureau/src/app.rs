@@ -11,7 +11,7 @@ use orchestratix_store::{Question, Store, TicketEvent};
 use orchestratix_view::machine::{energy_label, gigabytes, megabytes};
 use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot};
 
-use crate::style::{self, BORDER, CARD, MUTED, QUESTION};
+use crate::style::{self, BORDER, CARD, MUTED};
 use orchestratix_view::command::{COMMANDS, Launcher, Run, interrupt};
 
 /// Intervalle entre deux lectures de la base et de la machine.
@@ -33,7 +33,9 @@ pub struct App {
     command: String,
     run: Option<Run>,
     show_output: bool,
-    questions: Option<Vec<(Question, String)>>,
+    /// Questions sans réponse ouvertes dans la fenêtre, avec l'adresse de
+    /// leur ticket Forgejo une fois publiées.
+    questions: Option<Vec<(Question, Option<String>)>>,
     team: Option<Child>,
     confirm_stop: bool,
     office: crate::office::Office,
@@ -429,10 +431,21 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
     fn open_questions(&mut self) {
         match self.store.questions(None) {
             Ok(qs) => {
+                let forgejo = self
+                    .launcher
+                    .setting("ORCHESTRATIX_FORGEJO_URL")
+                    .unwrap_or_else(|| "http://127.0.0.1:3000".into());
+                let forgejo = forgejo.trim_end_matches('/').to_string();
                 self.questions = Some(
                     qs.into_iter()
                         .filter(|q| q.answer.is_none())
-                        .map(|q| (q, String::new()))
+                        .map(|q| {
+                            let repo = self.store.ticket(q.ticket).ok().and_then(|t| t.repository);
+                            let url = repo
+                                .zip(q.issue)
+                                .map(|(r, n)| format!("{forgejo}/{r}/issues/{n}"));
+                            (q, url)
+                        })
                         .collect(),
                 );
             }
@@ -737,89 +750,59 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
     }
 
     fn questions_modal(&mut self, ctx: &egui::Context) {
-        let Some(questions) = &mut self.questions else {
+        let Some(questions) = &self.questions else {
             return;
         };
         let mut close = false;
-        let mut send = false;
         egui::Modal::new(egui::Id::unique("questions")).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.label(RichText::new("Questions des agents").heading().strong());
             ui.label(
                 RichText::new(
-                    "Aussi visibles en commentaire du ticket Forgejo. Une réponse vide reste en attente.",
+                    "Chaque question est un ticket Forgejo qui vous est assigné (étiquette « question ») : \
+répondez-y en commentaire, la réponse est transmise à l'agent. L'équipe continue le reste en attendant.",
                 )
                 .small()
                 .color(MUTED),
             );
             ui.add_space(6.0);
-            let mut by_goal: BTreeMap<u64, Vec<&mut (Question, String)>> = BTreeMap::new();
-            for q in questions.iter_mut() {
-                by_goal.entry(q.0.ticket.0).or_default().push(q);
+            let mut by_ticket: BTreeMap<u64, Vec<&(Question, Option<String>)>> = BTreeMap::new();
+            for q in questions {
+                by_ticket.entry(q.0.ticket.0).or_default().push(q);
             }
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                for (goal, qs) in by_goal {
-                    ui.label(RichText::new(format!("Ticket #{goal}")).color(MUTED));
-                    for (q, answer) in qs {
+                for (ticket, qs) in by_ticket {
+                    ui.label(RichText::new(format!("Ticket #{ticket}")).color(MUTED));
+                    for (q, url) in qs {
                         ui.label(
                             RichText::new(format!(
-                                "{} · {} · {}",
-                                q.id,
+                                "{} · {}",
                                 q.asked_by.title().to_lowercase(),
                                 q.text
                             ))
                             .color(Color32::WHITE),
                         );
-                        ui.add(
-                            egui::TextEdit::multiline(answer)
-                                .desired_rows(2)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Votre réponse"),
-                        );
+                        match (url, q.issue) {
+                            (Some(url), Some(n)) => {
+                                ui.hyperlink_to(format!("Répondre dans Forgejo (#{n})"), url);
+                            }
+                            _ => {
+                                ui.label(
+                                    RichText::new("Publiée dans Forgejo à la prochaine synchronisation")
+                                        .small()
+                                        .color(MUTED),
+                                );
+                            }
+                        }
                         ui.add_space(4.0);
                     }
                 }
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Envoyer les réponses").strong())
-                            .fill(QUESTION),
-                    )
-                    .clicked()
-                {
-                    send = true;
-                }
-                if ui.button("Plus tard").clicked() {
-                    close = true;
-                }
-            });
-        });
-        if send {
-            // Chaque réponse passe par « orchestratix repondre », comme dans
-            // le terminal ; une seule commande à la fois.
-            let answers: Vec<String> = questions
-                .iter()
-                .filter(|(_, a)| !a.trim().is_empty())
-                .map(|(q, a)| format!("repondre {} {}", q.id.0, quote(a.trim())))
-                .collect();
-            if !answers.is_empty() {
-                let label = format!("repondre ({} réponse(s))", answers.len());
-                let wake = {
-                    let ctx = ctx.clone();
-                    move || ctx.request_repaint()
-                };
-                match self.launcher.run_all(&label, &answers, wake) {
-                    Ok(run) => {
-                        self.run = Some(run);
-                        self.show_output = true;
-                    }
-                    Err(e) => self.error = Some(e),
-                }
+            if ui.button("Fermer").clicked() {
+                close = true;
             }
-            close = true;
-        }
+        });
         if close {
             self.questions = None;
             self.last_refresh = None;

@@ -317,6 +317,7 @@ mod tests {
                      DROP INDEX tickets_number;
                      ALTER TABLE tickets DROP COLUMN number;
                      ALTER TABLE tickets DROP COLUMN game;
+                     ALTER TABLE questions DROP COLUMN issue;
                      CREATE TABLE architectures (
                         objective_id INTEGER PRIMARY KEY REFERENCES tickets(id),
                         repository TEXT NOT NULL, status TEXT NOT NULL,

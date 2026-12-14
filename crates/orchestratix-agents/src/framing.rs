@@ -2,9 +2,9 @@
 //!
 //! 1. **Questions** : le chef de projet interroge Hugo, le directeur, par
 //!    tours de questions courtes, sans limite de tours ni de questions (au
-//!    moins un tour), jusqu'à ce que les réponses suffisent. Les questions sont publiées en
-//!    commentaire du ticket Forgejo de l'objectif ; Hugo répond en commentaire
-//!    (`Q-3 : sa réponse`) ou avec `orchestratix repondre`. L'équipe continue
+//!    moins un tour), jusqu'à ce que les réponses suffisent. Chaque question
+//!    devient un ticket Forgejo assigné à Hugo (étiquette `question`, voir
+//!    [`crate::sync`]) ; Hugo y répond en commentaire. L'équipe continue
 //!    les autres tickets en attendant.
 //! 2. **Exigences** : quand les réponses suffisent, il écrit les exigences du
 //!    cahier des charges (énoncé, critère mesurable, priorité, version).
@@ -351,22 +351,10 @@ async fn interview<E: Engine>(
             store.add_note(
                 goal.id,
                 &format!(
-                    "Chef de projet : {} question(s) pour Hugo ({})",
+                    "Chef de projet : {} question(s) pour Hugo, publiée(s) en tickets Forgejo (étiquette question)",
                     asked.len(),
-                    asked
-                        .iter()
-                        .map(|q| q.id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
                 ),
             )?;
-            notify(
-                forge,
-                repo,
-                goal,
-                &questions_comment(Role::ProjectManager, &asked),
-            )
-            .await;
             return Ok(FramingOutcome::Asked(asked));
         }
     }
@@ -787,56 +775,17 @@ async fn notify(forge: &ForgejoClient, repo: &RepoRef, goal: &Ticket, body: &str
     }
 }
 
-/// Publie les questions d'un agent en commentaire du ticket Forgejo de
-/// l'objectif, signées de son poste. Un échec n'arrête rien.
-pub(crate) async fn publish_questions(
-    forge: &ForgejoClient,
-    repo: &RepoRef,
-    goal: &Ticket,
-    role: Role,
-    asked: &[Question],
-) {
-    let Some(n) = goal.issue else {
-        return;
-    };
-    let body = format!(
-        "{}\n\n---\n{}",
-        questions_comment(role, asked),
-        signature(role)
-    );
-    if let Err(e) = forge.comment(repo, n, &body).await {
-        warn!(goal = goal.id.0, error = %e, "commentaire Forgejo impossible");
-    }
-}
-
 /// Signature des commentaires d'un agent dans Forgejo.
-fn signature(role: Role) -> String {
+pub(crate) fn signature(role: Role) -> String {
     format!("Agent {} d'Orchestratix.", role.title().to_lowercase())
 }
 
 /// Vrai si le commentaire est signé par un agent (et pas écrit par Hugo).
-fn signed_by_an_agent(text: &str) -> bool {
+pub(crate) fn signed_by_an_agent(text: &str) -> bool {
     text.lines().any(|l| {
         let l = l.trim();
         l.starts_with("Agent ") && l.ends_with("d'Orchestratix.")
     })
-}
-
-fn questions_comment(role: Role, asked: &[Question]) -> String {
-    let mut s = if role == Role::ProjectManager {
-        String::from("Questions du chef de projet pour cadrer l'objectif :\n\n")
-    } else {
-        format!("Questions de l'agent {} :\n\n", role.title().to_lowercase())
-    };
-    for q in asked {
-        s.push_str(&format!("**{}.** {}\n\n", q.id, q.text));
-    }
-    let example = asked.first().map(|q| q.id).unwrap_or(QuestionId(1));
-    s.push_str(&format!(
-        "Répondez en commentaire, une réponse par ligne : `{example} : votre réponse`. \
-Ou en ligne de commande : `orchestratix repondre {example} \"votre réponse\"`."
-    ));
-    s
 }
 
 fn baseline_comment(store: &Store, goal: &Ticket) -> Result<String, StoreError> {
@@ -861,84 +810,6 @@ réécriture : `orchestratix exigence etat EXG-… a-reprendre --note \"motif\"`
         goal.repository.as_deref().unwrap_or("…")
     ));
     Ok(s)
-}
-
-/// Réponses d'Hugo trouvées dans un commentaire : lignes `Q-3 : réponse`
-/// (les lignes suivantes, jusqu'à la prochaine question, complètent la
-/// réponse).
-pub fn parse_answers(text: &str) -> Vec<(QuestionId, String)> {
-    if text.contains(SIGNATURE) || signed_by_an_agent(text) {
-        return Vec::new();
-    }
-    let mut out: Vec<(QuestionId, String)> = Vec::new();
-    for line in text.lines() {
-        let t = line
-            .trim()
-            .trim_start_matches(['-', '*', '>', ' '])
-            .trim_start();
-        let head = t
-            .strip_prefix(['Q', 'q'])
-            .map(|r| r.trim_start_matches('-'))
-            .and_then(|r| {
-                let digits: String = r.chars().take_while(char::is_ascii_digit).collect();
-                let rest = r[digits.len()..].trim_start().trim_start_matches('*');
-                let rest = rest.trim_start();
-                digits.parse::<u64>().ok().zip(rest.strip_prefix(':'))
-            });
-        match head {
-            Some((n, answer)) if n > 0 => out.push((QuestionId(n), answer.trim().to_string())),
-            _ => {
-                if let Some((_, answer)) = out.last_mut()
-                    && !line.trim().is_empty()
-                {
-                    if !answer.is_empty() {
-                        answer.push('\n');
-                    }
-                    answer.push_str(line.trim());
-                }
-            }
-        }
-    }
-    out.retain(|(_, a)| !a.is_empty());
-    out
-}
-
-/// Importe les réponses d'Hugo écrites en commentaire des tickets Forgejo
-/// d'un dépôt (objectifs et tickets où un agent attend une réponse).
-/// Renvoie les questions nouvellement répondues.
-pub async fn import_answers(
-    forge: &ForgejoClient,
-    store: &mut Store,
-    repository: &str,
-) -> Result<Vec<QuestionId>, ImportError> {
-    let Some(repo) = RepoRef::parse(repository) else {
-        return Ok(Vec::new());
-    };
-    let mut answered = Vec::new();
-    for t in store.tickets()? {
-        if t.repository.as_deref() != Some(repository) {
-            continue;
-        }
-        let Some(issue) = t.issue else { continue };
-        let open: HashSet<QuestionId> = store
-            .questions(Some(t.id))?
-            .into_iter()
-            .filter(|q| q.answer.is_none())
-            .map(|q| q.id)
-            .collect();
-        if open.is_empty() {
-            continue;
-        }
-        for comment in forge.comments(&repo, issue).await? {
-            for (id, answer) in parse_answers(&comment) {
-                if open.contains(&id) && !answered.contains(&id) {
-                    crate::questions::answer(store, id, &answer)?;
-                    answered.push(id);
-                }
-            }
-        }
-    }
-    Ok(answered)
 }
 
 /// Échec de l'import des réponses.
@@ -1717,51 +1588,6 @@ mod tests {
 
     fn none_repos() -> std::collections::BTreeSet<String> {
         Default::default()
-    }
-
-    #[test]
-    fn answers_are_read_from_comments() {
-        let text = "Merci !\nQ-3 : 3 vies\n- q4: clavier,\n  flèches seulement\n**Q5** : non\nQ6 :\nQ-7. pas une réponse";
-        assert_eq!(
-            parse_answers(text),
-            [
-                (QuestionId(3), "3 vies".to_string()),
-                (QuestionId(4), "clavier,\nflèches seulement".to_string()),
-                (QuestionId(5), "non".to_string()),
-                (QuestionId(6), "Q-7. pas une réponse".to_string()),
-            ]
-        );
-        assert!(parse_answers(&questions_comment(Role::ProjectManager, &[])).is_empty());
-        let architect = format!("Q-4 : exemple\n\n---\n{}", signature(Role::Architect));
-        assert!(parse_answers(&architect).is_empty());
-    }
-
-    #[tokio::test]
-    async fn answers_are_imported_from_forgejo() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v1/repos/hugo/cb/issues/7/comments"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"body": "**Q-1.** Combien de vies ?\n\n---\nAgent chef de projet d'Orchestratix."},
-                {"body": "Q-1 : 5 vies"}
-            ])))
-            .mount(&server)
-            .await;
-        let client = ForgejoClient::new(&server.uri(), "t");
-        let mut store = Store::open_in_memory().unwrap();
-        let goal = framed_goal(&mut store);
-        store
-            .ask_questions(goal, 1, &["Combien de vies ?".into()])
-            .unwrap();
-        let got = import_answers(&client, &mut store, "hugo/cb")
-            .await
-            .unwrap();
-        assert_eq!(got, [QuestionId(1)]);
-        assert_eq!(
-            store.question(QuestionId(1)).unwrap().answer.as_deref(),
-            Some("5 vies")
-        );
-        assert_eq!(phase(&store, goal).unwrap(), Phase::Interview);
     }
 
     #[test]

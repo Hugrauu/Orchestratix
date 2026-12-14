@@ -149,10 +149,8 @@ pub async fn design<E: Engine>(
     prompt.push_str(&dossier::author_context(forge, store, &SPEC, &objective, &info, &tree).await?);
 
     let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
-    if let Some(asked) = dossier::interview(
-        queue, forge, store, &SPEC, &objective, &prompt, &kinds, config,
-    )
-    .await?
+    if let Some(asked) =
+        dossier::interview(queue, store, &SPEC, &objective, &prompt, &kinds, config).await?
     {
         return Ok(DesignOutcome::Asked(asked));
     }

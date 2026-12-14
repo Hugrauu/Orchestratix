@@ -241,7 +241,6 @@ fn capitalize(text: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub async fn interview<E: Engine>(
     queue: &GpuQueue<E>,
-    forge: &ForgejoClient,
     store: &mut Store,
     spec: &DossierSpec,
     objective: &Ticket,
@@ -293,19 +292,12 @@ pub async fn interview<E: Engine>(
     store.add_note(
         objective.id,
         &format!(
-            "{} ({}) : {} question(s) pour Hugo ({})",
+            "{} ({}) : {} question(s) pour Hugo, publiée(s) en tickets Forgejo (étiquette question)",
             spec.author_label,
             config.model,
             questions.len(),
-            questions
-                .iter()
-                .map(|q| q.id.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
         ),
     )?;
-    let repo = repo_of(objective)?;
-    crate::framing::publish_questions(forge, &repo, objective, spec.author, &questions).await;
     Ok(Some(questions))
 }
 
