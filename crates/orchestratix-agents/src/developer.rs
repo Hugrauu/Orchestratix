@@ -19,7 +19,9 @@
 //!
 //! En cas d'échec, le ticket passe « Bloqué » avec la raison dans son journal.
 
-use orchestratix_core::{ChatMessage, Engine, Ticket, TicketId, TicketStatus};
+use orchestratix_core::{
+    ChatMessage, Engine, Role, SkillSet, Ticket, TicketId, TicketStatus, project_kinds,
+};
 use orchestratix_forgejo::{
     Commit, FileChange, ForgejoClient, ForgejoError, PullRequest, RepoRef, TreeFile,
 };
@@ -30,7 +32,7 @@ use tracing::{info, warn};
 
 use crate::godot_ci::{EXAMPLE_TEST_PATH, TEST_DIR};
 use crate::guard::{check_path, is_probably_text};
-use crate::llm;
+use crate::{llm, skills};
 
 /// Réglages de l'agent développeur.
 #[derive(Debug, Clone)]
@@ -51,6 +53,8 @@ pub struct DeveloperConfig {
     pub max_file_chars: usize,
     /// Nombre d'essais si la réponse du modèle est invalide.
     pub attempts: u32,
+    /// Compétences de l'équipe (celles du développeur sont ajoutées au prompt).
+    pub skills: SkillSet,
 }
 
 impl Default for DeveloperConfig {
@@ -64,6 +68,7 @@ impl Default for DeveloperConfig {
             max_files: 12,
             max_file_chars: 60_000,
             attempts: 2,
+            skills: SkillSet::default(),
         }
     }
 }
@@ -277,10 +282,19 @@ Ne modifie pas les fichiers de test/.\n\n{tests}\n{context}"
 Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour répondre à ces demandes.\n"
         ));
     }
-    let is_godot = tree.iter().any(|f| f.path.ends_with("project.godot"));
+    let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
+    let system = skills::system_with_skills(
+        store,
+        ticket.id,
+        &config.skills,
+        Role::Developer,
+        &kinds,
+        &skills::ticket_text(ticket),
+        system_prompt(config.max_files),
+    )?;
 
     let messages = vec![
-        ChatMessage::system(system_prompt(config.max_files, is_godot)),
+        ChatMessage::system(system),
         ChatMessage::user(ticket_prompt(ticket, repo, &base, &context)),
     ];
     let answer = llm::ask(
@@ -523,8 +537,8 @@ pub(crate) async fn repository_context(
     Ok(out)
 }
 
-fn system_prompt(max_files: usize, is_godot: bool) -> String {
-    let mut s = format!(
+fn system_prompt(max_files: usize) -> String {
+    format!(
         "Tu es développeur dans une équipe logicielle autonome. Tu reçois un ticket et le contenu \
 du dépôt. Tu proposes les modifications de fichiers qui réalisent le ticket, et rien d'autre.
 
@@ -546,17 +560,7 @@ Règles :
 - Modifie le moins de fichiers possible, au plus {max_files}, et garde-les courts.
 - N'écris jamais deux fois la même ligne de suite ; arrête-toi dès que le ticket est réalisé.
 - Respecte le style et l'organisation du code existant."
-    );
-    if is_godot {
-        s.push_str(
-            "
-- C'est un projet Godot 4 : écris du GDScript pour Godot 4 uniquement. Pas de syntaxe Godot 3 : \
-utilise @export, @onready, signal.emit(), await, super(), les types statiques \
-(var vitesse: float = 200.0, func _ready() -> void), CharacterBody2D avec velocity et move_and_slide() sans argument. Un fichier .gd est une classe : \
-déclare son nom avec « class_name Nom » en tête du fichier.",
-        );
-    }
-    s
+    )
 }
 
 fn ticket_prompt(ticket: &Ticket, repo: &RepoRef, branch: &str, context: &str) -> String {

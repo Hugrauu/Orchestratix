@@ -17,14 +17,16 @@
 //! Pour garder un regard indépendant, le relecteur travaille à température
 //! nulle et peut utiliser un autre modèle que le développeur.
 
-use orchestratix_core::{ChatMessage, Engine, Ticket, TicketId, TicketStatus};
+use orchestratix_core::{
+    ChatMessage, Engine, Role, SkillSet, Ticket, TicketId, TicketStatus, project_kinds,
+};
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef, ReviewEvent, ReviewPosted};
 use orchestratix_scheduler::GpuQueue;
 use orchestratix_store::{Store, StoreError};
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::llm;
+use crate::{llm, skills};
 
 /// Réglages de l'agent relecteur.
 #[derive(Debug, Clone)]
@@ -41,6 +43,8 @@ pub struct ReviewerConfig {
     pub max_diff_chars: usize,
     /// Nombre d'essais si la réponse du modèle est invalide.
     pub attempts: u32,
+    /// Compétences de l'équipe (celles du relecteur sont ajoutées au prompt).
+    pub skills: SkillSet,
 }
 
 impl Default for ReviewerConfig {
@@ -52,6 +56,7 @@ impl Default for ReviewerConfig {
             temperature: 0.0,
             max_diff_chars: 40_000,
             attempts: 2,
+            skills: SkillSet::default(),
         }
     }
 }
@@ -241,10 +246,19 @@ async fn review<E: Engine>(
         diff.push_str("\n[… diff tronqué : trop long pour être relu en entier]\n");
     }
     let tree = forge.tree(repo, &pr.head_sha).await?;
-    let is_godot = tree.iter().any(|f| f.path.ends_with("project.godot"));
+    let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
+    let system = skills::system_with_skills(
+        store,
+        ticket.id,
+        &config.skills,
+        Role::Reviewer,
+        &kinds,
+        &skills::ticket_text(ticket),
+        system_prompt(),
+    )?;
 
     let messages = vec![
-        ChatMessage::system(system_prompt(is_godot)),
+        ChatMessage::system(system),
         ChatMessage::user(review_prompt(
             ticket,
             number,
@@ -315,8 +329,8 @@ fn format_problems(problems: &[String]) -> String {
         .join("\n")
 }
 
-fn system_prompt(is_godot: bool) -> String {
-    let mut s = String::from(
+fn system_prompt() -> String {
+    String::from(
         "Tu es relecteur de code dans une équipe logicielle autonome. Tu relis une pull request \
 écrite par un collègue développeur et tu décides si elle peut avancer vers les tests.
 
@@ -331,18 +345,7 @@ de syntaxe, du code qui ne peut pas fonctionner, ou un fichier modifié sans rap
 - Avec \"request_changes\", problems liste chaque problème en une phrase concrète qui dit quoi \
 corriger et dans quel fichier. Avec \"approve\", problems peut contenir des remarques non bloquantes.
 - summary : une à deux phrases en français.",
-    );
-    if is_godot {
-        s.push_str(
-            "
-- C'est un projet Godot 4 : signale comme bloquante toute syntaxe Godot 3 (export sans @, \
-onready sans @, yield, emit_signal avec chaîne, move_and_slide avec arguments, KinematicBody2D).
-- En GDScript, un fichier .gd EST une classe : « class_name Nom » en tête du fichier suffit à \
-la déclarer, et ses fonctions sont les méthodes de cette classe. Ne demande pas de « class Nom: » \
-en plus.",
-        );
-    }
-    s
+    )
 }
 
 fn review_prompt(ticket: &Ticket, number: u64, diff: &str, ci_green: bool) -> String {
@@ -712,6 +715,23 @@ mod tests {
         );
         // Le relecteur relit à température nulle.
         assert_eq!(seen[1].temperature, Some(0.0));
+        // Projet Godot : le développeur et le relecteur reçoivent la
+        // compétence Godot 4, notée dans le journal.
+        for i in [0, 1] {
+            let system = &seen[i].messages[0].content;
+            assert!(system.contains("## godot4-gdscript"), "{system}");
+            assert!(system.contains("KinematicBody2D"), "{system}");
+        }
+        let notes: Vec<_> = store
+            .events(id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.note)
+            .collect();
+        for role in ["Développeur", "Relecteur"] {
+            let note = format!("Compétences ({role}) : godot4-gdscript");
+            assert!(notes.contains(&note), "{notes:?}");
+        }
 
         let t = store.ticket(id).unwrap();
         assert_eq!(t.status(), TicketStatus::InReview);
