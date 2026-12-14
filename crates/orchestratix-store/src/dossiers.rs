@@ -312,6 +312,7 @@ mod tests {
                 .execute_batch(&format!(
                     "DROP TABLE dossiers;
                      ALTER TABLE tickets DROP COLUMN game;
+                     ALTER TABLE questions DROP COLUMN issue;
                      CREATE TABLE architectures (
                         objective_id INTEGER PRIMARY KEY REFERENCES tickets(id),
                         repository TEXT NOT NULL, status TEXT NOT NULL,

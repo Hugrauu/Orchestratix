@@ -261,20 +261,13 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Liste les questions des agents (chef de projet, architecte) qui
-    /// attendent votre réponse.
+    /// Liste les questions des agents qui attendent votre réponse. Chacune
+    /// est un ticket Forgejo assigné à vous (étiquette « question ») : vous y
+    /// répondez en commentaire.
     Questions {
         /// Affiche aussi les questions déjà répondues.
         #[arg(long)]
         toutes: bool,
-    },
-    /// Répond à une question du chef de projet (vous pouvez aussi répondre
-    /// en commentaire du ticket Forgejo de l'objectif : « Q-3 : réponse »).
-    Repondre {
-        /// Question (Q-3 ou 3).
-        question: orchestratix_store::QuestionId,
-        /// Votre réponse.
-        reponse: String,
     },
     /// Fait reprendre un ticket bloqué par le chef de projet (relance ou
     /// redécoupage).
@@ -1109,24 +1102,6 @@ fn dispatch(cli: Cli) -> Result {
         Command::Questions { toutes } => {
             open_store(cli.base).and_then(|store| questions(&store, toutes))
         }
-        Command::Repondre { question, reponse } => open_store(cli.base).and_then(|mut store| {
-            let q = orchestratix_agents::questions::answer(&mut store, question, &reponse)?;
-            println!("Réponse à {} enregistrée.", q.id);
-            let open = store
-                .questions(Some(q.ticket))?
-                .iter()
-                .filter(|q| q.answer.is_none())
-                .count();
-            if open == 0 {
-                println!(
-                    "Toutes les questions de l'objectif {} ont leur réponse : « orchestratix equipe » relance l'agent qui les a posées.",
-                    q.ticket
-                );
-            } else {
-                println!("Encore {open} question(s) sans réponse (orchestratix questions).");
-            }
-            Ok(())
-        }),
         Command::Matrice { depot } => {
             open_store(cli.base).and_then(|store| exigences::matrix(&store, &depot))
         }
@@ -3389,6 +3364,12 @@ async fn create_repository(
     if let Err(e) = client.enable_actions(&repo).await {
         eprintln!("Attention : CI non activée ({e}) : Paramètres du dépôt › Actions.");
     }
+    // Étiquettes d'Orchestratix dès la création, dont « question » : les
+    // questions des agents y deviennent des tickets assignés à Hugo, le
+    // propriétaire du dépôt.
+    if let Err(e) = orchestratix_agents::sync::ensure_labels(&client, &repo).await {
+        eprintln!("Attention : étiquettes non créées ({e}) : la synchronisation réessaiera.");
+    }
     for account in AGENT_ACCOUNTS {
         if let Err(e) = client.add_collaborator(&repo, account).await {
             eprintln!("Attention : le compte {account} n'a pas pu être ajouté au dépôt ({e}).");
@@ -3565,11 +3546,10 @@ async fn design<E: orchestratix_core::Engine>(
                 questions.len()
             );
             for q in &questions {
-                println!("  {} {}", q.id, q.text);
+                println!("  - {}", q.text);
             }
-            println!(
-                "Répondez avec « orchestratix repondre Q-… \"réponse\" », sur la page web ou en commentaire du ticket Forgejo (« Q-… : réponse »)."
-            );
+            synchronize(&crew.forge.manager, store, &[], false).await;
+            println!("{ANSWER_HELP}");
             return Ok(());
         }
         DesignOutcome::Proposed(d) => d,
@@ -3744,11 +3724,9 @@ async fn frame<E: orchestratix_core::Engine>(
     match &out {
         FramingOutcome::Asked(questions) => {
             for q in questions {
-                println!("  {} {}", q.id, q.text);
+                println!("  - {}", q.text);
             }
-            println!(
-                "Répondez avec « orchestratix repondre Q-… \"réponse\" » ou en commentaire du ticket Forgejo (« Q-… : réponse »)."
-            );
+            println!("{ANSWER_HELP}");
         }
         FramingOutcome::Written(ids) | FramingOutcome::Rewritten(ids) => {
             for r in ids {
@@ -3805,7 +3783,7 @@ fn questions(store: &Store, all: bool) -> Result {
         }
         println!(
             "  {} ({}) {}",
-            q.id,
+            q.reference(),
             q.asked_by.title().to_lowercase(),
             q.text
         );
@@ -3814,10 +3792,15 @@ fn questions(store: &Store, all: bool) -> Result {
         }
     }
     if !all {
-        println!("\nRépondez avec : orchestratix repondre Q-… \"votre réponse\"");
+        println!("\n{ANSWER_HELP}");
     }
     Ok(())
 }
+
+/// Où répondre aux questions des agents.
+const ANSWER_HELP: &str = "Chaque question est un ticket Forgejo qui vous est assigné (étiquette « question ») : \
+répondez-y en commentaire, la réponse est transmise à l'agent à la prochaine synchronisation. \
+L'équipe continue le reste en attendant.";
 
 /// Chef testeur : plan de vérification d'un objectif.
 async fn plan_verification<E: orchestratix_core::Engine>(
