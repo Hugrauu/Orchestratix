@@ -63,9 +63,12 @@ pub struct Config {
 }
 
 struct Shared {
-    /// Adresse d'écoute de la page (celle du PC dans le VPN, en général).
-    address: SocketAddr,
     token: String,
+    /// Client HTTP vers Forgejo (sans suivre les redirections : le
+    /// navigateur les suit lui-même).
+    forgejo_http: reqwest::Client,
+    /// Adresse de Forgejo imposée (tests) ; sinon celle des réglages.
+    forgejo_url: Option<String>,
     base: PathBuf,
     launcher: Launcher,
     updater: Option<Updater>,
@@ -83,7 +86,8 @@ pub async fn serve(config: Config) {
     // Le disque surveillé est celui de la base.
     let disk = config.base.parent().unwrap_or(&config.base).to_path_buf();
     let app = router(Arc::new(Shared {
-        address,
+        forgejo_http: forgejo_client(),
+        forgejo_url: None,
         token: config.token,
         base: config.base,
         launcher: config.launcher,
@@ -105,6 +109,16 @@ pub async fn serve(config: Config) {
     if let Err(e) = axum::serve(listener, app).await {
         warn!("page web arrêtée : {e}");
     }
+}
+
+fn forgejo_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        // Forgejo est sur la machine : jamais par un proxy.
+        .no_proxy()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .expect("client HTTP")
 }
 
 fn router(state: AppState) -> Router {
@@ -156,7 +170,129 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/entrer", get(enter).post(enter_form))
         .merge(private)
+        // Tout le reste est à Forgejo, derrière le même jeton.
+        .fallback(forgejo)
         .with_state(state)
+}
+
+// ------------------------------------------------------------------ Forgejo
+
+/// Taille maximale d'une requête envoyée à Forgejo (fichier déposé…).
+const FORGEJO_BODY_LIMIT: usize = 64 << 20;
+
+/// En-têtes propres à une connexion, à ne pas faire suivre. `Host` suit,
+/// comme derrière tout proxy : Forgejo compare l'origine d'un formulaire
+/// à l'hôte demandé.
+fn hop_by_hop(name: &header::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "proxy-connection"
+            | "content-length"
+    )
+}
+
+/// Même règle que [`same_origin`], sauf `Origin: null` : les pages de
+/// Forgejo demandent `no-referrer`, et le navigateur envoie alors cette
+/// origine vide avec chaque formulaire. Un autre site reste écarté par le
+/// cookie `SameSite=Lax` (absent d'un POST venu d'ailleurs), par
+/// `Sec-Fetch-Site` et par le jeton anti-CSRF de Forgejo.
+fn forgejo_same_origin(headers: &HeaderMap) -> bool {
+    let cross_site = headers
+        .get("sec-fetch-site")
+        .is_some_and(|v| v.as_bytes() == b"cross-site");
+    let null_origin = headers
+        .get(header::ORIGIN)
+        .is_some_and(|v| v.as_bytes() == b"null");
+    !cross_site && (null_origin || same_origin(headers))
+}
+
+/// Forgejo à travers la page : toute adresse qui n'est pas une page
+/// d'Orchestratix (`/hugo/casse-briques`, `/user/login`, `/assets/…`) est
+/// passée à Forgejo (`ORCHESTRATIX_FORGEJO_URL`), avec les mêmes règles
+/// d'accès que la page (jeton, même origine). Ainsi le téléphone ouvre
+/// Forgejo par le VPN sans autre port ouvert, et Forgejo garde son adresse
+/// locale (la CI ne dépend pas du VPN).
+async fn forgejo(State(state): State<AppState>, request: Request) -> Response {
+    let headers = request.headers();
+    if !cookie_token(headers).is_some_and(|t| same_secret(t, &state.token)) {
+        return (StatusCode::UNAUTHORIZED, Html(login_page(None))).into_response();
+    }
+    if request.method() != axum::http::Method::GET
+        && request.method() != axum::http::Method::HEAD
+        && !forgejo_same_origin(headers)
+    {
+        return (StatusCode::FORBIDDEN, "requête venue d'un autre site").into_response();
+    }
+    let base = state
+        .forgejo_url
+        .clone()
+        .or_else(|| state.launcher().setting("ORCHESTRATIX_FORGEJO_URL"))
+        .unwrap_or_else(|| orchestratix_forgejo::DEFAULT_URL.into());
+    let base = base.trim_end_matches('/').to_string();
+    let target = format!(
+        "{base}{}",
+        request.uri().path_and_query().map_or("/", |p| p.as_str())
+    );
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, FORGEJO_BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "envoi trop gros").into_response(),
+    };
+    let mut ask = state.forgejo_http.request(parts.method, &target).body(body);
+    for (name, value) in &parts.headers {
+        if !hop_by_hop(name) {
+            ask = ask.header(name, value);
+        }
+    }
+    let answer = match ask.send().await {
+        Ok(a) => a,
+        Err(e) => {
+            warn!("Forgejo injoignable ({base}) : {e}");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Html(page(
+                    "Forgejo",
+                    &format!(
+                        "{}<main><p class=\"ko\">Forgejo ne répond pas ({}). Est-il démarré \
+                         sur le PC ?</p></main>",
+                        nav(None, 0),
+                        escape(&base)
+                    ),
+                    None,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut response = Response::builder().status(answer.status().as_u16());
+    for (name, value) in answer.headers() {
+        if hop_by_hop(name) {
+            continue;
+        }
+        // Forgejo renvoie vers son adresse locale (ROOT_URL) : on garde le
+        // chemin, le navigateur reste sur la page.
+        if name == header::LOCATION
+            && let Ok(location) = value.to_str()
+            && let Some(path) = location.strip_prefix(&base)
+        {
+            let path = if path.is_empty() { "/" } else { path };
+            if let Ok(v) = HeaderValue::from_str(path) {
+                response = response.header(name, v);
+                continue;
+            }
+        }
+        response = response.header(name, value);
+    }
+    let bytes = answer.bytes().await.unwrap_or_default();
+    response
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
 // ------------------------------------------------------------------ Accès
@@ -329,8 +465,6 @@ struct Board {
     metrics: Metrics,
     machine: MachineStats,
     repository: Option<String>,
-    /// Adresse de Forgejo vue du navigateur, sans « / » final.
-    forgejo: String,
     runs: Vec<(u64, String, Option<bool>)>,
     update: Option<(Progress, String)>,
     /// Lu seulement pour l'onglet des modèles.
@@ -347,24 +481,6 @@ struct ProjectView {
     open: usize,
     /// Tickets terminés.
     done: usize,
-}
-
-/// Port de Forgejo, relayé dans le VPN par `orchestratix-forgejo-vpn.socket`.
-const FORGEJO_PORT: u16 = 3000;
-
-/// Adresse de Forgejo pour le navigateur qui ouvre la page : dans le VPN,
-/// la même adresse que la page (le relais écoute à côté) ; en local,
-/// celle des réglages.
-fn forgejo_link(page: SocketAddr, setting: Option<String>) -> String {
-    let ip = page.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
-        setting
-            .unwrap_or_else(|| orchestratix_forgejo::DEFAULT_URL.into())
-            .trim_end_matches('/')
-            .to_string()
-    } else {
-        format!("http://{}", SocketAddr::new(ip, FORGEJO_PORT))
-    }
 }
 
 /// Lit les projets dans Forgejo (5 secondes au plus) et compte leurs
@@ -496,10 +612,6 @@ fn load_board(state: &Shared) -> Result<Board, String> {
         metrics,
         machine,
         repository,
-        forgejo: forgejo_link(
-            state.address,
-            state.launcher().setting("ORCHESTRATIX_FORGEJO_URL"),
-        ),
         runs,
         update: state.updater.as_ref().map(|u| (u.progress(), u.log_text())),
         models: None,
@@ -1085,9 +1197,8 @@ fn current_project(b: &mut String, board: &Board) {
             let _ = write!(
                 b,
                 "<p class=\"project\">Projet en cours : <a href=\"/projets\">{}</a> · \
-                 <a href=\"{}/{}\" target=\"_blank\">dans Forgejo</a></p>",
+                 <a href=\"/{}\" target=\"_blank\">dans Forgejo</a></p>",
                 escape(r),
-                escape(&board.forgejo),
                 escape(r)
             );
         }
@@ -1137,9 +1248,8 @@ fn projects_tab(b: &mut String, board: &Board) {
         let name = escape(&p.project.full_name);
         let _ = write!(
             b,
-            "<h2>En cours</h2><section><strong><a href=\"{}/{name}\" target=\"_blank\">\
+            "<h2>En cours</h2><section><strong><a href=\"/{name}\" target=\"_blank\">\
              {name}</a></strong>{}<br><span class=\"muted\">{}</span></section>",
-            escape(&board.forgejo),
             description(p),
             counts(p)
         );
@@ -1154,7 +1264,7 @@ fn projects_tab(b: &mut String, board: &Board) {
             let name = escape(&p.project.full_name);
             let _ = write!(
                 b,
-                "<div class=\"q\"><strong><a href=\"{}/{name}\" target=\"_blank\">{name}</a>\
+                "<div class=\"q\"><strong><a href=\"/{name}\" target=\"_blank\">{name}</a>\
                  </strong>{}\
                  <br><span class=\"muted\">{}</span><div class=\"row\">\
                  <form method=\"post\" action=\"/projets\">\
@@ -1162,7 +1272,6 @@ fn projects_tab(b: &mut String, board: &Board) {
                  <button name=\"action\" value=\"choisir\">Travailler sur ce projet</button>\
                  </form><a href=\"/projets/retirer?nom={}\">Archiver ou supprimer…</a>\
                  </div></div>",
-                escape(&board.forgejo),
                 description(p),
                 counts(p),
                 url_encode(&p.project.full_name)
@@ -1798,7 +1907,8 @@ mod tests {
         Store::open(&base).unwrap();
         // « echo » tient lieu du programme orchestratix : il répète la commande.
         Arc::new(Shared {
-            address: "127.0.0.1:7878".parse().unwrap(),
+            forgejo_http: forgejo_client(),
+            forgejo_url: None,
             token: "secret".into(),
             base,
             launcher: Launcher::new("echo".into(), None),
@@ -2106,7 +2216,6 @@ mod tests {
             metrics: Metrics::default(),
             machine: MachineStats::default(),
             repository: None,
-            forgejo: "http://10.66.0.1:3000".into(),
             runs: Vec::new(),
             update,
             models: None,
@@ -2194,9 +2303,9 @@ mod tests {
         let html = render_tab(Tab::Projects, &b);
         // Le projet en cours, partout dans le bandeau et en tête de l'onglet.
         assert!(html.contains("Projet en cours : <a href=\"/projets\">hugo/cb</a>"));
-        // Forgejo, ouvert à travers le VPN.
-        assert!(html.contains("href=\"http://10.66.0.1:3000/hugo/cb\""));
-        assert!(html.contains("href=\"http://10.66.0.1:3000/hugo/jeu\""));
+        // Forgejo, servi par la page elle-même.
+        assert!(html.contains("href=\"/hugo/cb\""));
+        assert!(html.contains("href=\"/hugo/jeu\""));
         assert!(html.contains("Description de hugo/cb") && html.contains("2 ticket(s) ouvert(s)"));
         // Changer de projet : un bouton par autre projet actif.
         assert_eq!(html.matches("value=\"choisir\"").count(), 1);
@@ -2339,23 +2448,91 @@ mod tests {
         assert!(html.contains("0.40.21"));
     }
 
-    #[test]
-    fn forgejo_is_opened_at_the_address_of_the_page() {
-        let at = |a: &str| a.parse::<SocketAddr>().unwrap();
-        // Page dans le VPN : Forgejo aussi, par son relais.
-        assert_eq!(
-            forgejo_link(at("10.66.0.1:7878"), None),
-            "http://10.66.0.1:3000"
+    #[tokio::test]
+    async fn forgejo_is_served_through_the_page_behind_the_token() {
+        use wiremock::matchers::{body_string, header as has_header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let forgejo = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/hugo/cb"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<h1>hugo/cb</h1>"))
+            .mount(&forgejo)
+            .await;
+        // Forgejo renvoie vers son ROOT_URL : la page le rend relatif.
+        Mock::given(method("GET"))
+            .and(path("/user/settings"))
+            .respond_with(
+                ResponseTemplate::new(303)
+                    .insert_header("Location", format!("{}/user/login", forgejo.uri()).as_str())
+                    .insert_header("Set-Cookie", "i_like_gitea=abc; Path=/"),
+            )
+            .mount(&forgejo)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/user/login"))
+            .and(body_string("user_name=hugo"))
+            .and(has_header(
+                "content-type",
+                "application/x-www-form-urlencoded",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string("connecté"))
+            .expect(1)
+            .mount(&forgejo)
+            .await;
+        let dir = temp_dir();
+        let mut shared = Arc::into_inner(state(&dir)).unwrap();
+        shared.forgejo_url = Some(forgejo.uri());
+        let app = router(Arc::new(shared));
+
+        let r = app
+            .clone()
+            .oneshot(request("GET", "/hugo/cb", true, ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(text(r).await, "<h1>hugo/cb</h1>");
+
+        let r = app
+            .clone()
+            .oneshot(request("GET", "/user/settings", true, ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()[header::LOCATION], "/user/login");
+        assert_eq!(r.headers()[header::SET_COOKIE], "i_like_gitea=abc; Path=/");
+
+        // Sans le jeton de la page, Forgejo n'est pas joignable.
+        let r = app
+            .clone()
+            .oneshot(request("GET", "/hugo/cb", false, ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // Un autre site ne peut rien envoyer à Forgejo à la place d'Hugo.
+        let mut pirate = request("POST", "/user/login", true, "user_name=hugo");
+        pirate.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://pirate.example"),
         );
-        // Page locale : l'adresse de Forgejo des réglages.
-        assert_eq!(
-            forgejo_link(at("127.0.0.1:7878"), Some("http://127.0.0.1:3000/".into())),
-            "http://127.0.0.1:3000"
-        );
-        assert_eq!(
-            forgejo_link(at("127.0.0.1:7878"), None),
-            orchestratix_forgejo::DEFAULT_URL.trim_end_matches('/')
-        );
+        let r = app.clone().oneshot(pirate).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let mut pirate = request("POST", "/user/login", true, "user_name=hugo");
+        pirate
+            .headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_static("null"));
+        pirate
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let r = app.clone().oneshot(pirate).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // Les pages de Forgejo sont en « no-referrer » : origine « null ».
+        let mut post = request("POST", "/user/login", true, "user_name=hugo");
+        post.headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_static("null"));
+        post.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        let r = app.oneshot(post).await.unwrap();
+        assert_eq!(text(r).await, "connecté");
     }
 
     #[test]
