@@ -287,9 +287,12 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
         store,
         ticket.id,
         &config.skills,
-        Role::Developer,
-        &kinds,
-        &skills::ticket_text(ticket),
+        skills::Usage {
+            role: Role::Developer,
+            step: "code",
+            kinds: &kinds,
+            text: &skills::ticket_text(ticket),
+        },
         system_prompt(config.max_files),
     )?;
 

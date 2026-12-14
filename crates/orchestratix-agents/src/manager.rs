@@ -321,9 +321,12 @@ async fn plan<E: Engine>(
         store,
         goal.id,
         &config.skills,
-        Role::ProjectManager,
-        &kinds,
-        &skills::ticket_text(goal),
+        skills::Usage {
+            role: Role::ProjectManager,
+            step: "plan",
+            kinds: &kinds,
+            text: &skills::ticket_text(goal),
+        },
         plan_system_prompt(max),
     )?;
     let answer = llm::ask(
@@ -485,6 +488,19 @@ Le travail demandé doit être nettement plus petit : moins de fichiers, des fic
         prompt.push_str(&format!("- {}\n", f.path));
     }
 
+    let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
+    let system = skills::system_with_skills(
+        store,
+        id,
+        &config.skills,
+        skills::Usage {
+            role: Role::ProjectManager,
+            step: "deblocage",
+            kinds: &kinds,
+            text: &skills::ticket_text(&ticket),
+        },
+        blocked_system_prompt(&allowed),
+    )?;
     let answer = llm::ask(
         queue,
         store,
@@ -498,10 +514,7 @@ Le travail demandé doit être nettement plus petit : moins de fichiers, des fic
             priority: ticket.priority,
             ticket: id,
         },
-        vec![
-            ChatMessage::system(blocked_system_prompt(&allowed)),
-            ChatMessage::user(prompt),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {
             // Le nombre de tickets décide, pas le mot choisi : un petit modèle
             // annonce souvent « split » avec un seul ticket réécrit.
