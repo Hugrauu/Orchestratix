@@ -410,6 +410,25 @@ pub async fn resolve_blocked<E: Engine>(
     let can_split = split_depth(store, &ticket)? < MAX_SPLIT_DEPTH;
     if restarts_since(&events) >= config.max_restarts && !can_split {
         store.add_note(id, FLATTEN_NOTE)?;
+        // Un ticket qui résiste à tout met souvent l'architecture en cause :
+        // le chef de projet en demande la révision (chef de projet et Hugo
+        // la revalident), pendant que le ticket repart de zéro.
+        let facts: Vec<String> = events
+            .iter()
+            .rev()
+            .filter(|e| !e.note.is_empty())
+            .take(3)
+            .map(|e| cut(&e.note, 300))
+            .collect();
+        crate::architect::request_revision(
+            store,
+            id,
+            &format!(
+                "ticket {id} « {} » bloqué malgré les relances et redécoupages. Derniers faits : {}",
+                ticket.title,
+                facts.join(" / ")
+            ),
+        )?;
         events = store.events(id)?;
     }
     let restarts = restarts_since(&events);
@@ -1882,6 +1901,42 @@ mod tests {
                 .iter()
                 .any(|e| e.note == FLATTEN_NOTE)
         );
+    }
+
+    #[tokio::test]
+    async fn flattening_requests_an_architecture_revision() {
+        use orchestratix_store::{ArchitectureStatus, Framing};
+        let forge = forge_mock().await;
+        let client = ForgejoClient::new(&forge.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let goal =
+            create_goal(&mut store, "Un casse-briques", "hugo/cb", Priority::Normal).unwrap();
+        store.set_framing(goal, Framing::Written).unwrap();
+        store
+            .propose_architecture(goal, "hugo/cb", "# Architecture", None)
+            .unwrap();
+        store
+            .set_architecture_status(goal, ArchitectureStatus::Approved, None)
+            .unwrap();
+        let id = exhausted_task(&mut store, 2);
+        // Le plus ancien ancêtre de la tâche dépend de l'objectif.
+        let mut root = store.ticket(id).unwrap();
+        while let Some(p) = root.parent {
+            root = store.ticket(p).unwrap();
+        }
+        root.parent = Some(goal);
+        store.update(&root).unwrap();
+        let retry =
+            json!({"decision": "retry", "reason": "Plus clair", "tickets": [task("Petit")]})
+                .to_string();
+        with_queue(&[&retry], async |q| {
+            resolve_blocked(q, &client, &mut store, id, &cfg()).await
+        })
+        .await
+        .unwrap();
+        let a = store.architecture(goal).unwrap().unwrap();
+        assert_eq!(a.status, ArchitectureStatus::ToWrite);
+        assert!(a.note.contains(&format!("ticket {id}")), "{}", a.note);
     }
 
     #[tokio::test]
