@@ -219,6 +219,7 @@ mod tests {
                     priority: Priority::Normal,
                     ticket: t.id,
                     role: Some(Role::Reviewer),
+                    web: None,
                 },
                 vec![ChatMessage::system("Tu relis."), ChatMessage::user("PR")],
                 |_| Ok::<(), String>(()),

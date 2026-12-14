@@ -13,6 +13,9 @@ use std::sync::OnceLock;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use orchestratix_agents::web::{
+    TOOLS_DISABLED_FILE, WebAccess, WebClient, WebTool as Tool, edit_tools_file,
+};
 use orchestratix_agents::{
     DeveloperConfig, ManagerConfig, Resolution, ReviewerConfig, TestVerdict, TesterConfig, Verdict,
 };
@@ -85,6 +88,25 @@ enum Command {
         /// Affiche les consignes de cette compétence.
         #[arg(long)]
         voir: Option<String>,
+    },
+    /// Outils web des postes (recherche_web, lire_page) : lecture seule,
+    /// pour se documenter. Sans option : état par poste.
+    Outils {
+        /// Poste (chef-de-projet, developpeur…) ou « tous ».
+        #[arg(long)]
+        poste: Option<String>,
+        /// Rouvre cet outil pour le poste (--poste obligatoire).
+        #[arg(long, requires = "poste", conflicts_with = "desactiver")]
+        activer: Option<String>,
+        /// Coupe cet outil pour le poste (--poste obligatoire).
+        #[arg(long, requires = "poste")]
+        desactiver: Option<String>,
+        /// Fait une recherche d'essai, comme un agent (vérifie SearXNG).
+        #[arg(long, conflicts_with_all = ["activer", "desactiver"])]
+        essai: Option<String>,
+        /// Adresse du SearXNG local (vide ou « non » : web coupé).
+        #[arg(long, env = "ORCHESTRATIX_RECHERCHE_WEB")]
+        recherche_web: Option<String>,
     },
     /// Liste les modèles installés dans Ollama et ceux chargés en mémoire.
     Modeles,
@@ -566,14 +588,23 @@ struct TeamArgs {
     /// Fenêtre de contexte, en tokens.
     #[arg(long, default_value_t = 16_384)]
     contexte: u32,
+    /// Adresse du SearXNG local pour la recherche web des agents (lecture
+    /// seule) ; vide ou « non » : web coupé.
+    #[arg(long, env = "ORCHESTRATIX_RECHERCHE_WEB")]
+    recherche_web: Option<String>,
 }
 
 impl TeamArgs {
+    fn web(&self) -> WebAccess {
+        web_access(self.recherche_web.as_deref())
+    }
+
     fn developer(&self) -> DeveloperConfig {
         DeveloperConfig {
             model: self.modele.clone(),
             context_tokens: self.contexte,
             skills: skill_set(),
+            web: self.web(),
             ..Default::default()
         }
     }
@@ -586,6 +617,7 @@ impl TeamArgs {
                 .unwrap_or_else(|| self.modele.clone()),
             context_tokens: self.contexte,
             skills: skill_set(),
+            web: self.web(),
             ..Default::default()
         }
     }
@@ -598,6 +630,7 @@ impl TeamArgs {
                 .unwrap_or_else(|| self.modele.clone()),
             context_tokens: self.contexte,
             skills: skill_set(),
+            web: self.web(),
             ..Default::default()
         }
     }
@@ -661,6 +694,7 @@ impl TeamArgs {
                 .unwrap_or_else(|| self.modele.clone()),
             context_tokens: self.contexte,
             skills: skill_set(),
+            web: self.web(),
             ..Default::default()
         }
     }
@@ -1021,6 +1055,18 @@ fn dispatch(cli: Cli) -> Result {
             (_, _, Some(name)) => show_skill(&name),
             _ => competences(poste.as_deref()),
         },
+        Command::Outils {
+            poste,
+            activer,
+            desactiver,
+            essai,
+            recherche_web,
+        } => match (activer, desactiver, essai) {
+            (Some(tool), _, _) => toggle_tool(poste.as_deref().unwrap_or("tous"), &tool, false),
+            (_, Some(tool), _) => toggle_tool(poste.as_deref().unwrap_or("tous"), &tool, true),
+            (_, _, Some(query)) => runtime().block_on(try_search(recherche_web.as_deref(), &query)),
+            _ => outils(recherche_web.as_deref(), poste.as_deref()),
+        },
         Command::Modeles => runtime().block_on(modeles(&cli.ollama)),
         Command::Demander {
             modele,
@@ -1359,6 +1405,110 @@ fn postes(minimal: bool) {
             println!("  {:<20} {} ({veto})", role.title(), role.summary());
         }
     }
+}
+
+/// Recherche web des agents : le SearXNG de `url`, ou rien si l'adresse
+/// est vide ou « non ».
+fn web_access(url: Option<&str>) -> WebAccess {
+    let url = url.map(str::trim).unwrap_or_default();
+    if url.is_empty() || url.eq_ignore_ascii_case("non") {
+        return WebAccess::default();
+    }
+    let file = settings_file()
+        .ok()
+        .map(|f| f.with_file_name(TOOLS_DISABLED_FILE));
+    WebAccess::new(WebClient::new(url), file)
+}
+
+fn role_or_all(poste: &str) -> std::result::Result<Option<Role>, String> {
+    match poste {
+        "tous" => Ok(None),
+        key => Role::from_key(key).map(Some).ok_or_else(|| {
+            let known: Vec<&str> = Role::ALL.iter().map(|r| r.key()).collect();
+            format!(
+                "poste inconnu « {key} » (postes : tous, {})",
+                known.join(", ")
+            )
+        }),
+    }
+}
+
+/// État des outils web par poste.
+fn outils(url: Option<&str>, poste: Option<&str>) -> Result {
+    let web = web_access(url);
+    let roles = match poste.map(role_or_all).transpose()? {
+        Some(Some(role)) => vec![role],
+        _ => Role::ALL.to_vec(),
+    };
+    if !web.is_configured() {
+        println!(
+            "Recherche web coupée : ORCHESTRATIX_RECHERCHE_WEB est vide (installer.sh y met l'adresse du SearXNG local)."
+        );
+        return Ok(());
+    }
+    println!(
+        "Recherche web en lecture seule par {} :",
+        url.unwrap_or_default().trim()
+    );
+    for role in roles {
+        let tools: Vec<&str> = web.tools_for(role).iter().map(|t| t.name()).collect();
+        let tools = if tools.is_empty() {
+            "aucun".to_string()
+        } else {
+            tools.join(", ")
+        };
+        println!(
+            "  {:<40} {tools}",
+            format!("{} ({})", role.title(), role.key())
+        );
+    }
+    if let Ok(file) = settings_file() {
+        println!(
+            "\nOutils coupés : {} (« orchestratix outils --poste P --desactiver OUTIL »).",
+            file.with_file_name(TOOLS_DISABLED_FILE).display()
+        );
+    }
+    Ok(())
+}
+
+/// Coupe ou rouvre un outil web pour un poste (« tous » : tous les postes).
+fn toggle_tool(poste: &str, name: &str, disable: bool) -> Result {
+    let role = role_or_all(poste)?;
+    let tool = Tool::from_name(name).ok_or_else(|| {
+        let known: Vec<&str> = Tool::ALL.iter().map(|t| t.name()).collect();
+        format!("outil inconnu « {name} » (outils : {})", known.join(", "))
+    })?;
+    let file = settings_file()?.with_file_name(TOOLS_DISABLED_FILE);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    std::fs::write(&file, edit_tools_file(&text, role, tool, disable))?;
+    let who = role.map_or("tous les postes".to_string(), |r| r.title().to_string());
+    let what = if disable { "coupé" } else { "rouvert" };
+    println!(
+        "Outil {name} {what} pour {who}. Pris en compte au prochain appel d'un agent, même si l'équipe travaille déjà."
+    );
+    Ok(())
+}
+
+/// Recherche d'essai, pour vérifier SearXNG.
+async fn try_search(url: Option<&str>, query: &str) -> Result {
+    let url = url.map(str::trim).unwrap_or_default();
+    if url.is_empty() || url.eq_ignore_ascii_case("non") {
+        return Err("recherche web coupée : ORCHESTRATIX_RECHERCHE_WEB est vide".into());
+    }
+    let call = orchestratix_core::ToolCall {
+        name: Tool::Search.name().into(),
+        arguments: serde_json::json!({ "requete": query }).to_string(),
+    };
+    let outcome = WebClient::new(url).run(&call).await;
+    println!("{}\n\n{}", outcome.note, outcome.for_model);
+    Ok(())
 }
 
 /// Dossier des compétences personnelles de Hugo.

@@ -178,6 +178,7 @@ pub async fn design<E: Engine>(
             priority: objective.priority,
             ticket: id,
             role: None,
+            web: config.web.for_role(Role::GameDesigner),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         parse_game_design,

@@ -9,7 +9,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use orchestratix_core::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason};
+use orchestratix_core::{
+    ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason, ToolCall, ToolSpec,
+};
 use serde::{Deserialize, Serialize};
 
 /// Adresse par défaut du serveur Ollama.
@@ -232,6 +234,7 @@ impl OllamaClient {
 
         let mut buffer = Vec::new();
         let mut content = String::new();
+        let mut tool_calls = Vec::new();
         let mut parts = 0u32;
         let mut thinking_parts = 0u32;
         let mut last_data = Instant::now();
@@ -281,6 +284,10 @@ impl OllamaClient {
                 }
                 if let Some(m) = &part.message {
                     content.push_str(&m.content);
+                    tool_calls.extend(m.tool_calls.iter().map(|c| ToolCall {
+                        name: c.function.name.clone(),
+                        arguments: c.function.arguments.to_string(),
+                    }));
                     if !m.thinking.is_empty() {
                         thinking_parts += 1;
                     }
@@ -306,6 +313,8 @@ impl OllamaClient {
                         message: ChatMessage {
                             role: ChatRole::Assistant,
                             content,
+                            tool_calls,
+                            tool_name: None,
                         },
                         prompt_tokens: 0,
                         completion_tokens: parts,
@@ -351,6 +360,8 @@ impl OllamaClient {
             message: ChatMessage {
                 role: ChatRole::Assistant,
                 content,
+                tool_calls,
+                tool_name: None,
             },
             prompt_tokens: done.prompt_eval_count,
             completion_tokens: done.eval_count,
@@ -390,6 +401,12 @@ impl OllamaClient {
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()
+                .map_err(OllamaError::Schema)?,
+            tools: request
+                .tools
+                .iter()
+                .map(wire::Tool::try_from)
+                .collect::<Result<_, _>>()
                 .map_err(OllamaError::Schema)?,
         };
         self.stream_chat(&request.model, &body).await
@@ -487,6 +504,7 @@ impl Engine for OllamaClient {
             keep_alive: wire::KeepAlive::Seconds(0),
             options: None,
             format: None,
+            tools: Vec::new(),
         };
         self.post_chat(&body).await.map(|_| ())
     }
@@ -518,6 +536,50 @@ mod wire {
         pub options: Option<Options>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub format: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub tools: Vec<Tool>,
+    }
+
+    /// Outil proposé au modèle.
+    #[derive(Serialize)]
+    pub struct Tool {
+        #[serde(rename = "type")]
+        pub kind: &'static str,
+        pub function: Function,
+    }
+
+    #[derive(Serialize)]
+    pub struct Function {
+        pub name: String,
+        pub description: String,
+        pub parameters: serde_json::Value,
+    }
+
+    impl TryFrom<&ToolSpec> for Tool {
+        type Error = serde_json::Error;
+        fn try_from(t: &ToolSpec) -> Result<Self, Self::Error> {
+            Ok(Self {
+                kind: "function",
+                function: Function {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    parameters: serde_json::from_str(&t.parameters)?,
+                },
+            })
+        }
+    }
+
+    /// Appel d'outil, dans un sens ou dans l'autre.
+    #[derive(Serialize, Deserialize)]
+    pub struct Call {
+        pub function: CallFunction,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct CallFunction {
+        pub name: String,
+        #[serde(default)]
+        pub arguments: serde_json::Value,
     }
 
     #[derive(Serialize)]
@@ -541,6 +603,10 @@ mod wire {
     pub struct Message<'a> {
         pub role: &'static str,
         pub content: &'a str,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub tool_calls: Vec<Call>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub tool_name: Option<&'a str>,
     }
 
     impl<'a> From<&'a ChatMessage> for Message<'a> {
@@ -549,10 +615,25 @@ mod wire {
                 ChatRole::System => "system",
                 ChatRole::User => "user",
                 ChatRole::Assistant => "assistant",
+                ChatRole::Tool => "tool",
             };
             Self {
                 role,
                 content: &m.content,
+                tool_calls: m
+                    .tool_calls
+                    .iter()
+                    .map(|c| Call {
+                        function: CallFunction {
+                            name: c.name.clone(),
+                            // Les arguments viennent du modèle lui-même : un
+                            // texte illisible redevient un objet vide.
+                            arguments: serde_json::from_str(&c.arguments)
+                                .unwrap_or_else(|_| serde_json::json!({})),
+                        },
+                    })
+                    .collect(),
+                tool_name: m.tool_name.as_deref(),
             }
         }
     }
@@ -582,6 +663,8 @@ mod wire {
         pub content: String,
         #[serde(default)]
         pub thinking: String,
+        #[serde(default)]
+        pub tool_calls: Vec<Call>,
     }
 
     #[derive(Deserialize)]
@@ -702,6 +785,64 @@ mod tests {
         assert_eq!(resp.prompt_tokens, 12);
         assert_eq!(resp.completion_tokens, 3);
         assert_eq!(resp.duration, Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn tools_are_offered_and_tool_calls_read_back() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(body_partial_json(json!({
+                "messages": [
+                    {"role": "user", "content": "Cherche"},
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"function": {"name": "recherche_web", "arguments": {"requete": "casse-briques"}}}
+                    ]},
+                    {"role": "tool", "content": "1. Breakout", "tool_name": "recherche_web"}
+                ],
+                "tools": [{"type": "function", "function": {
+                    "name": "lire_page",
+                    "description": "Lit une page.",
+                    "parameters": {"type": "object"}
+                }}]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ndjson(&[
+                json!({"message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"index": 0, "name": "lire_page", "arguments": {"adresse": "https://a.fr"}}}
+                ]}, "done": false}),
+                json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop"}),
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = OllamaClient::new(server.uri());
+        let mut asked = ChatMessage::assistant("");
+        asked.tool_calls.push(ToolCall {
+            name: "recherche_web".into(),
+            arguments: r#"{"requete":"casse-briques"}"#.into(),
+        });
+        let mut req = ChatRequest::new(
+            "gemma4:26b",
+            vec![
+                ChatMessage::user("Cherche"),
+                asked,
+                ChatMessage::tool("recherche_web", "1. Breakout"),
+            ],
+        );
+        req.tools.push(ToolSpec {
+            name: "lire_page".into(),
+            description: "Lit une page.".into(),
+            parameters: r#"{"type":"object"}"#.into(),
+        });
+        let resp = client.chat(&req).await.unwrap();
+        assert_eq!(
+            resp.message.tool_calls,
+            vec![ToolCall {
+                name: "lire_page".into(),
+                arguments: r#"{"adresse":"https://a.fr"}"#.into(),
+            }]
+        );
     }
 
     #[tokio::test]

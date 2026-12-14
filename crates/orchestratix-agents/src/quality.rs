@@ -76,6 +76,7 @@ async fn verdict<E: Engine>(
             priority: ticket.priority,
             ticket: ticket.id,
             role: Some(Role::QualityManager),
+            web: config.web.for_role(Role::QualityManager),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {

@@ -20,6 +20,7 @@ orchestratix-store.workspace = true
 orchestratix-forgejo.workspace = true
 orchestratix-agents.workspace = true
 orchestratix-view.workspace = true
+serde_json.workspace = true
 clap.workspace = true
 tokio = { workspace = true, features = ["time"] }
 tracing-subscriber.workspace = true

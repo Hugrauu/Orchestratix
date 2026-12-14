@@ -45,6 +45,9 @@ pub struct ReviewerConfig {
     pub attempts: u32,
     /// Compétences de l'équipe (celles du relecteur sont ajoutées au prompt).
     pub skills: SkillSet,
+    /// Recherche web en lecture seule (coupée si SearXNG n'est pas
+    /// configuré, ou par poste).
+    pub web: crate::web::WebAccess,
 }
 
 impl Default for ReviewerConfig {
@@ -57,6 +60,7 @@ impl Default for ReviewerConfig {
             max_diff_chars: 40_000,
             attempts: 2,
             skills: SkillSet::default(),
+            web: crate::web::WebAccess::default(),
         }
     }
 }
@@ -285,6 +289,7 @@ async fn review<E: Engine>(
             priority: ticket.priority,
             ticket: ticket.id,
             role: Some(Role::Reviewer),
+            web: config.web.for_role(Role::Reviewer),
         },
         messages,
         parse_verdict,
