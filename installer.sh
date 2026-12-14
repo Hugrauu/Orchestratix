@@ -69,10 +69,10 @@ aide() {
 Usage : ./installer.sh [options]
 
   --utilisateur NOM   compte Forgejo administrateur (défaut : $UTILISATEUR)
+  --depot NOM         dépôt de jeu à créer pour les agents (défaut : $DEPOT)
   --modele NOM        modèle Ollama à télécharger et à donner aux agents (sans
                       cette option : celui déjà choisi ; $MODELE n'est téléchargé
                       que si aucun modèle n'est installé)
-  --modele NOM        modèle Ollama à télécharger (défaut : $MODELE)
   --sans-ollama       ne pas installer ni configurer Ollama
   --sans-modele       ne pas télécharger le modèle
   --sans-forgejo      ne pas déployer Forgejo ni l'exécuteur de CI
