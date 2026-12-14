@@ -1,6 +1,10 @@
 //! Architecte logiciel : propose la solution technique d'un objectif cadré,
 //! à partir des exigences et des versions écrites par le chef de projet.
 //!
+//! 0. **Questions** : avant d'écrire, l'architecte peut poser à Hugo autant
+//!    de questions qu'il veut (choix techniques, plateforme, contraintes) ;
+//!    elles s'affichent avec celles du chef de projet et il attend les
+//!    réponses.
 //! 1. **Dossier** : quand le chef de projet a rangé les exigences validées en
 //!    tickets globaux, l'architecte écrit `docs/architecture.md` : vue
 //!    d'ensemble, diagrammes de classes, de séquence et d'état (Mermaid,
@@ -31,7 +35,7 @@ use orchestratix_forgejo::{
     Commit, FileChange, ForgejoClient, ForgejoError, MergeRequest, MergeStyle, RepoRef,
 };
 use orchestratix_scheduler::GpuQueue;
-use orchestratix_store::{Architecture, ArchitectureStatus, Framing, Store, StoreError};
+use orchestratix_store::{Architecture, ArchitectureStatus, Framing, Question, Store, StoreError};
 use serde::Deserialize;
 use tracing::info;
 
@@ -194,8 +198,27 @@ pub fn objectives_to_design(store: &Store) -> Result<Vec<TicketId>, StoreError> 
             None => true,
             Some(a) => a.status == ArchitectureStatus::ToWrite,
         };
-        if todo {
+        // Questions sans réponse : l'architecte attend Hugo.
+        if todo && !has_open_questions(store, t.id)? {
             out.push(t.id);
+        }
+    }
+    Ok(out)
+}
+
+fn has_open_questions(store: &Store, objective: TicketId) -> Result<bool, StoreError> {
+    Ok(store
+        .questions(Some(objective))?
+        .iter()
+        .any(|q| q.answer.is_none()))
+}
+
+/// Objectifs dont l'architecte attend les réponses d'Hugo à ses questions.
+pub fn questions_waiting(store: &Store) -> Result<Vec<TicketId>, StoreError> {
+    let mut out = Vec::new();
+    for a in store.questions(None)? {
+        if a.asked_by == Role::Architect && a.answer.is_none() && !out.contains(&a.ticket) {
+            out.push(a.ticket);
         }
     }
     Ok(out)
@@ -267,15 +290,24 @@ fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError>
     Ok(prompt)
 }
 
-/// L'architecte écrit (ou réécrit) le dossier d'un objectif et le propose en
-/// pull request.
+/// Ce qu'a fait l'architecte.
+#[derive(Debug, Clone)]
+pub enum DesignOutcome {
+    /// Questions posées à Hugo : le dossier attend ses réponses.
+    Asked(Vec<Question>),
+    /// Dossier proposé.
+    Proposed(Architecture),
+}
+
+/// L'architecte pose ses questions à Hugo s'il en a, sinon écrit (ou
+/// réécrit) le dossier d'un objectif et le propose en pull request.
 pub async fn design<E: Engine>(
     queue: &GpuQueue<E>,
     forge: &ForgejoClient,
     store: &mut Store,
     id: TicketId,
     config: &ManagerConfig,
-) -> Result<Architecture, ManagerError> {
+) -> Result<DesignOutcome, ManagerError> {
     if !objectives_to_design(store)?.contains(&id) {
         return Err(ManagerError::NotReady(format!(
             "l'objectif {id} n'attend pas de dossier d'architecture"
@@ -294,6 +326,13 @@ pub async fn design<E: Engine>(
     };
 
     let mut prompt = needs_prompt(store, &objective)?;
+    let questions = store.questions(Some(id))?;
+    if !questions.is_empty() {
+        prompt.push_str(&format!(
+            "\n# Questions déjà posées et réponses d'Hugo\n\n{}",
+            crate::framing::transcript(&questions)
+        ));
+    }
     match &previous {
         Some(a) if !a.content.is_empty() => {
             prompt.push_str(&format!(
@@ -321,9 +360,18 @@ garde ce qui reste valable)\n\n{}\n",
         prompt.push_str(&format!("- {}\n", f.path));
     }
 
+    let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
+    if let Some(asked) = interview(
+        queue, store, &objective, &prompt, &questions, &kinds, config,
+    )
+    .await?
+    {
+        crate::framing::publish_questions(forge, &repo, &objective, Role::Architect, &asked).await;
+        return Ok(DesignOutcome::Asked(asked));
+    }
+
     let reqs: Vec<RequirementId> = baselined(store, id)?.iter().map(|r| r.id).collect();
     info!(objective = %id, repo = %repo, "architecte : dossier d'architecture");
-    let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
     let system = skills::system_with_skills(
         store,
         id,
@@ -401,8 +449,87 @@ garde ce qui reste valable)\n\n{}\n",
             number.map(|n| format!(", PR {n}")).unwrap_or_default()
         ),
     )?;
-    Ok(proposal)
+    Ok(DesignOutcome::Proposed(proposal))
 }
+
+/// Questions de l'architecte à Hugo avant d'écrire, sans limite de nombre
+/// ni de tours. `None` quand il en sait assez.
+async fn interview<E: Engine>(
+    queue: &GpuQueue<E>,
+    store: &mut Store,
+    objective: &Ticket,
+    context: &str,
+    asked: &[Question],
+    kinds: &[&str],
+    config: &ManagerConfig,
+) -> Result<Option<Vec<Question>>, ManagerError> {
+    let allowed: &[&str] = &["ask", "ready"];
+    let system = skills::system_with_skills(
+        store,
+        objective.id,
+        &config.skills,
+        skills::Usage {
+            role: Role::Architect,
+            step: "questions-architecture",
+            kinds,
+            text: &skills::ticket_text(objective),
+        },
+        INTERVIEW_SYSTEM_PROMPT.to_string(),
+    )?;
+    let answer = llm::ask(
+        queue,
+        store,
+        llm::Ask {
+            model: &config.model,
+            temperature: config.temperature,
+            context_tokens: config.context_tokens,
+            max_tokens: config.max_answer_tokens.min(2_048),
+            schema: Some(&crate::framing::questions_schema(allowed)),
+            attempts: config.attempts,
+            priority: objective.priority,
+            ticket: objective.id,
+        },
+        vec![
+            ChatMessage::system(system),
+            ChatMessage::user(context.to_string()),
+        ],
+        |raw| crate::framing::parse_questions(raw, allowed, asked),
+    )
+    .await?;
+    let Some(texts) = answer.value else {
+        return Ok(None);
+    };
+    let round = asked.iter().map(|q| q.round).max().unwrap_or(0) + 1;
+    let questions = store.ask_questions_as(Role::Architect, objective.id, round, &texts)?;
+    store.add_note(
+        objective.id,
+        &format!(
+            "Architecte ({}) : {} question(s) pour Hugo ({})",
+            config.model,
+            questions.len(),
+            questions
+                .iter()
+                .map(|q| q.id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    )?;
+    Ok(Some(questions))
+}
+
+const INTERVIEW_SYSTEM_PROMPT: &str = "Tu es l'architecte logiciel d'une équipe de développement \
+autonome. Avant d'écrire le dossier d'architecture, tu peux poser à Hugo, le directeur, toutes \
+les questions dont tu as besoin : contraintes techniques, plateforme et machine visées, \
+performances attendues, choix à trancher entre deux solutions. Les exigences et les réponses \
+déjà données sont fournies.
+
+Réponds uniquement avec un objet JSON {\"decision\": \"ask\" ou \"ready\", \"reason\": \"…\", \
+\"questions\": [\"…\"]}.
+- \"ask\" : autant de questions courtes qu'il en faut, une idée par question, chacune terminée \
+par « ? », avec la réponse que tu proposes par défaut quand c'est possible.
+- \"ready\" avec une liste vide : tu en sais assez pour écrire le dossier. Ne demande pas ce que \
+les exigences ou les réponses disent déjà.
+- Tout est écrit en français.";
 
 /// Pose le dossier sur la branche de l'architecte. Sans PR ouverte
 /// (première proposition, ou révision après fusion ou refus), la branche
@@ -1033,6 +1160,40 @@ stateDiagram-v2
 | EXG-002 | Raquette |
 ";
 
+    const READY: &str = r#"{"decision": "ready", "reason": "ok", "questions": []}"#;
+
+    #[tokio::test]
+    async fn architect_asks_hugo_first_and_waits_for_answers() {
+        let server = forge().await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, _) = objective(&mut store);
+        let ask = json!({"decision": "ask", "reason": "plateforme",
+            "questions": ["Résolution 1280×720, ça te va ?", "Jouable à la souris ?",
+                          "Sauvegarde du score ?", "Linux seulement ?", "60 images/s ?",
+                          "Sons ?"]})
+        .to_string();
+        let out = with_queue(&[&ask], async |q| {
+            design(q, &client, &mut store, goal, &ManagerConfig::default()).await
+        })
+        .await
+        .unwrap();
+        // Six questions d'un coup : pas de limite.
+        let DesignOutcome::Asked(asked) = out else {
+            panic!("{out:?}")
+        };
+        assert_eq!(asked.len(), 6);
+        assert!(asked.iter().all(|q| q.asked_by == Role::Architect));
+        // Il attend les réponses d'Hugo.
+        assert!(objectives_to_design(&store).unwrap().is_empty());
+        assert_eq!(questions_waiting(&store).unwrap(), [goal]);
+        for q in &asked {
+            store.answer_question(q.id, "oui").unwrap();
+        }
+        assert_eq!(objectives_to_design(&store).unwrap(), [goal]);
+        assert!(questions_waiting(&store).unwrap().is_empty());
+    }
+
     fn reqs() -> Vec<RequirementId> {
         vec!["EXG-001".parse().unwrap(), "EXG-002".parse().unwrap()]
     }
@@ -1168,11 +1329,14 @@ stateDiagram-v2
         let (goal, _) = objective(&mut store);
         // Premier essai sans diagramme d'état, puis le bon dossier.
         let bad = DOSSIER.replace("stateDiagram-v2", "flowchart");
-        let a = with_queue(&[&bad, DOSSIER], async |q| {
+        let out = with_queue(&[READY, &bad, DOSSIER], async |q| {
             design(q, &client, &mut store, goal, &ManagerConfig::default()).await
         })
         .await
         .unwrap();
+        let DesignOutcome::Proposed(a) = out else {
+            panic!("{out:?}")
+        };
         assert_eq!(a.status, ArchitectureStatus::Proposed);
         assert_eq!(a.pull_request, Some(9));
         assert_eq!(a.content, DOSSIER);
@@ -1325,11 +1489,14 @@ stateDiagram-v2
             .set_architecture_status(goal, ArchitectureStatus::Approved, None)
             .unwrap();
         request_revision(&mut store, global, "blocage").unwrap();
-        let a = with_queue(&[DOSSIER], async |q| {
+        let out = with_queue(&[READY, DOSSIER], async |q| {
             design(q, &client, &mut store, goal, &ManagerConfig::default()).await
         })
         .await
         .unwrap();
+        let DesignOutcome::Proposed(a) = out else {
+            panic!("{out:?}")
+        };
         assert_eq!(a.pull_request, Some(12));
         assert_eq!(a.status, ArchitectureStatus::Proposed);
         assert_eq!(a.proposals, 2);

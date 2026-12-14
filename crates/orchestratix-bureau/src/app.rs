@@ -744,7 +744,7 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
         let mut send = false;
         egui::Modal::new(egui::Id::unique("questions")).show(ctx, |ui| {
             ui.set_width(560.0);
-            ui.label(RichText::new("Questions du chef de projet").heading().strong());
+            ui.label(RichText::new("Questions des agents").heading().strong());
             ui.label(
                 RichText::new(
                     "Aussi visibles en commentaire du ticket Forgejo. Une réponse vide reste en attente.",
@@ -762,7 +762,13 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
                     ui.label(RichText::new(format!("Objectif #{goal}")).color(MUTED));
                     for (q, answer) in qs {
                         ui.label(
-                            RichText::new(format!("{} · {}", q.id, q.text)).color(Color32::WHITE),
+                            RichText::new(format!(
+                                "{} · {} · {}",
+                                q.id,
+                                q.asked_by.title().to_lowercase(),
+                                q.text
+                            ))
+                            .color(Color32::WHITE),
                         );
                         ui.add(
                             egui::TextEdit::multiline(answer)

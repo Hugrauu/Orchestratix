@@ -81,6 +81,10 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../../skills/prevision-deploiement.md"),
     ),
     (
+        "questions-architecture.md",
+        include_str!("../../../skills/questions-architecture.md"),
+    ),
+    (
         "questions-au-directeur.md",
         include_str!("../../../skills/questions-au-directeur.md"),
     ),
@@ -120,6 +124,10 @@ pub const STEPS: &[(&str, &str)] = &[
     (
         "architecture",
         "architecte : dossier d'architecture et prévision de déploiement",
+    ),
+    (
+        "questions-architecture",
+        "architecte : questions à Hugo avant le dossier",
     ),
     (
         "revue-architecture",

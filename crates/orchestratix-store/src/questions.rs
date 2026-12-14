@@ -1,12 +1,13 @@
-//! Cadrage d'un objectif : questions du chef de projet au directeur (Hugo)
-//! et leurs réponses.
+//! Questions des agents (chef de projet, architecte) au directeur (Hugo)
+//! sur un objectif, et leurs réponses.
 
 use std::fmt;
 use std::str::FromStr;
 
-use orchestratix_core::TicketId;
+use orchestratix_core::{Role, TicketId};
 use rusqlite::{OptionalExtension, params};
 
+use crate::activity::{parse_role, role_code};
 use crate::{NOW, Result, Store, StoreError};
 
 /// Identifiant d'une question, affiché `Q-3`.
@@ -41,8 +42,10 @@ impl FromStr for QuestionId {
 pub struct Question {
     /// Identifiant.
     pub id: QuestionId,
-    /// Objectif cadré.
+    /// Objectif concerné.
     pub ticket: TicketId,
+    /// Poste de l'agent qui pose la question.
+    pub asked_by: Role,
     /// Tour de questions (1, 2…).
     pub round: u32,
     /// La question.
@@ -113,13 +116,24 @@ impl Store {
         round: u32,
         texts: &[String],
     ) -> Result<Vec<Question>> {
+        self.ask_questions_as(Role::ProjectManager, ticket, round, texts)
+    }
+
+    /// Enregistre des questions posées par un agent d'un poste donné.
+    pub fn ask_questions_as(
+        &mut self,
+        asked_by: Role,
+        ticket: TicketId,
+        round: u32,
+        texts: &[String],
+    ) -> Result<Vec<Question>> {
         self.ticket(ticket)?;
         let tx = self.conn.transaction()?;
         let mut ids = Vec::new();
         for text in texts {
             tx.execute(
-                "INSERT INTO questions (ticket_id, round, text) VALUES (?1, ?2, ?3)",
-                params![ticket.0 as i64, round, text.trim()],
+                "INSERT INTO questions (ticket_id, round, text, asked_by) VALUES (?1, ?2, ?3, ?4)",
+                params![ticket.0 as i64, round, text.trim(), role_code(asked_by)],
             )?;
             ids.push(QuestionId(tx.last_insert_rowid() as u64));
         }
@@ -131,7 +145,7 @@ impl Store {
     pub fn question(&self, id: QuestionId) -> Result<Question> {
         self.conn
             .query_row(
-                "SELECT id, ticket_id, round, text, answer FROM questions WHERE id = ?1",
+                "SELECT id, ticket_id, round, text, answer, asked_by FROM questions WHERE id = ?1",
                 [id.0 as i64],
                 read,
             )
@@ -144,7 +158,7 @@ impl Store {
         Ok(self
             .conn
             .prepare(
-                "SELECT id, ticket_id, round, text, answer FROM questions
+                "SELECT id, ticket_id, round, text, answer, asked_by FROM questions
                  WHERE ?1 IS NULL OR ticket_id = ?1 ORDER BY id",
             )?
             .query_map([ticket.map(|t| t.0 as i64)], read)?
@@ -169,9 +183,12 @@ impl Store {
 }
 
 fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
+    let code: String = r.get(5)?;
     Ok(Question {
         id: QuestionId(r.get::<_, i64>(0)? as u64),
         ticket: TicketId(r.get::<_, i64>(1)? as u64),
+        // Un code inconnu (base plus récente) : la question reste lisible.
+        asked_by: parse_role(&code).unwrap_or(Role::ProjectManager),
         round: r.get(2)?,
         text: r.get(3)?,
         answer: r.get(4)?,
@@ -211,6 +228,11 @@ mod tests {
         assert_eq!(a.answer.as_deref(), Some("3 vies"));
         let all = store.questions(Some(goal.id)).unwrap();
         assert_eq!(all.len(), 2);
+        assert_eq!(all[0].asked_by, Role::ProjectManager);
+        let q = store
+            .ask_questions_as(Role::Architect, goal.id, 1, &["Résolution ?".into()])
+            .unwrap();
+        assert_eq!(store.question(q[0].id).unwrap().asked_by, Role::Architect);
         assert_eq!(all[1].answer, None);
         assert!(store.questions(Some(TicketId(9))).unwrap().is_empty());
         assert!(matches!(
