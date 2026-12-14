@@ -16,6 +16,12 @@
 //!    l'objectif n'est découpé (tâches de dev, plan de vérification) avant.
 //! 4. Le responsable dev et le chef testeur écrivent ensuite leurs tickets à
 //!    partir du dossier validé.
+//! 5. **Révision** : le dossier évolue avec le projet. Quand un ticket reste
+//!    bloqué malgré les relances et redécoupages (remise à plat), ou qu'une
+//!    vérification échoue [`REVISION_AFTER_FAILURES`] fois, le chef de projet
+//!    demande une révision ([`request_revision`]) : l'architecte reprend son
+//!    dossier avec le constat, qui repasse par le chef de projet et Hugo. Le
+//!    travail déjà découpé continue ; les nouveaux découpages attendent.
 
 use orchestratix_core::{
     ChatMessage, Engine, Requirement, RequirementId, RequirementStatus, Role, Ticket, TicketId,
@@ -38,6 +44,10 @@ pub const ARCHITECTURE_PATH: &str = "docs/architecture.md";
 /// Refus du chef de projet après lesquels la proposition suivante passe
 /// directement chez Hugo : rien ne tourne en rond.
 pub const MAX_REFUSALS: u32 = 2;
+
+/// Échecs d'une même vérification après lesquels le chef de projet demande
+/// une révision de l'architecture.
+pub const REVISION_AFTER_FAILURES: usize = 3;
 
 /// Marque des commentaires d'Orchestratix sur la PR d'architecture : les
 /// autres sont ceux d'Hugo.
@@ -76,6 +86,75 @@ fn requires_architecture(store: &Store, objective: &Ticket) -> Result<bool, Stor
     Ok(objective.goal
         && objective.parent.is_none()
         && store.framing(objective.id)? == Framing::Written)
+}
+
+/// Objectif dont l'architecture couvre un ticket : son objectif racine s'il
+/// passe par l'architecte ; pour une anomalie (sans parent), l'objectif cadré
+/// du même dépôt qui porte l'une de ses exigences.
+fn covering_objective(store: &Store, id: TicketId) -> Result<Option<Ticket>, StoreError> {
+    let root = objective_of(store, id)?;
+    if requires_architecture(store, &root)? {
+        return Ok(Some(root));
+    }
+    let ticket = store.ticket(id)?;
+    let reqs = store.ticket_requirements(id)?;
+    if reqs.is_empty() {
+        return Ok(None);
+    }
+    for t in store.tickets()? {
+        if t.repository == ticket.repository
+            && requires_architecture(store, &t)?
+            && store
+                .ticket_requirements(t.id)?
+                .iter()
+                .any(|r| reqs.contains(r))
+        {
+            return Ok(Some(t));
+        }
+    }
+    Ok(None)
+}
+
+/// Le chef de projet demande une révision du dossier validé qui couvre un
+/// ticket en difficulté. Renvoie l'objectif concerné, ou `None` si aucun
+/// dossier validé ne le couvre (pas d'architecture, ou révision déjà en
+/// cours).
+pub fn request_revision(
+    store: &mut Store,
+    id: TicketId,
+    reason: &str,
+) -> Result<Option<TicketId>, StoreError> {
+    let Some(objective) = covering_objective(store, id)? else {
+        return Ok(None);
+    };
+    let approved = store
+        .architecture(objective.id)?
+        .is_some_and(|a| a.status == ArchitectureStatus::Approved);
+    if !approved {
+        return Ok(None);
+    }
+    let reason = reason.trim();
+    store.set_architecture_status(
+        objective.id,
+        ArchitectureStatus::ToWrite,
+        Some(&format!(
+            "Révision demandée par le chef de projet après un blocage : {reason}"
+        )),
+    )?;
+    store.add_note(
+        objective.id,
+        &format!("Chef de projet : révision de l'architecture demandée ({reason})"),
+    )?;
+    if id != objective.id {
+        store.add_note(
+            id,
+            &format!(
+                "Chef de projet : révision de l'architecture de l'objectif {} demandée",
+                objective.id
+            ),
+        )?;
+    }
+    Ok(Some(objective.id))
 }
 
 /// Vrai si le découpage d'un ticket (ou de son objectif) peut commencer :
@@ -218,7 +297,7 @@ pub async fn design<E: Engine>(
     match &previous {
         Some(a) if !a.content.is_empty() => {
             prompt.push_str(&format!(
-                "\n# Ta proposition précédente\n\n{}\n\n# Remarques à prendre en compte\n\n{}\n",
+                "\n# Ton dossier précédent\n\n{}\n\n# Remarques à prendre en compte\n\n{}\n",
                 cut(&a.content, 12_000),
                 a.note
             ));
@@ -305,8 +384,12 @@ garde ce qui reste valable)\n\n{}\n",
             .await?;
         None
     } else {
-        commit_on_branch(forge, &repo, &base, &branch, &text).await?;
-        Some(open_pull_request(forge, &repo, &objective, previous.as_ref(), &branch, &base).await?)
+        let open = match previous.as_ref().and_then(|a| a.pull_request) {
+            Some(n) => forge.pull_request(&repo, n).await?.open.then_some(n),
+            None => None,
+        };
+        commit_on_branch(forge, &repo, &base, &branch, &text, open.is_some()).await?;
+        Some(open_pull_request(forge, &repo, &objective, open, &branch, &base).await?)
     };
     let proposal = store.propose_architecture(id, &repo.to_string(), &text, number)?;
     store.add_note(
@@ -321,16 +404,22 @@ garde ce qui reste valable)\n\n{}\n",
     Ok(proposal)
 }
 
-/// Pose le dossier sur la branche de l'architecte (créée depuis la branche
-/// principale si besoin).
+/// Pose le dossier sur la branche de l'architecte. Sans PR ouverte
+/// (première proposition, ou révision après fusion ou refus), la branche
+/// repart de la branche principale : une ancienne branche est supprimée.
 async fn commit_on_branch(
     forge: &ForgejoClient,
     repo: &RepoRef,
     base: &str,
     branch: &str,
     text: &str,
+    reuse: bool,
 ) -> Result<(), ForgejoError> {
-    let exists = forge.branch_exists(repo, branch).await?;
+    let mut exists = forge.branch_exists(repo, branch).await?;
+    if exists && !reuse {
+        forge.delete_branch(repo, branch).await?;
+        exists = false;
+    }
     let from = if exists { branch } else { base };
     let sha = forge
         .tree(repo, from)
@@ -369,13 +458,11 @@ async fn open_pull_request(
     forge: &ForgejoClient,
     repo: &RepoRef,
     objective: &Ticket,
-    previous: Option<&Architecture>,
+    open: Option<u64>,
     branch: &str,
     base: &str,
 ) -> Result<u64, ForgejoError> {
-    if let Some(n) = previous.and_then(|a| a.pull_request)
-        && forge.pull_request(repo, n).await?.open
-    {
+    if let Some(n) = open {
         forge
             .comment(
                 repo,
@@ -1114,6 +1201,138 @@ stateDiagram-v2
             .mount(&server)
             .await;
         server
+    }
+
+    #[test]
+    fn a_blocked_ticket_requests_a_revision() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, global) = objective(&mut store);
+        // Pas encore de dossier validé : rien à réviser.
+        assert_eq!(request_revision(&mut store, global, "x").unwrap(), None);
+        store
+            .propose_architecture(goal, "hugo/cb", DOSSIER, Some(5))
+            .unwrap();
+        store
+            .set_architecture_status(goal, ArchitectureStatus::Approved, None)
+            .unwrap();
+        let task = store
+            .create_ticket(NewTicket {
+                title: "Raquette".into(),
+                repository: Some("hugo/cb".into()),
+                parent: Some(global),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        assert_eq!(
+            request_revision(&mut store, task, "la raquette sort de l'écran").unwrap(),
+            Some(goal)
+        );
+        let a = store.architecture(goal).unwrap().unwrap();
+        assert_eq!(a.status, ArchitectureStatus::ToWrite);
+        assert!(a.note.contains("la raquette sort de l'écran"));
+        assert_eq!(objectives_to_design(&store).unwrap(), [goal]);
+        assert!(!cleared(&store, global).unwrap());
+        // Déjà en révision : pas de seconde demande.
+        assert_eq!(request_revision(&mut store, task, "y").unwrap(), None);
+    }
+
+    #[test]
+    fn an_anomaly_finds_its_objective_by_requirement() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, _) = objective(&mut store);
+        store
+            .propose_architecture(goal, "hugo/cb", DOSSIER, None)
+            .unwrap();
+        store
+            .set_architecture_status(goal, ArchitectureStatus::Approved, None)
+            .unwrap();
+        let anomaly = store
+            .create_ticket(NewTicket {
+                title: "[TST-001] Vies : non conforme".into(),
+                repository: Some("hugo/cb".into()),
+                anomaly: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        store
+            .link_ticket_requirements(anomaly, &["EXG-002".parse().unwrap()])
+            .unwrap();
+        assert_eq!(
+            request_revision(&mut store, anomaly, "échec").unwrap(),
+            Some(goal)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revision_starts_a_fresh_branch_and_pull_request() {
+        let server = forge().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/cb/pulls/5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": 5, "html_url": "http://f/pr/5", "state": "closed", "merged": true,
+                "mergeable": false,
+                "head": {"ref": "orchestratix-architecture-1", "sha": "h1"},
+                "base": {"ref": "main", "sha": "b1"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/v1/repos/hugo/cb/branches/orchestratix-architecture-1",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "orchestratix-architecture-1", "commit": {"id": "h1"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(
+                "/api/v1/repos/hugo/cb/branches/orchestratix-architecture-1",
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/cb/contents"))
+            .and(body_partial_json(json!({
+                "branch": "main", "new_branch": "orchestratix-architecture-1"
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"commit": {"sha": "a2"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/hugo/cb/pulls"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(json!({"number": 12, "html_url": "http://f/pr/12"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, global) = objective(&mut store);
+        store
+            .propose_architecture(goal, "hugo/cb", DOSSIER, Some(5))
+            .unwrap();
+        store
+            .set_architecture_status(goal, ArchitectureStatus::Approved, None)
+            .unwrap();
+        request_revision(&mut store, global, "blocage").unwrap();
+        let a = with_queue(&[DOSSIER], async |q| {
+            design(q, &client, &mut store, goal, &ManagerConfig::default()).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(a.pull_request, Some(12));
+        assert_eq!(a.status, ArchitectureStatus::Proposed);
+        assert_eq!(a.proposals, 2);
     }
 
     #[tokio::test]
