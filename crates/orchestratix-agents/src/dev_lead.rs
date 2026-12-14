@@ -16,7 +16,8 @@
 use std::collections::BTreeSet;
 
 use orchestratix_core::{
-    ChatMessage, Engine, Moscow, Requirement, RequirementId, Ticket, TicketId, TicketStatus,
+    ChatMessage, Engine, Moscow, Requirement, RequirementId, Role, Ticket, TicketId, TicketStatus,
+    project_kinds,
 };
 use orchestratix_forgejo::{Commit, FileChange, ForgejoClient, RepoRef};
 use orchestratix_scheduler::GpuQueue;
@@ -24,11 +25,11 @@ use orchestratix_store::{Framing, Store};
 use tracing::{info, warn};
 
 use crate::developer::repository_context;
-use crate::llm;
 use crate::manager::{
     GoalPlan, ManagerConfig, ManagerError, TASK_RULES, Task, check_tasks, create_tasks, cut,
     list_ids, parse_decision, repo_of,
 };
+use crate::{llm, skills};
 
 /// Chemin de la note d'architecture.
 pub const ARCHITECTURE_PATH: &str = "docs/architecture.md";
@@ -122,11 +123,11 @@ async fn split<E: Engine>(
         .collect::<Result<_, _>>()?;
     let info = forge.repository(repo).await?;
     let (mut prompt_tokens, mut completion_tokens) = (0, 0);
-    let (context, architecture, is_godot) = if info.empty {
-        ("(dépôt vide)".to_string(), None, false)
+    let (context, architecture, kinds) = if info.empty {
+        ("(dépôt vide)".to_string(), None, Vec::new())
     } else {
         let tree = forge.tree(repo, &info.default_branch).await?;
-        let is_godot = tree.iter().any(|f| f.path.ends_with("project.godot"));
+        let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
         let architecture = if tree.iter().any(|f| f.path == ARCHITECTURE_PATH) {
             Some(
                 forge
@@ -142,7 +143,7 @@ async fn split<E: Engine>(
                 repo,
                 &info.default_branch,
                 &tree,
-                is_godot,
+                &kinds,
                 config,
             )
             .await
@@ -170,7 +171,7 @@ async fn split<E: Engine>(
             config.max_context_chars,
         )
         .await?;
-        (context, architecture, is_godot)
+        (context, architecture, kinds)
     };
 
     let mut prompt = format!(
@@ -202,6 +203,15 @@ async fn split<E: Engine>(
     prompt.push_str(&format!("\n# Dépôt {repo}\n\n{context}"));
 
     let max = config.max_tickets;
+    let system = skills::system_with_skills(
+        store,
+        global.id,
+        &config.skills,
+        Role::DevLead,
+        &kinds,
+        &skills::ticket_text(global),
+        split_system_prompt(max),
+    )?;
     let answer = llm::ask(
         queue,
         store,
@@ -215,10 +225,7 @@ async fn split<E: Engine>(
             priority: global.priority,
             ticket: global.id,
         },
-        vec![
-            ChatMessage::system(split_system_prompt(max, is_godot)),
-            ChatMessage::user(prompt),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {
             let (_, reason, tasks) = parse_decision(raw, &["plan"])?;
             check_tasks(&tasks, 1, max)?;
@@ -285,7 +292,7 @@ async fn write_architecture<E: Engine>(
     repo: &RepoRef,
     branch: &str,
     tree: &[orchestratix_forgejo::TreeFile],
-    is_godot: bool,
+    kinds: &[&str],
     config: &ManagerConfig,
 ) -> Result<(String, u32, u32), ManagerError> {
     let objective = match global.parent {
@@ -309,6 +316,15 @@ async fn write_architecture<E: Engine>(
     for f in tree.iter().take(200) {
         prompt.push_str(&format!("- {}\n", f.path));
     }
+    let system = skills::system_with_skills(
+        store,
+        global.id,
+        &config.skills,
+        Role::DevLead,
+        kinds,
+        &skills::ticket_text(global),
+        architecture_system_prompt(),
+    )?;
     let answer = llm::ask(
         queue,
         store,
@@ -322,10 +338,7 @@ async fn write_architecture<E: Engine>(
             priority: global.priority,
             ticket: global.id,
         },
-        vec![
-            ChatMessage::system(architecture_system_prompt(is_godot)),
-            ChatMessage::user(prompt),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         parse_architecture,
     )
     .await?;
@@ -380,8 +393,8 @@ fn parse_architecture(raw: &str) -> Result<String, String> {
     Ok(format!("{text}\n"))
 }
 
-fn architecture_system_prompt(is_godot: bool) -> String {
-    let mut s = String::from(
+fn architecture_system_prompt() -> String {
+    String::from(
         "Tu es responsable du développement dans une équipe logicielle. Tu écris la note \
 d'architecture du projet, que les développeurs suivront.
 
@@ -392,14 +405,7 @@ Réponds uniquement avec un document Markdown de 60 lignes au plus, qui commence
 ## Choix techniques : ce qui est décidé et pourquoi, en une ligne chacun.
 
 Reste simple : seulement ce qu'il faut pour les premières versions. Tout est écrit en français.",
-    );
-    if is_godot {
-        s.push_str(
-            "\nC'est un projet Godot 4 en GDScript : scènes (.tscn) dans scenes/, scripts (.gd) \
-dans scripts/, tests GUT dans test/ (test/test_*.gd).",
-        );
-    }
-    s
+    )
 }
 
 const TASKS_SCHEMA: &str = r#"{
@@ -424,8 +430,8 @@ const TASKS_SCHEMA: &str = r#"{
   "required": ["decision", "reason", "tickets"]
 }"#;
 
-fn split_system_prompt(max: usize, is_godot: bool) -> String {
-    let mut s = format!(
+fn split_system_prompt(max: usize) -> String {
+    format!(
         "Tu es responsable du développement dans une équipe logicielle autonome (un développeur, \
 un relecteur, un testeur). Le chef de projet te confie un ticket global et les exigences qu'il \
 doit satisfaire ; tu le découpes en tâches de développement.
@@ -442,15 +448,7 @@ cite au moins une, et chaque exigence est servie par au moins une tâche.
 - Au plus {max} tâches, dans l'ordre où elles doivent être faites : une tâche ne dépend que des \
 précédentes. Commence par le strict minimum qui fonctionne.
 {TASK_RULES}"
-    );
-    if is_godot {
-        s.push_str(
-            "
-- C'est un projet Godot 4 en GDScript : scènes (.tscn) et scripts (.gd) écrits à la main, \
-syntaxe Godot 4 uniquement.",
-        );
-    }
-    s
+    )
 }
 
 #[cfg(test)]
