@@ -8,6 +8,7 @@ mod exigences;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -16,7 +17,7 @@ use orchestratix_agents::{
     DeveloperConfig, ManagerConfig, Resolution, ReviewerConfig, TestVerdict, TesterConfig, Verdict,
 };
 use orchestratix_core::{
-    ChatMessage, ChatRequest, Priority, Role, Team, Ticket, TicketId, TicketStatus,
+    ChatMessage, ChatRequest, Priority, Role, SkillSet, Team, Ticket, TicketId, TicketStatus,
 };
 use orchestratix_forgejo::{ForgejoClient, RepoRef, ReviewPosted};
 use orchestratix_ollama::OllamaClient;
@@ -67,6 +68,13 @@ enum Command {
         /// N'affiche que l'équipe minimale (chef de projet, développeur, relecteur, testeur dev).
         #[arg(long)]
         minimal: bool,
+    },
+    /// Liste les compétences (skills) de chaque poste : celles de base et
+    /// les vôtres, dans ~/.config/orchestratix/skills/.
+    Competences {
+        /// N'affiche que ce poste (chef-de-projet, developpeur, relecteur…).
+        #[arg(long)]
+        poste: Option<String>,
     },
     /// Liste les modèles installés dans Ollama et ceux chargés en mémoire.
     Modeles,
@@ -475,6 +483,7 @@ impl TeamArgs {
         DeveloperConfig {
             model: self.modele.clone(),
             context_tokens: self.contexte,
+            skills: skill_set(),
             ..Default::default()
         }
     }
@@ -497,6 +506,7 @@ impl TeamArgs {
                 .clone()
                 .unwrap_or_else(|| self.modele.clone()),
             context_tokens: self.contexte,
+            skills: skill_set(),
             ..Default::default()
         }
     }
@@ -537,6 +547,7 @@ impl TeamArgs {
                 .clone()
                 .unwrap_or_else(|| self.modele.clone()),
             context_tokens: self.contexte,
+            skills: skill_set(),
             ..Default::default()
         }
     }
@@ -851,6 +862,7 @@ fn dispatch(cli: Cli) -> Result {
             postes(minimal);
             Ok(())
         }
+        Command::Competences { poste } => competences(poste.as_deref()),
         Command::Modeles => runtime().block_on(modeles(&cli.ollama)),
         Command::Demander {
             modele,
@@ -1156,6 +1168,84 @@ fn postes(minimal: bool) {
             println!("  {:<20} {} ({veto})", role.title(), role.summary());
         }
     }
+}
+
+/// Dossier des compétences personnelles de Hugo.
+fn skills_dir() -> Result<PathBuf> {
+    Ok(settings_file()?.with_file_name("skills"))
+}
+
+/// Compétences de l'équipe : celles de base, remplacées ou complétées par
+/// les fichiers du dossier personnel. Lues une fois par commande.
+fn skill_set() -> SkillSet {
+    static SKILLS: OnceLock<SkillSet> = OnceLock::new();
+    SKILLS
+        .get_or_init(|| {
+            let mut set = SkillSet::builtin();
+            if let Ok(dir) = skills_dir() {
+                for problem in set.load_dir(&dir) {
+                    eprintln!("Compétence ignorée : {problem}");
+                }
+            }
+            set
+        })
+        .clone()
+}
+
+fn competences(poste: Option<&str>) -> Result {
+    let roles: Vec<Role> = match poste {
+        Some(key) => vec![Role::from_key(key).ok_or_else(|| {
+            let known: Vec<&str> = Role::ALL.iter().map(|r| r.key()).collect();
+            format!("poste inconnu « {key} » (postes : {})", known.join(", "))
+        })?],
+        None => Role::ALL.to_vec(),
+    };
+    let set = skill_set();
+    print!("{}", skills_report(&set, &roles));
+    if let Ok(dir) = skills_dir() {
+        println!(
+            "\nVos compétences : {} (un fichier .md par compétence ; même nom = remplace celle de base, « actif: non » la coupe).",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Compétences de chaque poste, avec leurs conditions.
+fn skills_report(set: &SkillSet, roles: &[Role]) -> String {
+    let mut out = String::new();
+    for &role in roles {
+        out.push_str(&format!("{} ({})\n", role.title(), role.key()));
+        let mut any = false;
+        for s in set
+            .all()
+            .iter()
+            .filter(|s| s.roles.is_empty() || s.roles.contains(&role))
+        {
+            any = true;
+            let mut when = Vec::new();
+            if let Some(p) = &s.project {
+                when.push(format!("projet {p}"));
+            }
+            if !s.keywords.is_empty() {
+                when.push(format!("mots : {}", s.keywords.join(", ")));
+            }
+            let when = if when.is_empty() {
+                "toujours".to_string()
+            } else {
+                when.join(" ; ")
+            };
+            let state = if s.enabled { "" } else { " [désactivée]" };
+            out.push_str(&format!(
+                "  {:<22} {} ({}, {when}){state}\n",
+                s.name, s.description, s.origin
+            ));
+        }
+        if !any {
+            out.push_str("  (aucune)\n");
+        }
+    }
+    out
 }
 
 async fn modeles(url: &str) -> Result {
@@ -3152,5 +3242,31 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn skills_report_lists_each_role() {
+        use orchestratix_core::{Role, Skill, SkillOrigin, SkillSet};
+        let mut set = SkillSet::builtin();
+        set.insert(
+            Skill::parse(
+                "tdd.md",
+                "---\ndescription: Faire passer les tests\nroles: developpeur\nmots: test\n---\nx",
+                SkillOrigin::User,
+            )
+            .unwrap(),
+        );
+        let report = super::skills_report(&set, &[Role::Developer, Role::Tester]);
+        assert!(
+            report.starts_with("Développeur (developpeur)\n"),
+            "{report}"
+        );
+        assert!(report.contains("godot4-gdscript"), "{report}");
+        assert!(report.contains("(de base, projet godot)"), "{report}");
+        assert!(report.contains("(personnelle, mots : test)"), "{report}");
+        assert!(
+            report.ends_with("Testeur (testeur)\n  (aucune)\n"),
+            "{report}"
+        );
     }
 }

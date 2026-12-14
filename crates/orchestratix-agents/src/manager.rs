@@ -18,7 +18,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use orchestratix_core::{ChatMessage, Engine, Priority, Role, Ticket, TicketId, TicketStatus};
+use orchestratix_core::{
+    ChatMessage, Engine, Priority, Role, SkillSet, Ticket, TicketId, TicketStatus, project_kinds,
+};
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
 use orchestratix_scheduler::GpuQueue;
 use orchestratix_store::{NewTicket, Order, OrderKind, Store, StoreError};
@@ -26,7 +28,7 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::developer::repository_context;
-use crate::llm;
+use crate::{llm, skills};
 
 /// Début de la note laissée à chaque relance : sert à compter les relances.
 const RESTART_NOTE: &str = "Chef de projet : ticket relancé";
@@ -67,6 +69,9 @@ pub struct ManagerConfig {
     pub max_questions: usize,
     /// Nombre maximal d'exigences écrites d'un coup.
     pub max_requirements: usize,
+    /// Compétences de l'équipe : chaque appel ajoute celles du poste qui
+    /// travaille (chef de projet, responsable dev…).
+    pub skills: SkillSet,
 }
 
 impl Default for ManagerConfig {
@@ -83,6 +88,7 @@ impl Default for ManagerConfig {
             interview_rounds: 3,
             max_questions: 5,
             max_requirements: 12,
+            skills: SkillSet::default(),
         }
     }
 }
@@ -271,11 +277,11 @@ async fn plan<E: Engine>(
     config: &ManagerConfig,
 ) -> Result<(String, Vec<Task>, u32, u32), ManagerError> {
     let info = forge.repository(repo).await?;
-    let (context, is_godot) = if info.empty {
-        ("(dépôt vide)".to_string(), false)
+    let (context, kinds) = if info.empty {
+        ("(dépôt vide)".to_string(), Vec::new())
     } else {
         let tree = forge.tree(repo, &info.default_branch).await?;
-        let is_godot = tree.iter().any(|f| f.path.ends_with("project.godot"));
+        let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
         let context = repository_context(
             forge,
             repo,
@@ -284,7 +290,7 @@ async fn plan<E: Engine>(
             config.max_context_chars,
         )
         .await?;
-        (context, is_godot)
+        (context, kinds)
     };
     let others: Vec<Ticket> = store
         .tickets()?
@@ -311,6 +317,15 @@ async fn plan<E: Engine>(
     prompt.push_str(&format!("# Dépôt {repo}\n\n{context}"));
 
     let max = config.max_tickets;
+    let system = skills::system_with_skills(
+        store,
+        goal.id,
+        &config.skills,
+        Role::ProjectManager,
+        &kinds,
+        &skills::ticket_text(goal),
+        plan_system_prompt(max),
+    )?;
     let answer = llm::ask(
         queue,
         store,
@@ -324,10 +339,7 @@ async fn plan<E: Engine>(
             priority: goal.priority,
             ticket: goal.id,
         },
-        vec![
-            ChatMessage::system(plan_system_prompt(max, is_godot)),
-            ChatMessage::user(prompt),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {
             let (_, reason, tasks) = parse_decision(raw, &["plan"])?;
             check_tasks(&tasks, 1, max)?;
@@ -1237,8 +1249,8 @@ dans l'ordre ; un ticket peut s'appuyer sur ce que les précédents ont fusionn�
 déjà pour chaque ticket. Pas d'action manuelle dans un éditeur : tout se fait par des fichiers texte.
 - Tout est écrit en français.";
 
-fn plan_system_prompt(max: usize, is_godot: bool) -> String {
-    let mut s = format!(
+fn plan_system_prompt(max: usize) -> String {
+    format!(
         "Tu es chef de projet dans une équipe logicielle autonome composée d'un développeur, d'un \
 relecteur et d'un testeur. Hugo te donne un objectif ; tu le découpes en tickets.
 
@@ -1250,15 +1262,7 @@ Règles :
 - Au plus {max} tickets, dans l'ordre où ils doivent être faits : un ticket ne dépend que des \
 précédents. Commence par le strict minimum qui fonctionne.
 {TASK_RULES}"
-    );
-    if is_godot {
-        s.push_str(
-            "
-- C'est un projet Godot 4 en GDScript : scènes (.tscn) et scripts (.gd) écrits à la main, \
-syntaxe Godot 4 uniquement.",
-        );
-    }
-    s
+    )
 }
 
 fn blocked_system_prompt(allowed: &[&str]) -> String {

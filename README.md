@@ -88,6 +88,21 @@ Tout est visible aussi dans Forgejo : chaque agent y a son compte, les tickets y
 
 Orchestratix n'exécute jamais le code des agents : les tests tournent dans la CI de Forgejo, dans des conteneurs.
 
+### Les compétences
+
+Chaque poste reçoit des compétences (skills) : des consignes de métier ajoutées à son prompt quand elles servent, par exemple `godot4-gdscript` pour un projet Godot. Ce sont de courts fichiers Markdown : ceux de base sont dans [`skills/`](skills/), les vôtres dans `~/.config/orchestratix/skills/` (un fichier du même nom remplace celui de base, `actif: non` le coupe). `orchestratix competences` liste celles de chaque poste, et le journal du ticket note celles qui ont servi.
+
+```
+---
+nom: godot4-gdscript
+description: Écrire et relire du GDScript pour Godot 4
+roles: developpeur, relecteur          # ou « tous »
+projet: godot                          # facultatif : type de projet exigé
+mots: collision, rebond                # facultatif : mots dont l'un doit figurer dans le ticket
+---
+Consignes en Markdown…
+```
+
 ## Le modèle
 
 Par défaut, tous les agents utilisent **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`), un mélange d'experts : Ollama met les couches communes sur la carte graphique et les experts en mémoire vive. Il faut 32 Go de RAM et environ 28 Go libres sur le disque. Le modèle réfléchit avant de répondre (`ORCHESTRATIX_REFLEXION`, 0 pour répondre directement) : plus lent, plus sûr.
@@ -123,6 +138,7 @@ crates/
   orchestratix-cli/        commande orchestratix
 deploy/                    Forgejo, VPN, service, fenêtre, sauvegarde
 benchmark/                 banc d'essai des modèles
+skills/                    compétences de base des agents
 installer.sh               installation complète
 ```
 
