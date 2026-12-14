@@ -141,7 +141,7 @@ pub async fn review_ticket<E: Engine>(
         .as_deref()
         .and_then(RepoRef::parse)
         .ok_or_else(|| ReviewerError::NotReady("aucun dépôt associé".into()))?;
-    info!(ticket = %id, pr = number, "relecteur au travail");
+    info!(ticket = id.0, pr = number, "relecteur au travail");
 
     // PR vide, ou fermée sans fusion : rien à relire, le ticket repart chez
     // le développeur au lieu de rester coincé « En revue ».
@@ -164,7 +164,7 @@ pub async fn review_ticket<E: Engine>(
         None
     };
     if let Some(problem) = problem {
-        warn!(ticket = %id, pr = number, "{problem}");
+        warn!(ticket = id.0, pr = number, "{problem}");
         if !pr.open {
             ticket.pull_request = None;
             ticket.branch = None;
@@ -190,7 +190,7 @@ pub async fn review_ticket<E: Engine>(
     let mut outcome = match result {
         Ok(o) => o,
         Err(e) => {
-            warn!(ticket = %id, error = %e, "relecture impossible");
+            warn!(ticket = id.0, error = %e, "relecture impossible");
             store.add_note(id, &format!("Relecture impossible : {e}"))?;
             return Err(e);
         }
@@ -362,7 +362,7 @@ corriger et dans quel fichier. Avec \"approve\", problems peut contenir des rema
 }
 
 fn review_prompt(ticket: &Ticket, number: u64, diff: &str, ci_green: bool) -> String {
-    let mut s = format!("# Ticket {} : {}\n\n", ticket.id, ticket.title);
+    let mut s = format!("# Ticket {} : {}\n\n", ticket.reference(), ticket.title);
     if !ticket.description.is_empty() {
         s.push_str(&ticket.description);
         s.push_str("\n\n");

@@ -276,7 +276,7 @@ pub fn requirement(store: &mut Store, cmd: RequirementCommand) -> Result {
                         .ticket_requirements(t.id)
                         .is_ok_and(|reqs| reqs.contains(&r.id))
                 })
-                .map(|t| t.id.to_string())
+                .map(|t| t.reference())
                 .collect();
             if !tickets.is_empty() {
                 println!("\nTickets : {}", tickets.join(", "));

@@ -180,7 +180,7 @@ pub async fn write_tests<E: Engine>(
         .as_deref()
         .and_then(RepoRef::parse)
         .ok_or_else(|| TesterError::NotReady("aucun dépôt associé".into()))?;
-    info!(ticket = %id, "testeur : tests d'abord");
+    info!(ticket = id.0, "testeur : tests d'abord");
     let result = write(queue, forge, store, &ticket, &repo, config).await;
     match result {
         Ok(written) => {
@@ -203,7 +203,7 @@ pub async fn write_tests<E: Engine>(
             Ok(written)
         }
         Err(e) => {
-            warn!(ticket = %id, error = %e, "tests impossibles");
+            warn!(ticket = id.0, error = %e, "tests impossibles");
             store.add_note(id, &format!("Testeur : tests impossibles ({e})"))?;
             if matches!(e, TesterError::Rejected(_)) && ticket.status() != TicketStatus::New {
                 if ticket.status() == TicketStatus::Planned {
@@ -305,7 +305,9 @@ async fn write<E: Engine>(
                 new_branch: Some(branch.clone()),
                 message: format!(
                     "{} Tests : {}\n\n{summary}\n\nAgent : testeur ({})",
-                    ticket.id, ticket.title, config.model
+                    ticket.reference(),
+                    ticket.title,
+                    config.model
                 ),
                 changes,
             },
@@ -351,7 +353,12 @@ pub async fn check_ci(
         )));
     }
     let commit = pr.head_sha;
-    info!(ticket = %id, pr = number, commit = short(&commit), "testeur : attente de la CI");
+    info!(
+        ticket = id.0,
+        pr = number,
+        commit = short(&commit),
+        "testeur : attente de la CI"
+    );
     let wait = ci::CiWait {
         start_timeout: config.ci_start_timeout,
         timeout: config.ci_timeout,
@@ -364,7 +371,7 @@ pub async fn check_ci(
                 ci::WaitError::Forge(e) => TesterError::Forge(e),
                 ci::WaitError::Timeout(m) => TesterError::Ci(m),
             };
-            warn!(ticket = %id, error = %e, "CI sans verdict");
+            warn!(ticket = id.0, error = %e, "CI sans verdict");
             store.add_note(id, &format!("Tests impossibles : {e}"))?;
             return Err(e);
         }
@@ -438,7 +445,7 @@ fn tester_prompt(
     requirements: &[orchestratix_core::Requirement],
     context: &str,
 ) -> String {
-    let mut s = format!("# Ticket {} : {}\n\n", ticket.id, ticket.title);
+    let mut s = format!("# Ticket {} : {}\n\n", ticket.reference(), ticket.title);
     if !ticket.description.is_empty() {
         s.push_str(&ticket.description);
         s.push_str("\n\n");

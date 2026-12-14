@@ -123,7 +123,7 @@ pub async fn integrate_ticket(
         .as_deref()
         .and_then(RepoRef::parse)
         .ok_or_else(|| IntegratorError::NotReady("aucun dépôt associé".into()))?;
-    info!(ticket = %id, pr = number, "intégrateur au travail");
+    info!(ticket = id.0, pr = number, "intégrateur au travail");
 
     let mut pr = forge.pull_request(&repo, number).await?;
     if pr.merged {
@@ -164,10 +164,11 @@ pub async fn integrate_ticket(
         )));
     }
 
-    let title = format!("{} {}", ticket.id, ticket.title);
+    let title = format!("{} {}", ticket.reference(), ticket.title);
     let message = format!(
         "Pull request n° {number}, relue et testée par les agents d'Orchestratix.\n\nTicket : {} {}",
-        ticket.id, ticket.title
+        ticket.reference(),
+        ticket.title
     );
     // Si la branche principale a avancé (conflit, ou branche protégée qui
     // exige d'être à jour), la PR est d'abord mise à jour puis revérifiée.

@@ -209,7 +209,7 @@ pub async fn ask<E: Engine, T>(
                 });
             }
             Err(reason) => {
-                warn!(ticket = %ask.ticket, attempt, %reason, "réponse refusée");
+                warn!(ticket = ask.ticket.0, attempt, %reason, "réponse refusée");
                 store
                     .add_note(
                         ask.ticket,

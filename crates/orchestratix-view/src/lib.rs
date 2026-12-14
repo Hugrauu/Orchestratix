@@ -22,8 +22,9 @@ pub enum AgentState {
     /// À son bureau : il travaille (ou son modèle génère).
     Busy(Activity),
     /// Du travail l'attend, mais ce n'est pas son tour : il patiente à la
-    /// machine à café. Les étapes sont dans l'ordre où elles viendront.
-    Waiting(Vec<Step>),
+    /// machine à café. Les étapes sont dans l'ordre où elles viendront,
+    /// chacune avec la référence de son ticket dans le projet (`n° 3`).
+    Waiting(Vec<(Step, String)>),
     /// Rien à faire pour lui.
     Free,
 }
@@ -49,13 +50,7 @@ impl AgentState {
                 )
             }
             AgentState::Waiting(steps) => {
-                let ids: Vec<String> = steps
-                    .iter()
-                    .map(|s| match s.ticket() {
-                        Some(id) => id.to_string(),
-                        None => "ménage".into(),
-                    })
-                    .collect();
+                let ids: Vec<&str> = steps.iter().map(|(_, r)| r.as_str()).collect();
                 format!(
                     "à la machine à café, {} étape(s) en attente ({})",
                     steps.len(),
@@ -144,15 +139,12 @@ pub struct Snapshot {
     pub ci: Vec<CiRecord>,
 }
 
-/// Nom court d'un relevé de CI : « main » ou « PR 3 #12 Titre ».
+/// Nom court d'un relevé de CI : « main » ou « PR 3 Titre ».
 pub fn ci_name(r: &CiRecord) -> String {
     if r.is_main() {
         return r.title.clone();
     }
-    match r.ticket {
-        Some(t) => format!("PR {} {t} {}", r.pull_request, r.title),
-        None => format!("PR {} {}", r.pull_request, r.title),
-    }
+    format!("PR {} {}", r.pull_request, r.title)
 }
 
 /// Entrées gardées dans le fil d'actualité.
@@ -180,7 +172,7 @@ impl Snapshot {
                 let state = if let Some(a) = activities.iter().find(|a| a.role == role) {
                     AgentState::Busy(a.clone())
                 } else {
-                    let mine: Vec<Step> = pending
+                    let mine: Vec<(Step, String)> = pending
                         .iter()
                         .filter(|s| s.role() == role)
                         // L'étape en cours n'attend plus.
@@ -189,7 +181,13 @@ impl Snapshot {
                                 .iter()
                                 .any(|a| a.role == role && a.ticket == s.ticket())
                         })
-                        .cloned()
+                        .map(|s| {
+                            let reference = match s.ticket() {
+                                Some(id) => store.reference(id),
+                                None => "ménage".into(),
+                            };
+                            (s.clone(), reference)
+                        })
                         .collect();
                     if mine.is_empty() {
                         AgentState::Free
@@ -291,14 +289,14 @@ mod tests {
         let role = first.role();
         assert_eq!(
             snap.agent(role).state,
-            AgentState::Waiting(vec![first.clone()])
+            AgentState::Waiting(vec![(first.clone(), "n° 1".to_string())])
         );
         assert_eq!(snap.agent(Role::Reviewer).state, AgentState::Free);
         assert_eq!(snap.feed[0].note, "Ticket créé");
 
         // Séance en cours (ce processus) : l'agent passe à son bureau.
         s.start_team(std::process::id()).unwrap();
-        s.begin_step(role, Some(a.id), &first.to_string()).unwrap();
+        s.begin_step(role, Some(a.id), &first.describe(&s)).unwrap();
         s.gpu_started("qwen", 0).unwrap();
         let snap = Snapshot::load(&s, None).unwrap();
         assert!(snap.team.running && snap.team.gpu_busy);

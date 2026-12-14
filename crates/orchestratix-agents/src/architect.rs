@@ -141,7 +141,7 @@ pub fn request_revision(
             id,
             &format!(
                 "Chef de projet : révision de l'architecture de l'objectif {} demandée",
-                objective.id
+                objective.reference()
             ),
         )?;
     }
@@ -211,7 +211,9 @@ fn baselined(store: &Store, objective: TicketId) -> Result<Vec<Requirement>, Sto
 fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError> {
     let mut prompt = format!(
         "# Objectif {} : {}\n\n{}\n\n# Exigences validées par Hugo\n\n",
-        objective.id, objective.title, objective.description
+        objective.reference(),
+        objective.title,
+        objective.description
     );
     for r in baselined(store, objective.id)? {
         prompt.push_str(&format!(
@@ -232,7 +234,7 @@ fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError>
             .collect();
         prompt.push_str(&format!(
             "- {} {} ({}) : {}\n",
-            c.id,
+            c.reference(),
             c.title,
             reqs.join(", "),
             c.description
@@ -258,7 +260,8 @@ pub async fn design<E: Engine>(
 ) -> Result<DesignOutcome, ManagerError> {
     if !objectives_to_design(store)?.contains(&id) {
         return Err(ManagerError::NotReady(format!(
-            "l'objectif {id} n'attend pas de dossier d'architecture"
+            "l'objectif {} n'attend pas de dossier d'architecture",
+            store.reference(id)
         )));
     }
     let objective = store.ticket(id)?;
@@ -282,7 +285,7 @@ pub async fn design<E: Engine>(
     }
 
     let reqs: Vec<RequirementId> = baselined(store, id)?.iter().map(|r| r.id).collect();
-    info!(objective = %id, repo = %repo, "architecte : dossier d'architecture");
+    info!(objective = id.0, repo = %repo, "architecte : dossier d'architecture");
     let system = skills::system_with_skills(
         store,
         id,
