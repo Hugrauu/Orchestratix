@@ -191,6 +191,8 @@ fi
 # Réglages existants (installation précédente ou sauvegarde restaurée).
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
+# Compétences personnelles des agents (voir « orchestratix competences »).
+mkdir -p "$CONFIG_DIR/skills"
 JETON=""
 WEB_JETON=""
 WEB_ADRESSE=127.0.0.1:7878

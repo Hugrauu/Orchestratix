@@ -21,6 +21,7 @@ pub mod metrics;
 pub mod quality;
 pub mod release;
 pub mod reviewer;
+mod skills;
 pub mod sync;
 pub mod test_team;
 pub mod tester;

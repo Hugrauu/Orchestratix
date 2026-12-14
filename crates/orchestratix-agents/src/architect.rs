@@ -18,7 +18,8 @@
 //!    partir du dossier validé.
 
 use orchestratix_core::{
-    ChatMessage, Engine, Requirement, RequirementId, RequirementStatus, Ticket, TicketId,
+    ChatMessage, Engine, Requirement, RequirementId, RequirementStatus, Role, Ticket, TicketId,
+    project_kinds,
 };
 use orchestratix_forgejo::{
     Commit, FileChange, ForgejoClient, ForgejoError, MergeRequest, MergeStyle, RepoRef,
@@ -28,8 +29,8 @@ use orchestratix_store::{Architecture, ArchitectureStatus, Framing, Store, Store
 use serde::Deserialize;
 use tracing::info;
 
-use crate::llm;
 use crate::manager::{ManagerConfig, ManagerError, cut, repo_of};
+use crate::{llm, skills};
 
 /// Chemin du dossier d'architecture dans le dépôt du projet.
 pub const ARCHITECTURE_PATH: &str = "docs/architecture.md";
@@ -243,6 +244,19 @@ garde ce qui reste valable)\n\n{}\n",
 
     let reqs: Vec<RequirementId> = baselined(store, id)?.iter().map(|r| r.id).collect();
     info!(objective = %id, repo = %repo, "architecte : dossier d'architecture");
+    let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
+    let system = skills::system_with_skills(
+        store,
+        id,
+        &config.skills,
+        skills::Usage {
+            role: Role::Architect,
+            step: "architecture",
+            kinds: &kinds,
+            text: &skills::ticket_text(&objective),
+        },
+        design_system_prompt(),
+    )?;
     let answer = llm::ask(
         queue,
         store,
@@ -256,10 +270,7 @@ garde ce qui reste valable)\n\n{}\n",
             priority: objective.priority,
             ticket: id,
         },
-        vec![
-            ChatMessage::system(design_system_prompt()),
-            ChatMessage::user(prompt),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| parse_architecture(raw, &reqs),
     )
     .await;
@@ -616,6 +627,20 @@ pub async fn review<E: Engine>(
             needs_prompt(store, &objective)?,
             proposal.content
         );
+        // Le type de projet se lit dans le dossier (chemins des fichiers).
+        let kinds = project_kinds(proposal.content.split_whitespace());
+        let system = skills::system_with_skills(
+            store,
+            id,
+            &config.skills,
+            skills::Usage {
+                role: Role::ProjectManager,
+                step: "revue-architecture",
+                kinds: &kinds,
+                text: &skills::ticket_text(&objective),
+            },
+            REVIEW_SYSTEM_PROMPT.to_string(),
+        )?;
         let answer = llm::ask(
             queue,
             store,
@@ -629,10 +654,7 @@ pub async fn review<E: Engine>(
                 priority: objective.priority,
                 ticket: id,
             },
-            vec![
-                ChatMessage::system(REVIEW_SYSTEM_PROMPT),
-                ChatMessage::user(prompt),
-            ],
+            vec![ChatMessage::system(system), ChatMessage::user(prompt)],
             parse_review,
         )
         .await?;
