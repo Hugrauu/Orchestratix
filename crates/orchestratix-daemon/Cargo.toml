@@ -18,6 +18,7 @@ orchestratix-store.workspace = true
 orchestratix-agents.workspace = true
 orchestratix-view.workspace = true
 orchestratix-ollama.workspace = true
+orchestratix-forgejo.workspace = true
 axum.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["net", "time"] }

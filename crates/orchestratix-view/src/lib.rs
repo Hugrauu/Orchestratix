@@ -8,7 +8,7 @@
 pub mod command;
 pub mod machine;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use orchestratix_agents::manager::{self, Step};
 use orchestratix_core::{Conformity, Role, TicketStatus};
@@ -123,6 +123,8 @@ pub struct RequirementCounts {
 /// Tout ce que l'interface affiche, à un instant donné.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
+    /// Projet en cours (dépôt `proprietaire/nom`), s'il y en a un.
+    pub project: Option<String>,
     /// Séance et carte graphique.
     pub team: TeamView,
     /// Un agent par poste, dans l'ordre de l'organigramme.
@@ -157,8 +159,12 @@ pub fn ci_name(r: &CiRecord) -> String {
 pub const FEED_LENGTH: usize = 20;
 
 impl Snapshot {
-    /// Lit l'état courant dans la base, sans rien y écrire.
-    pub fn load(store: &Store) -> Result<Self, StoreError> {
+    /// Lit l'état courant dans la base, sans rien y écrire. Avec un projet
+    /// en cours (`proprietaire/nom`), seuls ses tickets et ses exigences
+    /// sont comptés, comme l'équipe ne travaille que sur lui (sans projet,
+    /// elle attend).
+    pub fn load(store: &Store, project: Option<&str>) -> Result<Self, StoreError> {
+        let outside = manager::outside_project(store, project)?;
         let status = store.team_status()?;
         let running = status.pid.is_some_and(machine::process_alive);
         // Une séance arrêtée brutalement laisse des lignes : on les ignore.
@@ -167,7 +173,7 @@ impl Snapshot {
         } else {
             Vec::new()
         };
-        let pending = manager::pending_steps(store, &HashSet::new(), &BTreeSet::new())?;
+        let pending = manager::pending_steps(store, &outside, &BTreeSet::new())?;
         let agents = Role::ALL
             .into_iter()
             .map(|role| {
@@ -196,7 +202,11 @@ impl Snapshot {
             .collect();
 
         let mut tickets = TicketCounts::default();
-        for t in store.tickets()?.iter().filter(|t| !t.goal) {
+        for t in store
+            .tickets()?
+            .iter()
+            .filter(|t| !t.goal && !outside.contains(&t.id))
+        {
             match t.status() {
                 TicketStatus::New | TicketStatus::Planned => tickets.todo += 1,
                 TicketStatus::InProgress | TicketStatus::InReview => tickets.in_progress += 1,
@@ -211,6 +221,7 @@ impl Snapshot {
             .requirements(None)?
             .into_iter()
             .map(|r| r.repository)
+            .filter(|r| project == Some(r.as_str()))
             .collect();
         for repo in repos {
             for row in store.conformity(&repo)? {
@@ -222,6 +233,7 @@ impl Snapshot {
         }
 
         Ok(Snapshot {
+            project: project.map(Into::into),
             team: TeamView {
                 running,
                 since: running.then_some(status.started_at).flatten(),
@@ -271,7 +283,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let snap = Snapshot::load(&s).unwrap();
+        let snap = Snapshot::load(&s, None).unwrap();
         assert!(!snap.team.running);
         assert_eq!(snap.tickets.todo, 1);
         // Un ticket neuf : les tests d'abord (TDD), donc le testeur dev.
@@ -288,7 +300,7 @@ mod tests {
         s.start_team(std::process::id()).unwrap();
         s.begin_step(role, Some(a.id), &first.to_string()).unwrap();
         s.gpu_started("qwen", 0).unwrap();
-        let snap = Snapshot::load(&s).unwrap();
+        let snap = Snapshot::load(&s, None).unwrap();
         assert!(snap.team.running && snap.team.gpu_busy);
         match &snap.agent(role).state {
             AgentState::Busy(act) => {
@@ -300,12 +312,38 @@ mod tests {
     }
 
     #[test]
+    fn only_the_current_project_is_counted() {
+        let mut s = Store::open_in_memory().unwrap();
+        for repo in ["hugo/cb", "hugo/jeu", "hugo/jeu"] {
+            s.create_ticket(NewTicket {
+                title: "Balle".into(),
+                repository: Some(repo.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let snap = Snapshot::load(&s, Some("hugo/cb")).unwrap();
+        assert_eq!(snap.project.as_deref(), Some("hugo/cb"));
+        assert_eq!(snap.tickets.todo, 1);
+        let waiting: usize = snap
+            .agents
+            .iter()
+            .map(|a| match &a.state {
+                AgentState::Waiting(steps) => steps.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(waiting, 1);
+        assert_eq!(Snapshot::load(&s, None).unwrap().tickets.todo, 0);
+    }
+
+    #[test]
     fn dead_team_process_shows_nobody_at_work() {
         let mut s = Store::open_in_memory().unwrap();
         // Aucun processus n'a ce numéro (au-delà de pid_max).
         s.start_team(u32::MAX - 1).unwrap();
         s.begin_step(Role::Developer, None, "code").unwrap();
-        let snap = Snapshot::load(&s).unwrap();
+        let snap = Snapshot::load(&s, None).unwrap();
         assert!(!snap.team.running);
         assert_eq!(snap.agent(Role::Developer).state, AgentState::Free);
     }

@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Commandes proposées à côté du champ, avec ce qu'elles font.
-pub const COMMANDS: [(&str, &str); 20] = [
+pub const COMMANDS: [(&str, &str); 21] = [
     ("travailler ", "Développeur sur un ticket"),
     ("relire ", "Relecteur sur la PR d'un ticket"),
     ("tester ", "Testeur dev : tests d'abord ou verdict de la CI"),
@@ -26,7 +26,11 @@ pub const COMMANDS: [(&str, &str); 20] = [
     ("matrice", "Matrice de conformité du dépôt courant"),
     ("metriques", "Métriques du projet"),
     ("audit", "Audit qualité du dépôt courant"),
-    ("depot liste", "Dépôts Forgejo accessibles"),
+    (
+        "depot liste --tous",
+        "Projets (dépôts Forgejo), en cours et archivés",
+    ),
+    ("depot choisir ", "Change de projet en cours"),
     ("modeles", "Modèles installés et modèle de chaque rôle"),
     ("competences", "Compétences de chaque poste (--voir NOM)"),
     (

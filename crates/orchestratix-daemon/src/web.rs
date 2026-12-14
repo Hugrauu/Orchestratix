@@ -108,6 +108,12 @@ fn router(state: AppState) -> Router {
     let private = Router::new()
         .route("/", get(|State(s): State<AppState>| show(s, Tab::Home)))
         .route(
+            "/projets",
+            get(|State(s): State<AppState>| show(s, Tab::Projects)).post(project_action),
+        )
+        .route("/projets/nouveau", post(new_project))
+        .route("/projets/retirer", get(confirm_removal))
+        .route(
             "/equipe",
             get(|State(s): State<AppState>| show(s, Tab::Team)),
         )
@@ -257,6 +263,7 @@ fn let_in(state: &Shared, token: &str) -> Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Home,
+    Projects,
     Team,
     Tickets,
     Metrics,
@@ -267,8 +274,9 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 8] = [
+    const ALL: [Tab; 9] = [
         Tab::Home,
+        Tab::Projects,
         Tab::Team,
         Tab::Tickets,
         Tab::Metrics,
@@ -281,6 +289,7 @@ impl Tab {
     fn path(self) -> &'static str {
         match self {
             Tab::Home => "/",
+            Tab::Projects => "/projets",
             Tab::Team => "/equipe",
             Tab::Tickets => "/tickets",
             Tab::Metrics => "/metriques",
@@ -294,6 +303,7 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Tab::Home => "Accueil",
+            Tab::Projects => "Projets",
             Tab::Team => "Équipe",
             Tab::Tickets => "Tickets",
             Tab::Metrics => "Métriques",
@@ -320,6 +330,57 @@ struct Board {
     update: Option<(Progress, String)>,
     /// Lu seulement pour l'onglet des modèles.
     models: Option<ModelsView>,
+    /// Lu seulement pour l'onglet des projets : les dépôts Forgejo, ou
+    /// l'erreur.
+    projects: Option<Result<Vec<ProjectView>, String>>,
+}
+
+/// Un projet : son dépôt Forgejo et ses tickets dans Orchestratix.
+struct ProjectView {
+    project: orchestratix_forgejo::Project,
+    /// Tickets pas encore finis.
+    open: usize,
+    /// Tickets terminés.
+    done: usize,
+}
+
+/// Lit les projets dans Forgejo (5 secondes au plus) et compte leurs
+/// tickets dans la base.
+async fn load_projects(launcher: &Launcher, base: PathBuf) -> Result<Vec<ProjectView>, String> {
+    let url = launcher
+        .setting("ORCHESTRATIX_FORGEJO_URL")
+        .unwrap_or_else(|| orchestratix_forgejo::DEFAULT_URL.into());
+    let token = launcher.setting("ORCHESTRATIX_FORGEJO_TOKEN").ok_or(
+        "jeton Forgejo inconnu (ORCHESTRATIX_FORGEJO_TOKEN dans ~/.config/orchestratix/env)",
+    )?;
+    let client = orchestratix_forgejo::ForgejoClient::new(&url, &token);
+    let projects = match tokio::time::timeout(Duration::from_secs(5), client.projects()).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return Err(format!("Forgejo ne répond pas ({url}) : {e}")),
+        Err(_) => return Err(format!("Forgejo ne répond pas ({url}) en 5 secondes")),
+    };
+    let tickets = tokio::task::spawn_blocking(move || {
+        Store::open(&base)
+            .and_then(|s| s.tickets())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(projects
+        .into_iter()
+        .map(|project| {
+            let mine = || {
+                tickets
+                    .iter()
+                    .filter(|t| !t.goal && t.repository.as_deref() == Some(&project.full_name))
+            };
+            ProjectView {
+                open: mine().filter(|t| !t.status().is_final()).count(),
+                done: mine().filter(|t| t.status() == TicketStatus::Done).count(),
+                project,
+            }
+        })
+        .collect())
 }
 
 /// Ce que montre l'onglet des modèles.
@@ -365,7 +426,8 @@ async fn load_models(launcher: &Launcher) -> ModelsView {
 
 fn load_board(state: &Shared) -> Result<Board, String> {
     let store = Store::open(&state.base).map_err(|e| e.to_string())?;
-    let snapshot = Snapshot::load(&store).map_err(|e| e.to_string())?;
+    let snapshot = Snapshot::load(&store, state.launcher().current_repository().as_deref())
+        .map_err(|e| e.to_string())?;
     let mut questions = Vec::new();
     for q in store.questions(None).map_err(|e| e.to_string())? {
         if q.answer.is_none() {
@@ -380,11 +442,14 @@ fn load_board(state: &Shared) -> Result<Board, String> {
             architectures.push((a, goal));
         }
     }
+    let repository = state.launcher().current_repository();
+    // Seuls les tickets du projet en cours, comme l'équipe.
     let tickets = store
         .tickets()
         .map_err(|e| e.to_string())?
         .into_iter()
         .filter(|t| !matches!(t.status(), TicketStatus::Done | TicketStatus::Abandoned))
+        .filter(|t| t.repository.is_none() || t.repository == repository)
         .collect();
     let metrics = metrics::compute(&store).map_err(|e| e.to_string())?;
     let machine = state
@@ -407,10 +472,11 @@ fn load_board(state: &Shared) -> Result<Board, String> {
         tickets,
         metrics,
         machine,
-        repository: state.launcher().current_repository(),
+        repository,
         runs,
         update: state.updater.as_ref().map(|u| (u.progress(), u.log_text())),
         models: None,
+        projects: None,
     })
 }
 
@@ -420,11 +486,20 @@ async fn show(state: AppState, tab: Tab) -> Response {
     } else {
         None
     };
+    let projects = if tab == Tab::Projects {
+        Some(load_projects(&state.launcher(), state.base.clone()).await)
+    } else {
+        None
+    };
     let board = tokio::task::spawn_blocking(move || load_board(&state))
         .await
         .map_err(|e| e.to_string())
         .and_then(|b| b)
-        .map(|b| Board { models, ..b });
+        .map(|b| Board {
+            models,
+            projects,
+            ..b
+        });
     match board {
         Ok(board) => Html(render_tab(tab, &board)).into_response(),
         Err(e) => (
@@ -595,7 +670,7 @@ fn new_line(form: &NewForm, repository: Option<&str>) -> Result<String, String> 
         }
         "ticket" => {
             let repository = repository
-                .ok_or("pas de dépôt courant : « depot choisir proprietaire/nom » d'abord.")?;
+                .ok_or("aucun projet en cours : choisissez-en un dans l'onglet Projets.")?;
             Ok(format!(
                 "ticket creer {} --depot {} --description {}",
                 quote(title),
@@ -618,6 +693,122 @@ async fn create(State(state): State<AppState>, Form(f): Form<NewForm>) -> Respon
         Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
         Err(e) => error_page(&e),
     }
+}
+
+#[derive(Deserialize)]
+struct NewProjectForm {
+    nom: String,
+    #[serde(default)]
+    indications: String,
+    #[serde(default)]
+    priorite: String,
+}
+
+/// Ligne de commande d'un nouveau projet. Les indications deviennent
+/// l'objectif de départ, que le chef de projet cadre avec Hugo.
+fn new_project_line(form: &NewProjectForm) -> Result<String, String> {
+    let name = form.nom.trim();
+    if name.is_empty() {
+        return Err("le nom du projet est vide.".into());
+    }
+    let priority = match form.priorite.trim() {
+        "" => "normale",
+        p @ ("basse" | "normale" | "haute" | "urgente") => p,
+        other => return Err(format!("priorité inconnue : {other}")),
+    };
+    let mut line = format!("depot creer {} --priorite {priority}", quote(name));
+    let goal = form.indications.trim();
+    if !goal.is_empty() {
+        let _ = write!(line, " --objectif {}", quote(goal));
+    }
+    Ok(line)
+}
+
+async fn new_project(State(state): State<AppState>, Form(f): Form<NewProjectForm>) -> Response {
+    let line = match new_project_line(&f) {
+        Ok(l) => l,
+        Err(e) => return error_page(&e),
+    };
+    let label = format!("nouveau projet : {}", f.nom.trim());
+    match state.launch(&label, &[line]) {
+        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
+        Err(e) => error_page(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectForm {
+    action: String,
+    nom: String,
+    #[serde(default)]
+    confirmer: String,
+}
+
+/// Ligne de commande d'une action sur un projet existant. Effacer demande
+/// le nom retapé à l'identique.
+fn project_line(form: &ProjectForm) -> Result<String, String> {
+    let name = form.nom.trim();
+    let valid = name.split_once('/').is_some_and(|(o, n)| {
+        !o.is_empty() && !n.is_empty() && !n.contains('/') && !name.contains(char::is_whitespace)
+    });
+    if !valid {
+        return Err(format!(
+            "projet « {name} » invalide : attendu proprietaire/nom"
+        ));
+    }
+    let name = quote(name);
+    match form.action.as_str() {
+        a @ ("choisir" | "archiver" | "restaurer") => Ok(format!("depot {a} {name}")),
+        "supprimer" if form.confirmer.trim() == form.nom.trim() => {
+            Ok(format!("depot supprimer {name} --confirmer {name}"))
+        }
+        "supprimer" => Err("le nom retapé ne correspond pas : rien n'a été effacé.".into()),
+        other => Err(format!("action inconnue : {other}")),
+    }
+}
+
+async fn project_action(State(state): State<AppState>, Form(f): Form<ProjectForm>) -> Response {
+    let line = match project_line(&f) {
+        Ok(l) => l,
+        Err(e) => return error_page(&e),
+    };
+    let label = format!("projet {} : {}", f.nom.trim(), f.action);
+    match state.launch(&label, &[line]) {
+        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
+        Err(e) => error_page(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RemovalQuery {
+    nom: String,
+}
+
+/// Retirer un projet : archiver (par défaut, réversible) ou effacer pour de
+/// bon, après avoir retapé son nom.
+async fn confirm_removal(Query(q): Query<RemovalQuery>) -> Response {
+    let name = escape(q.nom.trim());
+    let body = format!(
+        "{}<main><h1>Retirer le projet {name}</h1>\
+         <h2>Archiver</h2><section><p>Le dépôt Forgejo passe en lecture seule et l'équipe \
+         arrête d'y travailler. Rien n'est effacé : vous pourrez le restaurer depuis \
+         l'onglet Projets.</p>\
+         <form method=\"post\" action=\"/projets\">\
+         <input type=\"hidden\" name=\"nom\" value=\"{name}\">\
+         <button name=\"action\" value=\"archiver\">Archiver {name}</button></form></section>\
+         <h2>Supprimer définitivement</h2><section><p class=\"ko\">Efface le dépôt Forgejo \
+         (code, tickets, PR) et abandonne ses tickets en cours. Impossible à annuler.</p>\
+         <form method=\"post\" action=\"/projets\">\
+         <input type=\"hidden\" name=\"nom\" value=\"{name}\">\
+         <label>Retapez « {name} » pour confirmer\
+         <input type=\"text\" name=\"confirmer\" required autocapitalize=\"off\" \
+         autocomplete=\"off\"></label>\
+         <button class=\"danger\" name=\"action\" value=\"supprimer\">Supprimer \
+         définitivement</button></form></section>\
+         <p><a href=\"/projets\">Annuler</a></p></main>",
+        nav(Some(Tab::Projects), 0)
+    );
+    Html(page("Retirer un projet", &body, None)).into_response()
 }
 
 async fn answer(State(state): State<AppState>, Form(f): Form<AnswerForm>) -> Response {
@@ -782,7 +973,8 @@ nav a{padding:.45rem .7rem;border-radius:.4rem;text-decoration:none;color:#c9c2d
 nav a.on{background:#5b3fc4;color:#fff}\
 .badge{background:#e9d5ff;color:#2e1f4d;border-radius:1rem;padding:0 .4rem;font-size:.8rem;font-weight:bold}\
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .2rem;border-bottom:1px solid #2e2840;vertical-align:top}\
-th{font-weight:normal;color:#9a93ad;width:55%}";
+th{font-weight:normal;color:#9a93ad;width:55%}\
+.project{margin:0 0 .6rem;font-size:.9rem}";
 
 /// Page complète ; `refresh` : secondes avant rechargement automatique.
 fn page(title: &str, body: &str, refresh: Option<u32>) -> String {
@@ -836,8 +1028,10 @@ fn nav(current: Option<Tab>, questions: usize) -> String {
 fn render_tab(tab: Tab, board: &Board) -> String {
     let mut b = nav(Some(tab), board.questions.len() + board.architectures.len());
     b.push_str("<main>");
+    current_project(&mut b, board);
     match tab {
         Tab::Home => home_tab(&mut b, board),
+        Tab::Projects => projects_tab(&mut b, board),
         Tab::Team => team_tab(&mut b, board),
         Tab::Tickets => tickets_tab(&mut b, board),
         Tab::Metrics => metrics_tab(&mut b, board),
@@ -855,6 +1049,136 @@ fn render_tab(tab: Tab, board: &Board) -> String {
     let refresh =
         (tab == Tab::Update && matches!(board.update, Some((Progress::Running, _)))).then_some(3);
     page(tab.label(), &b, refresh)
+}
+
+/// Projet sur lequel l'équipe travaille, en tête de chaque onglet.
+fn current_project(b: &mut String, board: &Board) {
+    match &board.repository {
+        Some(r) => {
+            let _ = write!(
+                b,
+                "<p class=\"project\">Projet en cours : <a href=\"/projets\">{}</a></p>",
+                escape(r)
+            );
+        }
+        None => b.push_str(
+            "<p class=\"project ko\">Aucun projet en cours : l'équipe attend. \
+             <a href=\"/projets\">Choisir ou créer un projet</a></p>",
+        ),
+    }
+}
+
+/// Encode un paramètre d'adresse (`hugo/jeu` → `hugo%2Fjeu`).
+fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn projects_tab(b: &mut String, board: &Board) {
+    b.push_str("<h1>Projets</h1>");
+    let projects = match &board.projects {
+        Some(Ok(p)) => p.as_slice(),
+        Some(Err(e)) => {
+            let _ = write!(b, "<section><p class=\"ko\">{}</p></section>", escape(e));
+            &[]
+        }
+        None => &[],
+    };
+    let current = board.repository.as_deref();
+    let counts = |p: &ProjectView| format!("{} ticket(s) ouvert(s), {} terminé(s)", p.open, p.done);
+    let description = |p: &ProjectView| {
+        if p.project.description.is_empty() {
+            String::new()
+        } else {
+            format!("<br>{}", escape(&p.project.description))
+        }
+    };
+    if let Some(p) = projects
+        .iter()
+        .find(|p| Some(p.project.full_name.as_str()) == current)
+    {
+        let _ = write!(
+            b,
+            "<h2>En cours</h2><section><strong>{}</strong>{}\
+             <br><span class=\"muted\">{}</span></section>",
+            escape(&p.project.full_name),
+            description(p),
+            counts(p)
+        );
+    }
+    let others: Vec<&ProjectView> = projects
+        .iter()
+        .filter(|p| !p.project.archived && Some(p.project.full_name.as_str()) != current)
+        .collect();
+    if !others.is_empty() {
+        b.push_str("<h2>Autres projets</h2><section>");
+        for p in others {
+            let name = escape(&p.project.full_name);
+            let _ = write!(
+                b,
+                "<div class=\"q\"><strong>{name}</strong>{}\
+                 <br><span class=\"muted\">{}</span><div class=\"row\">\
+                 <form method=\"post\" action=\"/projets\">\
+                 <input type=\"hidden\" name=\"nom\" value=\"{name}\">\
+                 <button name=\"action\" value=\"choisir\">Travailler sur ce projet</button>\
+                 </form><a href=\"/projets/retirer?nom={}\">Archiver ou supprimer…</a>\
+                 </div></div>",
+                description(p),
+                counts(p),
+                url_encode(&p.project.full_name)
+            );
+        }
+        b.push_str("</section>");
+    }
+    if let Some(name) = current {
+        let _ = write!(
+            b,
+            "<p class=\"muted\"><a href=\"/projets/retirer?nom={}\">Archiver ou supprimer \
+             le projet en cours…</a></p>",
+            url_encode(name)
+        );
+    }
+    b.push_str(
+        "<h2>Nouveau projet</h2><section>\
+         <form method=\"post\" action=\"/projets/nouveau\">\
+         <input type=\"text\" name=\"nom\" required autocapitalize=\"off\" \
+         autocomplete=\"off\" placeholder=\"Nom du dépôt (lettres, chiffres, - _ .)\">\
+         <textarea name=\"indications\" rows=\"5\" placeholder=\"Indications pour le chef \
+         de projet : le jeu ou logiciel voulu, ce qui compte pour vous, les contraintes…\">\
+         </textarea><div class=\"row\"><label>Priorité <select name=\"priorite\">\
+         <option value=\"basse\">basse</option>\
+         <option value=\"normale\" selected>normale</option>\
+         <option value=\"haute\">haute</option>\
+         <option value=\"urgente\">urgente</option></select></label></div>\
+         <button>Créer le projet</button></form>\
+         <p class=\"muted\">Crée un dépôt Forgejo privé prêt pour les agents (projet Godot \
+         vide, tests en CI) avec son propre suivi de tickets, et en fait le projet en cours. \
+         Les indications deviennent l'objectif de départ : le chef de projet le cadre et vous \
+         pose ses questions.</p></section>",
+    );
+    let archived: Vec<&ProjectView> = projects.iter().filter(|p| p.project.archived).collect();
+    if !archived.is_empty() {
+        b.push_str("<h2>Archivés</h2><section>");
+        for p in archived {
+            let name = escape(&p.project.full_name);
+            let _ = write!(
+                b,
+                "<div class=\"row\"><span>{name} <span class=\"muted\">{}</span></span>\
+                 <form method=\"post\" action=\"/projets\">\
+                 <input type=\"hidden\" name=\"nom\" value=\"{name}\">\
+                 <button name=\"action\" value=\"restaurer\">Restaurer</button></form></div>",
+                counts(p)
+            );
+        }
+        b.push_str("</section>");
+    }
 }
 
 /// Équipe au travail ou arrêtée, avec le bouton qui va avec.
@@ -1021,14 +1345,6 @@ fn tickets_tab(b: &mut String, board: &Board) {
          <textarea name=\"description\" rows=\"3\" placeholder=\"Détails (facultatif)\"></textarea>\
          <button>Créer</button></form>",
     );
-    match &board.repository {
-        Some(r) => {
-            let _ = write!(b, "<p class=\"muted\">Dépôt courant : {}</p>", escape(r));
-        }
-        None => {
-            b.push_str("<p class=\"ko\">Pas de dépôt courant : commande « depot choisir ».</p>")
-        }
-    }
     b.push_str("</section>");
 
     if !s.orders.is_empty() {
@@ -1759,7 +2075,145 @@ mod tests {
             runs: Vec::new(),
             update,
             models: None,
+            projects: None,
         }
+    }
+
+    #[test]
+    fn project_actions_become_command_lines() {
+        let words = |l: String| split_words(&l).unwrap();
+        let form = |nom: &str, indications: &str, priorite: &str| NewProjectForm {
+            nom: nom.into(),
+            indications: indications.into(),
+            priorite: priorite.into(),
+        };
+        assert_eq!(
+            words(
+                new_project_line(&form(" briques ", " Un casse-briques\n3 niveaux ", "haute"))
+                    .unwrap()
+            ),
+            [
+                "depot",
+                "creer",
+                "briques",
+                "--priorite",
+                "haute",
+                "--objectif",
+                "Un casse-briques\n3 niveaux"
+            ]
+        );
+        // Sans indications : pas d'objectif, le chef de projet n'a rien à cadrer.
+        assert_eq!(
+            words(new_project_line(&form("briques", "  ", "")).unwrap()),
+            ["depot", "creer", "briques", "--priorite", "normale"]
+        );
+        assert!(new_project_line(&form("  ", "x", "")).is_err());
+        assert!(new_project_line(&form("b", "x", "folle")).is_err());
+
+        let action = |action: &str, nom: &str, confirmer: &str| ProjectForm {
+            action: action.into(),
+            nom: nom.into(),
+            confirmer: confirmer.into(),
+        };
+        assert_eq!(
+            words(project_line(&action("choisir", "hugo/cb", "")).unwrap()),
+            ["depot", "choisir", "hugo/cb"]
+        );
+        assert_eq!(
+            words(project_line(&action("archiver", "hugo/cb", "")).unwrap()),
+            ["depot", "archiver", "hugo/cb"]
+        );
+        assert_eq!(
+            words(project_line(&action("restaurer", "hugo/cb", "")).unwrap()),
+            ["depot", "restaurer", "hugo/cb"]
+        );
+        assert_eq!(
+            words(project_line(&action("supprimer", "hugo/cb", " hugo/cb ")).unwrap()),
+            ["depot", "supprimer", "hugo/cb", "--confirmer", "hugo/cb"]
+        );
+        // Effacer demande le nom retapé à l'identique.
+        assert!(project_line(&action("supprimer", "hugo/cb", "hugo/c")).is_err());
+        assert!(project_line(&action("supprimer", "hugo/cb", "")).is_err());
+        assert!(project_line(&action("choisir", "pas un dépôt", "")).is_err());
+        assert!(project_line(&action("autre", "hugo/cb", "")).is_err());
+    }
+
+    #[test]
+    fn projects_tab_shows_the_current_one_and_what_can_be_done() {
+        let project = |name: &str, archived| ProjectView {
+            project: orchestratix_forgejo::Project {
+                full_name: name.into(),
+                description: format!("Description de {name}"),
+                archived,
+            },
+            open: 2,
+            done: 5,
+        };
+        let mut b = board(None);
+        b.repository = Some("hugo/cb".into());
+        b.projects = Some(Ok(vec![
+            project("hugo/cb", false),
+            project("hugo/jeu", false),
+            project("hugo/pong", true),
+        ]));
+        let html = render_tab(Tab::Projects, &b);
+        // Le projet en cours, partout dans le bandeau et en tête de l'onglet.
+        assert!(html.contains("Projet en cours : <a href=\"/projets\">hugo/cb</a>"));
+        assert!(html.contains("Description de hugo/cb") && html.contains("2 ticket(s) ouvert(s)"));
+        // Changer de projet : un bouton par autre projet actif.
+        assert_eq!(html.matches("value=\"choisir\"").count(), 1);
+        assert!(html.contains("name=\"nom\" value=\"hugo/jeu\""));
+        // Archivés : restaurer seulement.
+        assert!(html.contains("value=\"restaurer\""));
+        // Créer : nom, indications et priorité.
+        assert!(
+            html.contains("action=\"/projets/nouveau\"") && html.contains("name=\"indications\"")
+        );
+        // Retirer passe par une page de confirmation.
+        assert!(html.contains("href=\"/projets/retirer?nom=hugo%2Fjeu\""));
+
+        b.projects = Some(Err("Forgejo ne répond pas".into()));
+        let html = render_tab(Tab::Projects, &b);
+        assert!(html.contains("Forgejo ne répond pas"));
+        b.repository = None;
+        assert!(render_tab(Tab::Home, &b).contains("Aucun projet en cours"));
+    }
+
+    #[tokio::test]
+    async fn removing_a_project_asks_for_confirmation_first() {
+        let dir = temp_dir();
+        let app = router(state(&dir));
+        let html = text(
+            app.clone()
+                .oneshot(request("GET", "/projets/retirer?nom=hugo%2Fjeu", true, ""))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(html.contains("value=\"archiver\"") && html.contains("value=\"supprimer\""));
+        assert!(html.contains("name=\"confirmer\"") && html.contains("hugo/jeu"));
+        // Nom mal retapé : rien n'est lancé.
+        let r = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/projets",
+                true,
+                "action=supprimer&nom=hugo%2Fjeu&confirmer=hugo",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = app
+            .oneshot(request(
+                "POST",
+                "/projets",
+                true,
+                "action=archiver&nom=hugo%2Fjeu",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
     }
 
     #[test]
