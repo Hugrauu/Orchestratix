@@ -807,8 +807,8 @@ def main() -> int:
     p.add_argument(
         "--sortie",
         type=Path,
-        default=Path(__file__).resolve().parent / "resultats",
-        help="dossier des résultats (défaut : benchmark/resultats du dépôt)",
+        default=Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "orchestratix/benchmark",
+        help="dossier des résultats, hors du dépôt pour ne pas bloquer la mise à jour (défaut : %(default)s)",
     )
     p.add_argument("--delai", type=int, default=1800, help="délai maximal d'un appel, en secondes (défaut : 1800)")
     a = p.parse_args()
