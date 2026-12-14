@@ -1,0 +1,19 @@
+# Forgejo joignable depuis le téléphone, à travers le VPN seulement
+# (installé par wireguard.sh dans /etc/systemd/system/).
+#
+# Forgejo n'écoute que sur 127.0.0.1:3000. Ce relais écoute sur l'adresse
+# du PC dans le VPN (10.66.0.1:3000) et passe les connexions à Forgejo.
+# Il démarre et s'arrête avec le VPN : desactiver-vpn.sh coupe aussi cet
+# accès. Rien n'est ouvert sur Internet.
+[Unit]
+Description=Orchestratix : Forgejo dans le VPN (10.66.0.1:3000)
+BindsTo=wg-quick@orchestratix.service
+After=wg-quick@orchestratix.service
+
+[Socket]
+ListenStream=10.66.0.1:3000
+# L'adresse n'existe qu'une fois le tunnel monté.
+FreeBind=true
+
+[Install]
+WantedBy=wg-quick@orchestratix.service
