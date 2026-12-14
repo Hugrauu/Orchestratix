@@ -25,7 +25,7 @@ pub use requirement::{
     VerificationId, VerificationMethod, VerificationResult, conformity_matrix,
 };
 pub use skill::{
-    DEFAULT_SKILL_BUDGET, STEPS, Skill, SkillContext, SkillOrigin, SkillSelection, SkillSet,
-    project_kinds,
+    DEFAULT_SKILL_BUDGET, DISABLED_FILE, STEPS, Skill, SkillContext, SkillOrigin, SkillSelection,
+    SkillSet, edit_disabled, parse_disabled, project_kinds,
 };
 pub use ticket::{Priority, Ticket, TicketId, TicketStatus, TransitionError};
