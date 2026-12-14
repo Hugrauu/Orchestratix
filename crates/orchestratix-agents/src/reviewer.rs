@@ -251,9 +251,12 @@ async fn review<E: Engine>(
         store,
         ticket.id,
         &config.skills,
-        Role::Reviewer,
-        &kinds,
-        &skills::ticket_text(ticket),
+        skills::Usage {
+            role: Role::Reviewer,
+            step: "relecture",
+            kinds: &kinds,
+            text: &skills::ticket_text(ticket),
+        },
         system_prompt(),
     )?;
 
@@ -728,9 +731,11 @@ mod tests {
             .into_iter()
             .map(|e| e.note)
             .collect();
-        for role in ["Développeur", "Relecteur"] {
-            let note = format!("Compétences ({role}) : godot4-gdscript");
-            assert!(notes.contains(&note), "{notes:?}");
+        for note in [
+            "Compétences (Développeur) : developpement-tdd, godot4-gdscript",
+            "Compétences (Relecteur) : godot4-gdscript, grille-de-relecture, securite-gdscript",
+        ] {
+            assert!(notes.iter().any(|n| n == note), "{notes:?}");
         }
 
         let t = store.ticket(id).unwrap();

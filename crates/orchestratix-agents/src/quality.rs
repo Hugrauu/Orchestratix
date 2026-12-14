@@ -18,7 +18,7 @@
 //!   anomalies ouvertes.
 
 use orchestratix_core::{
-    ChatMessage, Conformity, Engine, Priority, Requirement, RequirementId, RequirementStatus,
+    ChatMessage, Conformity, Engine, Priority, Requirement, RequirementId, RequirementStatus, Role,
     Ticket, TicketId, TicketStatus, Verification, VerificationId, VerificationMethod,
 };
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
@@ -26,8 +26,8 @@ use orchestratix_scheduler::GpuQueue;
 use orchestratix_store::{NewTicket, Store, StoreError};
 use serde::Deserialize;
 
-use crate::llm;
 use crate::manager::{ManagerConfig, ManagerError};
+use crate::{llm, skills};
 
 /// Préfixe du titre des anomalies de sécurité.
 pub const SECURITY_PREFIX: &str = "[SÉCU]";
@@ -47,10 +47,22 @@ async fn verdict<E: Engine>(
     queue: &GpuQueue<E>,
     store: &mut Store,
     ticket: &Ticket,
-    system: &str,
+    (step, system): (&str, &str),
     prompt: String,
     config: &ManagerConfig,
 ) -> Result<Result<String, String>, ManagerError> {
+    let system = skills::system_with_skills(
+        store,
+        ticket.id,
+        &config.skills,
+        skills::Usage {
+            role: Role::QualityManager,
+            step,
+            kinds: &[],
+            text: &skills::ticket_text(ticket),
+        },
+        system.to_owned(),
+    )?;
     let answer = llm::ask(
         queue,
         store,
@@ -118,7 +130,15 @@ pub async fn smart_review<E: Engine>(
         r.priority,
         r.version.as_deref().unwrap_or("?")
     );
-    verdict(queue, store, objective, SMART_PROMPT, prompt, config).await
+    verdict(
+        queue,
+        store,
+        objective,
+        ("smart", SMART_PROMPT),
+        prompt,
+        config,
+    )
+    .await
 }
 
 /// Vérifications d'un objectif pas encore relues par la qualité.
@@ -201,7 +221,16 @@ pub async fn review_verifications<E: Engine>(
                 r.id, r.statement, r.criterion
             ));
         }
-        match verdict(queue, store, &goal, TEST_REVIEW_PROMPT, prompt, config).await? {
+        match verdict(
+            queue,
+            store,
+            &goal,
+            ("verifications", TEST_REVIEW_PROMPT),
+            prompt,
+            config,
+        )
+        .await?
+        {
             Ok(note) => {
                 store.review_verification(v.id, true, &note)?;
                 accepted.push(v.id);
