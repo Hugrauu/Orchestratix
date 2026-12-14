@@ -1,0 +1,20 @@
+# Réglages de SearXNG pour Orchestratix (les autres valeurs sont celles de
+# SearXNG). La clé secrète vient de SEARXNG_SECRET (compose.yml).
+use_default_settings: true
+
+general:
+  instance_name: "Orchestratix"
+
+server:
+  # Seuls les agents de la machine l'interrogent : pas de limite anti-robots
+  # (elle refuserait leurs requêtes), pas de proxy d'images.
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  # Le format JSON est celui que lisent les agents.
+  formats:
+    - html
+    - json

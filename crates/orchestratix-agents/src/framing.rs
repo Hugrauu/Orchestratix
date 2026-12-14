@@ -443,6 +443,7 @@ fn ask_params<'a>(
         priority: goal.priority,
         ticket: goal.id,
         role: (!questions_round).then_some(Role::ProjectManager),
+        web: config.web.for_role(Role::ProjectManager),
     }
 }
 

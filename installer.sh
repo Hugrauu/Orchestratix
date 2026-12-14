@@ -8,7 +8,8 @@
 #
 # Étapes : paquets système et Docker, Rust, compilation d'Orchestratix,
 # l'interface graphique et son entrée dans le menu d'Ubuntu, Ollama et le
-# modèle, Forgejo et son exécuteur de CI (Docker), comptes,
+# modèle, Forgejo et son exécuteur de CI (Docker), SearXNG pour la
+# recherche web des agents (Docker), comptes,
 # jetons, dépôt de jeu prêt pour les agents, variables d'environnement,
 # service orchestratixd et VPN WireGuard pour le téléphone.
 #
@@ -32,6 +33,9 @@ PASSWORD_FILE=$CONFIG_DIR/forgejo-mots-de-passe
 FORGEJO_URL=http://127.0.0.1:3000
 COMPOSE_FILE=$ROOT/deploy/forgejo/compose.yml
 RUNNER_DIR=$ROOT/deploy/forgejo/runner
+SEARXNG_COMPOSE=$ROOT/deploy/searxng/compose.yml
+SEARXNG_URL=http://127.0.0.1:8888
+SEARXNG_SECRET_FILE=$CONFIG_DIR/searxng-secret
 BIN_DIR=$HOME/.local/bin
 ORCH=$BIN_DIR/orchestratix
 
@@ -51,6 +55,9 @@ AVEC_MODELE=1
 AVEC_FORGEJO=1
 AVEC_INTERFACE=1
 AVEC_GODOT=1
+# Recherche web en lecture seule des agents : vide = garder le choix déjà
+# fait (oui à la première installation).
+AVEC_RECHERCHE=""
 # Godot local, pour le banc d'essai des modèles (benchmark/) et pour lancer
 # le jeu : même version que la CI des agents (tests-godot.yml).
 GODOT_VERSION=4.7.2
@@ -78,6 +85,9 @@ Usage : ./installer.sh [options]
   --sans-forgejo      ne pas déployer Forgejo ni l'exécuteur de CI
   --sans-interface    ne pas installer la fenêtre orchestratix-bureau
   --sans-godot        ne pas installer Godot $GODOT_VERSION dans ~/.local/bin/godot
+  --sans-recherche-web couper la recherche web des agents (SearXNG) ; retenu
+                      jusqu'à --recherche-web
+  --recherche-web     rouvrir la recherche web des agents
   --hote ADRESSE      adresse publique de la box : crée le VPN WireGuard du
                       téléphone (retenue pour les fois suivantes)
   --restaurer FICHIER reprendre une sauvegarde de deploy/sauvegarde/sauvegarder.sh
@@ -100,6 +110,8 @@ while [ $# -gt 0 ]; do
         --sans-forgejo) AVEC_FORGEJO=0 ;;
         --sans-interface) AVEC_INTERFACE=0 ;;
         --sans-godot) AVEC_GODOT=0 ;;
+        --sans-recherche-web) AVEC_RECHERCHE=0 ;;
+        --recherche-web) AVEC_RECHERCHE=1 ;;
         --aide|-h|--help) aide; exit 0 ;;
         *) echo "Option inconnue : $1" >&2; aide >&2; exit 2 ;;
     esac
@@ -167,7 +179,7 @@ fi
 # ---------------------------------------------------------------- Docker
 DOCKER=(docker)
 RECONNEXION=0
-if [ "$AVEC_FORGEJO" = 1 ] || [ -n "$RESTAURER" ]; then
+if [ "$AVEC_FORGEJO" = 1 ] || [ "$AVEC_RECHERCHE" != 0 ] || [ -n "$RESTAURER" ]; then
     etape "Docker"
     sudo systemctl enable --now docker >/dev/null 2>&1 || true
     if ! id -nG "$USER" | tr ' ' '\n' | grep -x docker >/dev/null; then
@@ -206,6 +218,9 @@ if [ -f "$ENV_FILE" ]; then
     [ "$MODELE_DONNE" = 1 ] || MODELE=${ORCHESTRATIX_MODELE:-$MODELE}
     [ "$DEPOT_DONNE" = 1 ] || DEPOT_COMPLET=${ORCHESTRATIX_DEPOT:-}
     [ -n "$HOTE" ] || HOTE=${ORCHESTRATIX_VPN_HOTE:-}
+    if [ -z "$AVEC_RECHERCHE" ] && [ "${ORCHESTRATIX_RECHERCHE_WEB:-}" = non ]; then
+        AVEC_RECHERCHE=0
+    fi
     for agent in "${AGENTS[@]}"; do
         variable=ORCHESTRATIX_FORGEJO_TOKEN_${agent#*:}
         JETONS[${agent#*:}]=${!variable:-}
@@ -478,6 +493,37 @@ EOF
     fi
 fi
 
+# ---------------------------------------------------------------- Recherche web
+# Les agents se documentent sur le web (lecture seule) par un SearXNG
+# local : seules leurs requêtes sortent, et c'est noté dans le ticket.
+[ -n "$AVEC_RECHERCHE" ] || AVEC_RECHERCHE=1
+RECHERCHE_WEB=non
+if [ "$AVEC_RECHERCHE" = 1 ]; then
+    etape "Recherche web (SearXNG)"
+    if [ ! -s "$SEARXNG_SECRET_FILE" ]; then
+        (umask 077 && openssl rand -hex 32 >"$SEARXNG_SECRET_FILE")
+    fi
+    SEARXNG_SECRET=$(cat "$SEARXNG_SECRET_FILE") \
+        "${DOCKER[@]}" compose -f "$SEARXNG_COMPOSE" up -d --quiet-pull
+    if attendre "$SEARXNG_URL/healthz" 120; then
+        RECHERCHE_WEB=$SEARXNG_URL
+        if curl -fsS "$SEARXNG_URL/search?q=godot&format=json" | grep -q '"results"'; then
+            info "SearXNG sur $SEARXNG_URL : recherche d'essai réussie."
+        else
+            attention "SearXNG répond mais la recherche d'essai a échoué (orchestratix outils --essai godot)."
+        fi
+    else
+        RECHERCHE_WEB=$SEARXNG_URL
+        attention "SearXNG ne démarre pas : docker logs orchestratix-searxng"
+    fi
+else
+    etape "Recherche web coupée (--sans-recherche-web)"
+    if "${DOCKER[@]}" inspect orchestratix-searxng >/dev/null 2>&1; then
+        SEARXNG_SECRET=x "${DOCKER[@]}" compose -f "$SEARXNG_COMPOSE" down >/dev/null 2>&1 || true
+        info "SearXNG arrêté."
+    fi
+fi
+
 # ---------------------------------------------------------------- Environnement
 etape "Variables d'environnement"
 if [ -z "$WEB_JETON" ]; then
@@ -485,7 +531,7 @@ if [ -z "$WEB_JETON" ]; then
 fi
 [ -n "$DEPOT_COMPLET" ] || DEPOT_COMPLET=$UTILISATEUR/$DEPOT
 # Les réglages ajoutés à la main (modèle d'un rôle, journal…) sont gardés.
-GERES='^export ORCHESTRATIX_(OLLAMA_URL|FORGEJO_URL|FORGEJO_TOKEN(_[A-Z_]+)?|MODELE|REFLEXION|DEPOT|WEB_ADRESSE|WEB_JETON|SOURCES|VPN_HOTE)='
+GERES='^export ORCHESTRATIX_(OLLAMA_URL|FORGEJO_URL|FORGEJO_TOKEN(_[A-Z_]+)?|MODELE|REFLEXION|DEPOT|WEB_ADRESSE|WEB_JETON|SOURCES|VPN_HOTE|RECHERCHE_WEB)='
 AJOUTS=""
 if [ -f "$ENV_FILE" ]; then
     AJOUTS=$(grep -E '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -Ev "$GERES" || true)
@@ -509,6 +555,9 @@ export ORCHESTRATIX_WEB_JETON=$WEB_JETON
 export ORCHESTRATIX_SOURCES=$ROOT
 # Adresse publique de la box, pour le VPN du téléphone (--hote).
 export ORCHESTRATIX_VPN_HOTE=$HOTE
+# Recherche web des agents, en lecture seule (« non » : coupée). Outils
+# coupés par poste : « orchestratix outils ».
+export ORCHESTRATIX_RECHERCHE_WEB=$RECHERCHE_WEB
 EOF
 for agent in "${AGENTS[@]}"; do
     suffixe=${agent#*:}
@@ -590,6 +639,7 @@ cat <<EOF
     Commande     $ORCH
     Interface    menu des applications › Orchestratix (ou orchestratix-bureau)
     Page web     http://${ORCHESTRATIX_WEB_ADRESSE:-$WEB_ADRESSE}
+    Recherche    $RECHERCHE_WEB  (recherche web des agents : orchestratix outils)
     Sauvegarde   deploy/sauvegarde/sauvegarder.sh  (avant un changement de machine)
 
     Ouvrez un nouveau terminal, puis par exemple :

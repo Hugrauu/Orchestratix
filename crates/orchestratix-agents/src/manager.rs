@@ -68,6 +68,9 @@ pub struct ManagerConfig {
     /// Compétences de l'équipe : chaque appel ajoute celles du poste qui
     /// travaille (chef de projet, responsable dev…).
     pub skills: SkillSet,
+    /// Recherche web en lecture seule (coupée si SearXNG n'est pas
+    /// configuré, ou par poste).
+    pub web: crate::web::WebAccess,
 }
 
 impl Default for ManagerConfig {
@@ -83,6 +86,7 @@ impl Default for ManagerConfig {
             max_restarts: 2,
             max_requirements: 12,
             skills: SkillSet::default(),
+            web: crate::web::WebAccess::default(),
         }
     }
 }
@@ -341,6 +345,7 @@ async fn plan<E: Engine>(
             priority: goal.priority,
             ticket: goal.id,
             role: Some(Role::ProjectManager),
+            web: config.web.for_role(Role::ProjectManager),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {
@@ -533,6 +538,7 @@ Le travail demandé doit être nettement plus petit : moins de fichiers, des fic
             priority: ticket.priority,
             ticket: id,
             role: Some(Role::ProjectManager),
+            web: config.web.for_role(Role::ProjectManager),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {

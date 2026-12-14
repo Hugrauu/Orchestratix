@@ -1,0 +1,36 @@
+# Recherche web des agents : SearXNG, un métamoteur installé sur la machine.
+#
+# Lancé par ../../installer.sh ; à la main :
+#   SEARXNG_SECRET=$(cat ~/.config/orchestratix/searxng-secret) \
+#     docker compose -f deploy/searxng/compose.yml up -d
+#
+# Lecture seule : les agents n'envoient que leurs requêtes de recherche, et
+# SearXNG n'écoute que sur 127.0.0.1:8888 (ni le réseau local, ni le VPN).
+name: orchestratix-recherche
+
+services:
+  searxng:
+    image: ${SEARXNG_IMAGE:-docker.io/searxng/searxng:latest}
+    container_name: orchestratix-searxng
+    restart: unless-stopped
+    environment:
+      SEARXNG_BASE_URL: http://127.0.0.1:8888/
+      # IPv4 dans le conteneur : SearXNG écoute sinon en IPv6 seulement
+      # et ne démarre pas si IPv6 est coupé.
+      GRANIAN_HOST: 0.0.0.0
+      # Clé propre à la machine, tirée au hasard par installer.sh.
+      SEARXNG_SECRET: ${SEARXNG_SECRET:?SEARXNG_SECRET manquant (voir installer.sh)}
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+      - searxng-cache:/var/cache/searxng
+    ports:
+      - "127.0.0.1:8888:8080"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+
+volumes:
+  searxng-cache:

@@ -15,6 +15,29 @@ pub enum ChatRole {
     User,
     /// Réponse du modèle.
     Assistant,
+    /// Résultat d'un outil appelé par le modèle (voir [`ToolCall`]).
+    Tool,
+}
+
+/// Outil que le modèle peut appeler au lieu de répondre tout de suite
+/// (recherche web, lecture de page…).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSpec {
+    /// Nom de l'outil, tel que le modèle l'appelle.
+    pub name: String,
+    /// Ce que fait l'outil et quand s'en servir.
+    pub description: String,
+    /// Schéma JSON des arguments, sous forme de texte JSON.
+    pub parameters: String,
+}
+
+/// Appel d'un outil demandé par le modèle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    /// Nom de l'outil.
+    pub name: String,
+    /// Arguments, sous forme d'objet JSON en texte.
+    pub arguments: String,
 }
 
 /// Un message d'une conversation.
@@ -24,6 +47,10 @@ pub struct ChatMessage {
     pub role: ChatRole,
     /// Contenu textuel.
     pub content: String,
+    /// Outils que le modèle demande d'appeler (réponse du modèle seulement).
+    pub tool_calls: Vec<ToolCall>,
+    /// Outil dont ce message est le résultat ([`ChatRole::Tool`] seulement).
+    pub tool_name: Option<String>,
 }
 
 impl ChatMessage {
@@ -32,6 +59,8 @@ impl ChatMessage {
         Self {
             role: ChatRole::System,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_name: None,
         }
     }
 
@@ -40,6 +69,8 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_name: None,
         }
     }
 
@@ -48,6 +79,18 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_name: None,
+        }
+    }
+
+    /// Résultat de l'outil `name`, rendu au modèle.
+    pub fn tool(name: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Tool,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_name: Some(name.into()),
         }
     }
 }
@@ -70,6 +113,8 @@ pub struct ChatRequest {
     /// Nombre maximal de tokens générés ; `None` laisse le moteur décider
     /// (sans limite chez Ollama, au risque d'une réponse qui ne finit jamais).
     pub max_tokens: Option<u32>,
+    /// Outils que le modèle peut appeler ; vide : aucun.
+    pub tools: Vec<ToolSpec>,
 }
 
 impl ChatRequest {
@@ -82,6 +127,7 @@ impl ChatRequest {
             context_tokens: None,
             json_schema: None,
             max_tokens: None,
+            tools: Vec::new(),
         }
     }
 }

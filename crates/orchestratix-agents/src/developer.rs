@@ -55,6 +55,9 @@ pub struct DeveloperConfig {
     pub attempts: u32,
     /// Compétences de l'équipe (celles du développeur sont ajoutées au prompt).
     pub skills: SkillSet,
+    /// Recherche web en lecture seule (coupée si SearXNG n'est pas
+    /// configuré, ou par poste).
+    pub web: crate::web::WebAccess,
 }
 
 impl Default for DeveloperConfig {
@@ -69,6 +72,7 @@ impl Default for DeveloperConfig {
             max_file_chars: 60_000,
             attempts: 2,
             skills: SkillSet::default(),
+            web: crate::web::WebAccess::default(),
         }
     }
 }
@@ -318,6 +322,7 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
             priority: ticket.priority,
             ticket: ticket.id,
             role: Some(Role::Developer),
+            web: config.web.for_role(Role::Developer),
         },
         messages,
         |raw| {
