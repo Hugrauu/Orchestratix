@@ -28,6 +28,7 @@ pub mod test_team;
 pub mod tester;
 #[cfg(test)]
 mod testing;
+pub mod web;
 
 pub use developer::{DeveloperConfig, DeveloperError, DeveloperOutcome, work_on_ticket};
 pub use integrator::{IntegrationOutcome, IntegratorConfig, IntegratorError, integrate_ticket};

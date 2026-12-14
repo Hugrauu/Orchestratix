@@ -1,6 +1,6 @@
 # Orchestratix
 
-Orchestratix fait travailler les agents IA locaux d'Hugo comme les employés d'une entreprise de développement logiciel. Hugo est le directeur : il donne un objectif, répond aux questions du chef de projet, valide le cahier des charges et fait la recette. L'équipe d'agents fait le reste, seule : tickets, tests d'abord (TDD), code, relecture, intégration continue et livraison, sur une forge Forgejo locale, avec des modèles servis par Ollama. Rien ne part dans le cloud.
+Orchestratix fait travailler les agents IA locaux d'Hugo comme les employés d'une entreprise de développement logiciel. Hugo est le directeur : il donne un objectif, répond aux questions du chef de projet, valide le cahier des charges et fait la recette. L'équipe d'agents fait le reste, seule : tickets, tests d'abord (TDD), code, relecture, intégration continue et livraison, sur une forge Forgejo locale, avec des modèles servis par Ollama. Rien ne part dans le cloud, sauf les recherches web en lecture seule des agents (voir plus bas).
 
 > Projet privé. Aucune licence n'est accordée.
 
@@ -21,9 +21,10 @@ cd ~/Depots/Orchestratix
 3. **Godot 4.7.2** (version officielle, la même que la CI des agents) avec la commande `godot` : pour le banc d'essai des modèles et pour lancer le jeu.
 4. **Ollama** : installé ou mis à jour (0.30 au moins), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement du modèle des agents (environ 24 Go).
 5. **Forgejo** : la forge (version 15 LTS) et son exécuteur de CI, dans Docker, sur http://127.0.0.1:3000 seulement ; votre compte administrateur et un compte par agent, chacun avec son jeton ; un dépôt de jeu privé (projet Godot 4 vide et tests GUT en CI) prêt pour l'équipe.
-6. **Réglages** : `~/.config/orchestratix/env` (adresses, jetons, modèle, dépôt courant), chargé par `~/.bashrc` et lu par la fenêtre et le service.
-7. **Service** : `orchestratixd`, service systemd de l'utilisateur, démarré avec la machine même sans session ouverte ; il sert la page web de pilotage.
-8. **VPN du téléphone** (avec `--hote`, retenu pour les fois suivantes) : WireGuard entre le PC et le téléphone, et deux QR codes à scanner.
+6. **Recherche web** : SearXNG, un métamoteur, dans Docker sur http://127.0.0.1:8888 seulement, pour que les agents se documentent (voir « Recherche web des agents »).
+7. **Réglages** : `~/.config/orchestratix/env` (adresses, jetons, modèle, dépôt courant), chargé par `~/.bashrc` et lu par la fenêtre et le service.
+8. **Service** : `orchestratixd`, service systemd de l'utilisateur, démarré avec la machine même sans session ouverte ; il sert la page web de pilotage.
+9. **VPN du téléphone** (avec `--hote`, retenu pour les fois suivantes) : WireGuard entre le PC et le téléphone, et deux QR codes à scanner.
 
 À la fin, le script liste ce qu'il ne peut pas faire lui-même, par exemple :
 
@@ -31,7 +32,7 @@ cd ~/Depots/Orchestratix
 - rediriger le port UDP 51820 de la box vers le PC (Freebox : Paramètres de la Freebox › Gestion des ports) et lui donner un bail DHCP statique ;
 - se déconnecter et se reconnecter une fois, pour utiliser Docker sans sudo.
 
-Options utiles (`./installer.sh --aide`) : `--modele NOM`, `--depot NOM`, `--sans-modele`, `--sans-interface`, `--sans-forgejo`, `--sans-ollama`, `--sans-godot`.
+Options utiles (`./installer.sh --aide`) : `--modele NOM`, `--depot NOM`, `--sans-modele`, `--sans-interface`, `--sans-forgejo`, `--sans-ollama`, `--sans-godot`, `--sans-recherche-web` (retenu jusqu'à `--recherche-web`).
 
 Pour la mise à jour courante, le bouton « Mettre à jour » de la page web suffit (git pull, recompilation, redémarrage du service, sans sudo). Relancez `./installer.sh` quand une mise à jour touche aux paquets, à Ollama ou à Forgejo.
 
@@ -54,6 +55,19 @@ cd ~/Depots/Orchestratix
 ```
 
 Tout revient à l'identique : mêmes comptes, mêmes jetons, mêmes dépôts, même historique, et le téléphone se reconnecte sans rien rescanner. Il ne reste qu'à rediriger le port de la box vers la nouvelle adresse locale du PC. Si Orchestratix a déjà des données sur la nouvelle machine, la restauration refuse de les remplacer, sauf avec `--ecraser` (les anciens réglages et l'ancienne base sont alors mis de côté).
+
+### Recherche web des agents
+
+Tous les postes peuvent se documenter sur le web pendant leur travail, avec deux outils en lecture seule : `recherche_web` (par le SearXNG local) et `lire_page` (texte d'une page publique ; les adresses locales et privées, Forgejo ou la box par exemple, sont refusées). Rien n'est publié et aucun code ne sort : seules les requêtes de recherche et les adresses lues partent sur Internet. Chaque recherche et chaque page lue est notée dans le journal du ticket (« Web (Poste) : … »).
+
+```sh
+orchestratix outils                                         # outils de chaque poste
+orchestratix outils --poste developpeur --desactiver lire_page
+orchestratix outils --poste tous --activer recherche_web
+orchestratix outils --essai "casse-briques game design"     # recherche d'essai
+```
+
+Les outils coupés sont dans `~/.config/orchestratix/outils-desactives.txt`, relu à chaque appel : une équipe lancée suit le changement. `ORCHESTRATIX_RECHERCHE_WEB=non` coupe tout.
 
 ## Au quotidien
 

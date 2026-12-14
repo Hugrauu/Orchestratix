@@ -13,6 +13,7 @@ orchestratix-core.workspace = true
 orchestratix-scheduler.workspace = true
 orchestratix-store.workspace = true
 orchestratix-forgejo.workspace = true
+orchestratix-web.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

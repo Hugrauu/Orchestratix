@@ -19,6 +19,7 @@ orchestratix-store = { path = "crates/orchestratix-store" }
 orchestratix-forgejo = { path = "crates/orchestratix-forgejo" }
 orchestratix-agents = { path = "crates/orchestratix-agents" }
 orchestratix-view = { path = "crates/orchestratix-view" }
+orchestratix-web = { path = "crates/orchestratix-web" }
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "signal", "sync"] }
 # Ollama tourne en local en HTTP simple : pas besoin de TLS.
 reqwest = { version = "0.13", default-features = false, features = ["json", "query"] }

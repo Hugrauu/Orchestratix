@@ -19,7 +19,9 @@ pub mod ticket;
 pub const DEFAULT_MODEL: &str = "qwen3.6:35b-a3b";
 
 pub use agent::{AgentId, AgentProfile, Role, Team};
-pub use engine::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason};
+pub use engine::{
+    ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason, ToolCall, ToolSpec,
+};
 pub use requirement::{
     Conformity, ConformityRow, Moscow, Requirement, RequirementId, RequirementStatus, Verification,
     VerificationId, VerificationMethod, VerificationResult, conformity_matrix,
