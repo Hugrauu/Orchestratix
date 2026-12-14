@@ -23,8 +23,9 @@ use std::collections::BTreeSet;
 
 use orchestratix_core::documents::requirement_refs;
 use orchestratix_core::{
-    ChatMessage, Engine, Moscow, Priority, Requirement, RequirementId, RequirementStatus, Ticket,
-    TicketId, TicketStatus, Verification, VerificationId, VerificationMethod,
+    ChatMessage, Engine, Moscow, Priority, Requirement, RequirementId, RequirementStatus, Role,
+    Ticket, TicketId, TicketStatus, Verification, VerificationId, VerificationMethod,
+    project_kinds,
 };
 use orchestratix_forgejo::{CiState, ForgejoClient};
 use orchestratix_scheduler::GpuQueue;
@@ -33,8 +34,8 @@ use serde::Deserialize;
 use tracing::info;
 
 use crate::developer::repository_context;
-use crate::llm;
 use crate::manager::{ManagerConfig, ManagerError, repo_of};
+use crate::{llm, skills};
 
 /// Préfixe du titre d'une anomalie ouverte par le testeur.
 fn anomaly_prefix(v: VerificationId) -> String {
@@ -215,6 +216,18 @@ pub async fn plan_verification<E: Engine>(
         }
     }
     let max = config.max_requirements;
+    let system = skills::system_with_skills(
+        store,
+        goal.id,
+        &config.skills,
+        skills::Usage {
+            role: Role::TestLead,
+            step: "plan-verification",
+            kinds: &[],
+            text: &skills::ticket_text(&goal),
+        },
+        plan_system_prompt(max),
+    )?;
     let answer = llm::ask(
         queue,
         store,
@@ -228,10 +241,7 @@ pub async fn plan_verification<E: Engine>(
             priority: goal.priority,
             ticket: goal.id,
         },
-        vec![
-            ChatMessage::system(plan_system_prompt(max)),
-            ChatMessage::user(prompt),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| parse_plan(raw, max, &todo),
     )
     .await;
@@ -443,6 +453,7 @@ pub async fn run_campaign<E: Engine>(
         .await?
         .ok_or_else(|| ManagerError::NotReady(format!("pas de branche {branch}")))?;
     let tree = forge.tree(&repo, &commit).await?;
+    let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
     let mut report = Campaign {
         commit: commit.clone(),
         ..Default::default()
@@ -508,7 +519,7 @@ pub async fn run_campaign<E: Engine>(
                     );
                 }
                 let ctx = context.as_deref().unwrap_or_default();
-                judge(queue, store, &global, &v, ctx, config).await?
+                judge(queue, store, &global, &v, (ctx, &kinds), config).await?
             }
             VerificationMethod::Demonstration => continue,
         };
@@ -601,6 +612,16 @@ const VERDICT_SCHEMA: &str = r#"{
   "required": ["verdict", "reason"]
 }"#;
 
+const JUDGE_PROMPT: &str =
+    "Tu es testeur dans une équipe logicielle. Tu exécutes une vérification par \
+inspection ou analyse : tu lis le code du dépôt et tu dis si le critère de réussite est atteint.
+
+Réponds uniquement avec un objet JSON de la forme {\"verdict\": \"ok\", \"reason\": \"…\"}.
+- verdict \"ok\" seulement si le code montre clairement que le critère est atteint ; \"ko\" sinon.
+- reason : en une à trois phrases, ce que tu as constaté, avec les fichiers et les valeurs. \
+Si ko, ce qu'il faut corriger.
+- Tout est écrit en français.";
+
 /// Inspection ou analyse par le modèle. `Ok(note)` si la vérification
 /// réussit, `Err(raison)` sinon.
 async fn judge<E: Engine>(
@@ -608,7 +629,7 @@ async fn judge<E: Engine>(
     store: &mut Store,
     global: &Ticket,
     v: &Verification,
-    context: &str,
+    (context, kinds): (&str, &[&str]),
     config: &ManagerConfig,
 ) -> Result<Result<String, String>, ManagerError> {
     let mut prompt = format!(
@@ -623,6 +644,19 @@ async fn judge<E: Engine>(
         ));
     }
     prompt.push_str(&format!("\n# Dépôt (branche principale)\n\n{context}"));
+    let text = format!("{}\n{}\n{}", v.title, v.procedure, v.success_criterion);
+    let system = skills::system_with_skills(
+        store,
+        global.id,
+        &config.skills,
+        skills::Usage {
+            role: Role::Tester,
+            step: "campagne",
+            kinds,
+            text: &text,
+        },
+        JUDGE_PROMPT.to_owned(),
+    )?;
     let answer = llm::ask(
         queue,
         store,
@@ -636,20 +670,7 @@ async fn judge<E: Engine>(
             priority: global.priority,
             ticket: global.id,
         },
-        vec![
-            ChatMessage::system(
-                "Tu es testeur dans une équipe logicielle. Tu exécutes une vérification par \
-inspection ou analyse : tu lis le code du dépôt et tu dis si le critère de réussite est atteint.
-
-Réponds uniquement avec un objet JSON de la forme {\"verdict\": \"ok\", \"reason\": \"…\"}.
-- verdict \"ok\" seulement si le code montre clairement que le critère est atteint ; \"ko\" sinon.
-- reason : en une à trois phrases, ce que tu as constaté, avec les fichiers et les valeurs. \
-Si ko, ce qu'il faut corriger.
-- Tout est écrit en français."
-                    .to_string(),
-            ),
-            ChatMessage::user(prompt),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {
             #[derive(Deserialize)]
             struct Raw {

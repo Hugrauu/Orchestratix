@@ -14,7 +14,8 @@
 use std::collections::BTreeSet;
 
 use orchestratix_core::{
-    ChatMessage, Engine, Moscow, Requirement, RequirementId, Ticket, TicketId, TicketStatus,
+    ChatMessage, Engine, Moscow, Requirement, RequirementId, Role, Ticket, TicketId, TicketStatus,
+    project_kinds,
 };
 use orchestratix_forgejo::{ForgejoClient, RepoRef};
 use orchestratix_scheduler::GpuQueue;
@@ -22,11 +23,11 @@ use orchestratix_store::{Framing, Store};
 use tracing::{info, warn};
 
 use crate::developer::repository_context;
-use crate::llm;
 use crate::manager::{
     GoalPlan, ManagerConfig, ManagerError, TASK_RULES, Task, check_tasks, create_tasks, cut,
     list_ids, parse_decision, repo_of,
 };
+use crate::{llm, skills};
 
 /// Découpe un ticket global en tâches planifiées.
 pub async fn split_global<E: Engine>(
@@ -117,11 +118,11 @@ async fn split<E: Engine>(
         .collect::<Result<_, _>>()?;
     let info = forge.repository(repo).await?;
     let architecture = crate::architect::approved_text(store, global.id)?;
-    let (context, is_godot) = if info.empty {
-        ("(dépôt vide)".to_string(), false)
+    let (context, kinds) = if info.empty {
+        ("(dépôt vide)".to_string(), Vec::new())
     } else {
         let tree = forge.tree(repo, &info.default_branch).await?;
-        let is_godot = tree.iter().any(|f| f.path.ends_with("project.godot"));
+        let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
         let context = repository_context(
             forge,
             repo,
@@ -130,7 +131,7 @@ async fn split<E: Engine>(
             config.max_context_chars,
         )
         .await?;
-        (context, is_godot)
+        (context, kinds)
     };
 
     let mut prompt = format!(
@@ -165,6 +166,18 @@ async fn split<E: Engine>(
     prompt.push_str(&format!("\n# Dépôt {repo}\n\n{context}"));
 
     let max = config.max_tickets;
+    let system = skills::system_with_skills(
+        store,
+        global.id,
+        &config.skills,
+        skills::Usage {
+            role: Role::DevLead,
+            step: "decoupage",
+            kinds: &kinds,
+            text: &skills::ticket_text(global),
+        },
+        split_system_prompt(max),
+    )?;
     let answer = llm::ask(
         queue,
         store,
@@ -178,10 +191,7 @@ async fn split<E: Engine>(
             priority: global.priority,
             ticket: global.id,
         },
-        vec![
-            ChatMessage::system(split_system_prompt(max, is_godot)),
-            ChatMessage::user(prompt),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {
             let (_, reason, tasks) = parse_decision(raw, &["plan"])?;
             check_tasks(&tasks, 1, max)?;
@@ -261,8 +271,8 @@ const TASKS_SCHEMA: &str = r#"{
   "required": ["decision", "reason", "tickets"]
 }"#;
 
-fn split_system_prompt(max: usize, is_godot: bool) -> String {
-    let mut s = format!(
+fn split_system_prompt(max: usize) -> String {
+    format!(
         "Tu es responsable du développement dans une équipe logicielle autonome (un développeur, \
 un relecteur, un testeur). Le chef de projet te confie un ticket global et les exigences qu'il \
 doit satisfaire ; tu le découpes en tâches de développement.
@@ -280,15 +290,7 @@ qu'elle décrit ; une tâche ne la contredit pas.
 - Au plus {max} tâches, dans l'ordre où elles doivent être faites : une tâche ne dépend que des \
 précédentes. Commence par le strict minimum qui fonctionne.
 {TASK_RULES}"
-    );
-    if is_godot {
-        s.push_str(
-            "
-- C'est un projet Godot 4 en GDScript : scènes (.tscn) et scripts (.gd) écrits à la main, \
-syntaxe Godot 4 uniquement.",
-        );
-    }
-    s
+    )
 }
 
 #[cfg(test)]

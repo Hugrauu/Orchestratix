@@ -17,7 +17,9 @@
 
 use std::time::Duration;
 
-use orchestratix_core::{ChatMessage, Engine, Ticket, TicketId, TicketStatus};
+use orchestratix_core::{
+    ChatMessage, Engine, Role, SkillSet, Ticket, TicketId, TicketStatus, project_kinds,
+};
 use orchestratix_forgejo::{
     CiCheck, Commit, FileChange, ForgejoClient, ForgejoError, RepoRef, TreeFile,
 };
@@ -30,7 +32,7 @@ use crate::ci;
 use crate::developer::{free_branch, repository_context};
 use crate::godot_ci::{TEST_DIR, WORKFLOW_PATH};
 use crate::guard::check_path;
-use crate::llm;
+use crate::{llm, skills};
 
 /// Réglages de l'agent testeur.
 #[derive(Debug, Clone)]
@@ -55,6 +57,8 @@ pub struct TesterConfig {
     pub ci_timeout: Duration,
     /// Intervalle entre deux lectures de l'état de la CI.
     pub poll_interval: Duration,
+    /// Compétences de l'équipe (celles du testeur dev sont ajoutées au prompt).
+    pub skills: SkillSet,
 }
 
 impl Default for TesterConfig {
@@ -70,6 +74,7 @@ impl Default for TesterConfig {
             ci_start_timeout: Duration::from_secs(5 * 60),
             ci_timeout: Duration::from_secs(30 * 60),
             poll_interval: Duration::from_secs(10),
+            skills: SkillSet::default(),
         }
     }
 }
@@ -240,8 +245,21 @@ async fn write<E: Engine>(
         .into_iter()
         .map(|r| store.requirement(r))
         .collect::<Result<_, _>>()?;
+    let kinds = project_kinds(tree.iter().map(|f| f.path.as_str()));
+    let system = skills::system_with_skills(
+        store,
+        ticket.id,
+        &config.skills,
+        skills::Usage {
+            role: Role::DevTester,
+            step: "tests",
+            kinds: &kinds,
+            text: &skills::ticket_text(ticket),
+        },
+        system_prompt(config.max_test_files),
+    )?;
     let messages = vec![
-        ChatMessage::system(system_prompt(config.max_test_files)),
+        ChatMessage::system(system),
         ChatMessage::user(tester_prompt(ticket, &requirements, &context)),
     ];
     let answer = llm::ask(
@@ -397,13 +415,7 @@ Règles :
 {{\"summary\": \"…\", \"files\": [{{\"path\": \"test/test_….gd\", \"content\": \"…\"}}]}}.
 - Écris uniquement dans le dossier test/, dans des fichiers nommés test_*.gd, au plus {max_files}. \
 Tu ne modifies jamais le code du jeu.
-- Chaque fichier commence par « extends GutTest » ; chaque test est une fonction « func test_…() -> void: ».
-- GDScript pour Godot 4 uniquement. Charge les scripts du jeu avec preload(\"res://chemin.gd\") \
-ou par leur class_name. Pour un nœud, crée-le avec .new() et ajoute-le avec add_child_autofree().
-- Utilise les assertions de GUT : assert_eq, assert_ne, assert_true, assert_false, assert_not_null, \
-assert_almost_eq.
-- Teste la logique (valeurs, signaux, fonctions), pas l'affichage. Les tests tournent sans écran.
-- Un test par critère d'acceptation au minimum, avec un message clair.
+- Les tests utilisent GUT (voir tes compétences) et tournent sans écran.
 - Le code du ticket n'existe pas encore : choisis toi-même des chemins de scripts (res://…), des \
 noms de fonctions et de signaux simples et évidents ; le développeur s'y conformera. Réutilise ce \
 qui existe déjà dans le dépôt. Garde peu de tests, courts et indépendants.
@@ -592,7 +604,10 @@ mod tests {
         )
         .mount(&server)
         .await;
-        let mut tree = vec![json!({"path": "score.gd", "type": "blob", "size": 3, "sha": "s"})];
+        let mut tree = vec![
+            json!({"path": "project.godot", "type": "blob", "size": 99999999, "sha": "p"}),
+            json!({"path": "score.gd", "type": "blob", "size": 3, "sha": "s"}),
+        ];
         if with_workflow {
             tree.push(json!({"path": WORKFLOW_PATH, "type": "blob", "size": 99999999, "sha": "w"}));
         }
@@ -688,6 +703,18 @@ mod tests {
         assert_eq!(t.status(), TicketStatus::InProgress);
         assert_eq!(t.branch.as_deref(), Some("orchestratix/ticket-1-1"));
         assert!(!needs_tests_first(&t));
+        // Projet Godot : le testeur dev reçoit ses compétences, dont GUT.
+        let notes: Vec<_> = store
+            .events(id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.note)
+            .collect();
+        assert!(
+            notes.iter().any(|n| n
+                == "Compétences (Testeur dev) : godot4-gdscript, tests-avant-le-code, tests-gut"),
+            "{notes:?}"
+        );
     }
 
     #[tokio::test]

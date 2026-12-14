@@ -9,6 +9,7 @@ pub mod agent;
 pub mod documents;
 pub mod engine;
 pub mod requirement;
+pub mod skill;
 pub mod ticket;
 
 /// Modèle utilisé par défaut par tous les agents : Qwen3.6 35B-A3B, un
@@ -22,5 +23,9 @@ pub use engine::{ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopR
 pub use requirement::{
     Conformity, ConformityRow, Moscow, Requirement, RequirementId, RequirementStatus, Verification,
     VerificationId, VerificationMethod, VerificationResult, conformity_matrix,
+};
+pub use skill::{
+    DEFAULT_SKILL_BUDGET, STEPS, Skill, SkillContext, SkillOrigin, SkillSelection, SkillSet,
+    project_kinds,
 };
 pub use ticket::{Priority, Ticket, TicketId, TicketStatus, TransitionError};
