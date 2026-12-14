@@ -95,7 +95,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -401,6 +401,14 @@ impl Store {
                 PRAGMA user_version = 15;
                 COMMIT;"
             ))?;
+        }
+        if version < 16 {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE questions ADD COLUMN asked_by TEXT NOT NULL DEFAULT 'project_manager';
+                PRAGMA user_version = 16;
+                COMMIT;",
+            )?;
         }
         Ok(Self { conn })
     }

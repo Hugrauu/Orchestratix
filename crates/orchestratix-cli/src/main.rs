@@ -227,7 +227,8 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Liste les questions du chef de projet qui attendent votre réponse.
+    /// Liste les questions des agents (chef de projet, architecte) qui
+    /// attendent votre réponse.
     Questions {
         /// Affiche aussi les questions déjà répondues.
         #[arg(long)]
@@ -976,7 +977,7 @@ fn dispatch(cli: Cli) -> Result {
                 .count();
             if open == 0 {
                 println!(
-                    "Toutes les questions de l'objectif {} ont leur réponse : « orchestratix equipe » relance le chef de projet.",
+                    "Toutes les questions de l'objectif {} ont leur réponse : « orchestratix equipe » relance l'agent qui les a posées.",
                     q.ticket
                 );
             } else {
@@ -1629,7 +1630,7 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
     if snap.open_questions > 0 {
         let _ = writeln!(
             o,
-            "{} question(s) du chef de projet attendent votre réponse (orchestratix questions).",
+            "{} question(s) des agents attendent votre réponse (orchestratix questions).",
             snap.open_questions
         );
     }
@@ -2456,6 +2457,12 @@ async fn team_session<E: orchestratix_core::Engine>(
             _ => {}
         }
     }
+    let architect_questions = orchestratix_agents::architect::questions_waiting(store)?;
+    for id in &architect_questions {
+        println!(
+            "\nObjectif {id} : l'architecte attend vos réponses à ses questions (orchestratix questions)."
+        );
+    }
     let architectures = orchestratix_agents::architect::awaiting_hugo(store)?;
     for id in &architectures {
         println!(
@@ -2481,6 +2488,7 @@ async fn team_session<E: orchestratix_core::Engine>(
     }
     if later.is_empty()
         && architectures.is_empty()
+        && architect_questions.is_empty()
         && framing.iter().all(|(_, p)| !p.waits_for_hugo())
     {
         println!("\nPlus rien à faire : tous les tickets sont terminés.");
@@ -3092,19 +3100,18 @@ async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
 }
 
 /// Fait avancer le cadrage d'un objectif d'une étape.
-/// Cadrage d'un objectif. `quality` : la relecture SMART des exigences en
-/// brouillon est faite avec le modèle du responsable qualité.
-/// Architecte : dossier d'architecture d'un objectif, proposé en PR.
+/// Architecte : questions à Hugo, ou dossier d'architecture proposé en PR.
 async fn design<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
     store: &mut Store,
     id: TicketId,
 ) -> Result {
     eprintln!(
-        "L'architecte ({}) écrit le dossier d'architecture de l'objectif {id}…",
+        "L'architecte ({}) prépare le dossier d'architecture de l'objectif {id}…",
         crew.architect.model
     );
-    let a = orchestratix_agents::architect::design(
+    use orchestratix_agents::architect::DesignOutcome;
+    let out = orchestratix_agents::architect::design(
         crew.queue,
         &crew.forge.architect,
         store,
@@ -3112,6 +3119,19 @@ async fn design<E: orchestratix_core::Engine>(
         &crew.architect,
     )
     .await?;
+    let a = match out {
+        DesignOutcome::Asked(questions) => {
+            println!("Architecte : {} question(s) pour vous.", questions.len());
+            for q in &questions {
+                println!("  {} {}", q.id, q.text);
+            }
+            println!(
+                "Répondez avec « orchestratix repondre Q-… \"réponse\" », sur la page web ou en commentaire du ticket Forgejo (« Q-… : réponse »)."
+            );
+            return Ok(());
+        }
+        DesignOutcome::Proposed(a) => a,
+    };
     match a.pull_request {
         Some(n) => println!(
             "Architecte : dossier proposé dans la PR n° {n} (proposition {}), à relire par le chef de projet.",
@@ -3205,6 +3225,8 @@ async fn architecture(forge: &ForgeArgs, store: &mut Store, cmd: ArchitectureCom
     Ok(())
 }
 
+/// Cadrage d'un objectif. `quality` : la relecture SMART des exigences en
+/// brouillon est faite avec le modèle du responsable qualité.
 async fn frame<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
     store: &mut Store,
@@ -3291,7 +3313,12 @@ fn questions(store: &Store, all: bool) -> Result {
             println!("Objectif {} : {}", q.ticket, store.ticket(q.ticket)?.title);
             current = Some(q.ticket);
         }
-        println!("  {} {}", q.id, q.text);
+        println!(
+            "  {} ({}) {}",
+            q.id,
+            q.asked_by.title().to_lowercase(),
+            q.text
+        );
         if let Some(a) = &q.answer {
             println!("      → {a}");
         }

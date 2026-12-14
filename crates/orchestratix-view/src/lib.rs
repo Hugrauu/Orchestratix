@@ -129,7 +129,7 @@ pub struct Snapshot {
     pub agents: Vec<AgentView>,
     /// Tâches.
     pub tickets: TicketCounts,
-    /// Questions du chef de projet qui attendent la réponse d'Hugo.
+    /// Questions des agents qui attendent la réponse d'Hugo.
     pub open_questions: usize,
     /// Exigences.
     pub requirements: RequirementCounts,
