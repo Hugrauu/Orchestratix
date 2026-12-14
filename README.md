@@ -73,6 +73,7 @@ orchestratix equipe
 ```
 
 1. **Cadrage** : le chef de projet vous pose ses questions, sans limite de nombre ni de tours (dans la fenêtre, la page web, le terminal ou en commentaire Forgejo), puis écrit le cahier des charges : des exigences mesurables, relues par le responsable qualité.
+   Pour un jeu (dépôt Godot, ou objectif lancé avec `--jeu`), le chef de projet passe d'abord la main au **game designer**, qui peut vous poser ses propres questions, puis écrit `docs/game-design.md` : concept, boucle de jeu, contrôles, mécaniques, progression, un tableau d'équilibrage chiffré et le ressenti à vérifier. Le chef de projet le relit, puis vous le validez comme l'architecture (fusion de la PR, page web ou `orchestratix game-design valider N` / `refuser N --motif "…"`). Le chef de projet écrit ensuite les exigences à partir du document : chaque valeur d'équilibrage devient un critère chiffré, chaque point de ressenti une démonstration que vous jouez à la recette.
 2. **Validation** : vous validez le cahier des charges (`orchestratix exigence valider`).
 3. **Architecture** : une fois les exigences rangées en versions, l'architecte peut d'abord vous poser ses questions, puis écrit `docs/architecture.md` (diagrammes de classes, de séquence et d'état en Mermaid, prévision de déploiement mémoire/CPU/GPU/disque) et le propose en pull request. Le chef de projet le relit, puis vous **fusionnez la PR pour valider** ou la **fermez avec un commentaire pour refuser** (ou depuis la page web, ou `orchestratix architecture valider N` / `refuser N --motif "…"`). Rien n'est découpé avant votre validation. Le dossier évolue ensuite avec le projet : quand un ticket reste bloqué malgré les relances, ou qu'une vérification échoue trois fois, le chef de projet en demande une révision, qui repasse par lui et par vous.
 4. **Réalisation**, sans vous : découpage en tâches à partir de l'architecture, tests écrits d'abord, code, CI, relecture, fusion, campagnes de vérification. Un ticket bloqué est toujours repris automatiquement, quitte à tout remettre à plat.
@@ -87,6 +88,7 @@ Tout est visible aussi dans Forgejo : chaque agent y a son compte, les tickets y
 | Équipe | Postes |
 |---|---|
 | Direction | chef de projet (orchestre chaque étape, cadre les objectifs, reprend les tickets bloqués), architecte logiciel (dossier d'architecture et prévision de déploiement) |
+| Game design | game designer (pour un jeu : document de game design avant les exigences) |
 | Développement | responsable dev (découpage en tâches), développeur, relecteur, testeur dev (tests GUT d'abord) |
 | Test | chef testeur (plan de vérification I/A/D/T), testeur (campagnes) |
 | Qualité | responsable qualité (SMART, ménage de la forge, sécurité, audit), responsable release |
@@ -113,7 +115,7 @@ Consignes en Markdown…
 
 Par défaut, tous les agents utilisent **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`), un mélange d'experts : Ollama met les couches communes sur la carte graphique et les experts en mémoire vive. Il faut 32 Go de RAM et environ 28 Go libres sur le disque. Le modèle réfléchit avant de répondre (`ORCHESTRATIX_REFLEXION`, 0 pour répondre directement) : plus lent, plus sûr.
 
-Pour changer de modèle : `./installer.sh --modele NOM`, ou `ORCHESTRATIX_MODELE` dans `~/.config/orchestratix/env` ; `ORCHESTRATIX_MODELE_RELECTEUR`, `_TESTEUR`, `_CHEF`, `_ARCHITECTE`, `_RESPONSABLE_DEV` et `_QUALITE` changent celui d'un seul rôle. Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
+Pour changer de modèle : `./installer.sh --modele NOM`, ou `ORCHESTRATIX_MODELE` dans `~/.config/orchestratix/env` ; `ORCHESTRATIX_MODELE_RELECTEUR`, `_TESTEUR`, `_CHEF`, `_ARCHITECTE`, `_GAME_DESIGNER`, `_RESPONSABLE_DEV` et `_QUALITE` changent celui d'un seul rôle. Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
 
 ## Où sont les données
 
