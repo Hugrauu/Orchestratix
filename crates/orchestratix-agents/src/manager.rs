@@ -23,7 +23,7 @@ use orchestratix_core::{
 };
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
 use orchestratix_scheduler::GpuQueue;
-use orchestratix_store::{NewTicket, Order, OrderKind, Store, StoreError};
+use orchestratix_store::{DossierKind, NewTicket, Order, OrderKind, Store, StoreError};
 use serde::Deserialize;
 use tracing::{info, warn};
 
@@ -749,12 +749,15 @@ pub enum Step {
     /// Relire les exigences d'un objectif : forme puis SMART (responsable
     /// qualité, avec le modèle).
     Qualify(TicketId),
-    /// Écrire ou réécrire le dossier d'architecture d'un objectif dont les
-    /// versions sont planifiées (architecte, avec le modèle).
-    Design(TicketId),
-    /// Relire le dossier d'architecture proposé (chef de projet, avec le
-    /// modèle) avant qu'il parte chez Hugo.
-    ReviewArchitecture(TicketId),
+    /// Écrire ou réécrire un dossier d'un objectif, ou poser d'abord ses
+    /// questions à Hugo (son auteur, avec le modèle) : document de game
+    /// design d'un jeu dont le cadrage est fini (game designer), dossier
+    /// d'architecture d'un objectif dont les versions sont planifiées
+    /// (architecte).
+    Design(DossierKind, TicketId),
+    /// Relire un dossier proposé (chef de projet, avec le modèle) avant
+    /// qu'il parte chez Hugo.
+    ReviewDossier(DossierKind, TicketId),
     /// Découper un objectif en tickets (chef de projet, avec le modèle).
     Plan(TicketId),
     /// Découper un ticket global en tâches liées aux exigences (responsable
@@ -784,10 +787,10 @@ impl Step {
     /// Poste de l'agent qui fait cette étape.
     pub fn role(&self) -> Role {
         match self {
-            Step::Unblock(_) | Step::Frame(_) | Step::Plan(_) | Step::ReviewArchitecture(_) => {
+            Step::Unblock(_) | Step::Frame(_) | Step::Plan(_) | Step::ReviewDossier(..) => {
                 Role::ProjectManager
             }
-            Step::Design(_) => Role::Architect,
+            Step::Design(kind, _) => crate::dossier::spec(*kind).author,
             Step::Split(_) => Role::DevLead,
             Step::Develop(_) => Role::Developer,
             Step::Review(_) => Role::Reviewer,
@@ -808,8 +811,8 @@ impl Step {
             Step::Unblock(id)
             | Step::Frame(id)
             | Step::Qualify(id)
-            | Step::Design(id)
-            | Step::ReviewArchitecture(id)
+            | Step::Design(_, id)
+            | Step::ReviewDossier(_, id)
             | Step::ReviewVerifications(id)
             | Step::Plan(id)
             | Step::Split(id)
@@ -840,9 +843,21 @@ impl fmt::Display for Step {
                 f,
                 "objectif {id} → responsable qualité (relecture du plan de vérification)"
             ),
-            Step::Design(id) => write!(f, "objectif {id} → architecte (dossier d'architecture)"),
-            Step::ReviewArchitecture(id) => {
-                write!(f, "objectif {id} : je relis le dossier d'architecture")
+            Step::Design(kind, id) => {
+                let spec = crate::dossier::spec(*kind);
+                write!(
+                    f,
+                    "objectif {id} → {} ({})",
+                    spec.author_label.to_lowercase(),
+                    spec.document
+                )
+            }
+            Step::ReviewDossier(kind, id) => {
+                write!(
+                    f,
+                    "objectif {id} : je relis le {}",
+                    crate::dossier::spec(*kind).document
+                )
             }
             Step::Plan(id) => write!(f, "objectif {id} à découper"),
             Step::PlanVerification(id) => {
@@ -939,7 +954,9 @@ pub fn pending_steps(
     steps.extend(
         crate::framing::framed_goals(store)?
             .into_iter()
-            .filter(|(id, phase)| keep(id) && !phase.waits_for_hugo())
+            .filter(|(id, phase)| {
+                keep(id) && !phase.waits_for_hugo() && *phase != crate::framing::Phase::GameDesign
+            })
             .map(|(id, phase)| {
                 if matches!(phase, crate::framing::Phase::Check(_)) {
                     Step::Qualify(id)
@@ -948,20 +965,30 @@ pub fn pending_steps(
                 }
             }),
     );
+    // Game design d'un jeu : les exigences attendent que le chef de projet
+    // puis Hugo aient validé le document.
+    steps.extend(
+        crate::game_designer::objectives_to_design(store)?
+            .into_iter()
+            .filter(keep)
+            .map(|id| Step::Design(DossierKind::GameDesign, id)),
+    );
     // Architecture : rien de l'objectif n'est découpé avant que le chef de
     // projet puis Hugo aient validé le dossier.
     steps.extend(
         crate::architect::objectives_to_design(store)?
             .into_iter()
             .filter(keep)
-            .map(Step::Design),
+            .map(|id| Step::Design(DossierKind::Architecture, id)),
     );
-    steps.extend(
-        crate::architect::architectures_to_review(store)?
-            .into_iter()
-            .filter(keep)
-            .map(Step::ReviewArchitecture),
-    );
+    for kind in DossierKind::ALL {
+        steps.extend(
+            crate::dossier::to_review(store, kind)?
+                .into_iter()
+                .filter(keep)
+                .map(|id| Step::ReviewDossier(kind, id)),
+        );
+    }
     steps.extend(
         crate::test_team::objectives_to_verify(store)?
             .into_iter()
@@ -1968,7 +1995,7 @@ mod tests {
 
     #[tokio::test]
     async fn flattening_requests_an_architecture_revision() {
-        use orchestratix_store::{ArchitectureStatus, Framing};
+        use orchestratix_store::{DossierStatus, Framing};
         let forge = forge_mock().await;
         let client = ForgejoClient::new(&forge.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
@@ -1976,10 +2003,21 @@ mod tests {
             create_goal(&mut store, "Un casse-briques", "hugo/cb", Priority::Normal).unwrap();
         store.set_framing(goal, Framing::Written).unwrap();
         store
-            .propose_architecture(goal, "hugo/cb", "# Architecture", None)
+            .propose_dossier(
+                orchestratix_store::DossierKind::Architecture,
+                goal,
+                "hugo/cb",
+                "# Architecture",
+                None,
+            )
             .unwrap();
         store
-            .set_architecture_status(goal, ArchitectureStatus::Approved, None)
+            .set_dossier_status(
+                orchestratix_store::DossierKind::Architecture,
+                goal,
+                DossierStatus::Approved,
+                None,
+            )
             .unwrap();
         let id = exhausted_task(&mut store, 2);
         // Le plus ancien ancêtre de la tâche dépend de l'objectif.
@@ -1997,8 +2035,11 @@ mod tests {
         })
         .await
         .unwrap();
-        let a = store.architecture(goal).unwrap().unwrap();
-        assert_eq!(a.status, ArchitectureStatus::ToWrite);
+        let a = store
+            .dossier(orchestratix_store::DossierKind::Architecture, goal)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.status, DossierStatus::ToWrite);
         assert!(a.note.contains(&format!("ticket {id}")), "{}", a.note);
     }
 

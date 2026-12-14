@@ -116,7 +116,10 @@ pub(crate) fn record(
 /// Postes de réalisation (dev et test) : avec de bonnes spécifications, ils
 /// n'ont pas de questions.
 pub fn is_work_role(role: Role) -> bool {
-    !matches!(role, Role::ProjectManager | Role::Architect)
+    !matches!(
+        role,
+        Role::ProjectManager | Role::Architect | Role::GameDesigner
+    )
 }
 
 /// Vrai si le ticket attend des réponses d'Hugo.

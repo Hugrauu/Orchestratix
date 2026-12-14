@@ -46,6 +46,12 @@ pub enum Phase {
     Interview,
     /// Questions sans réponse : Hugo doit répondre.
     AwaitingAnswers(Vec<QuestionId>),
+    /// Pour un jeu : le document de game design est en cours (game
+    /// designer, relecture du chef de projet, validation d'Hugo).
+    GameDesign,
+    /// Document de game design validé : le chef de projet écrit les
+    /// exigences à partir de lui.
+    WriteRequirements,
     /// Exigences en brouillon : contrôle de forme à faire (sans modèle).
     Check(Vec<RequirementId>),
     /// Exigences à reprendre : le chef de projet doit les réécrire.
@@ -68,6 +74,9 @@ impl Phase {
 pub enum FramingOutcome {
     /// Questions posées à Hugo.
     Asked(Vec<Question>),
+    /// Questions finies pour un jeu : le game designer écrit le document
+    /// avant les exigences.
+    HandedToGameDesign,
     /// Exigences écrites (brouillons, contrôlées à l'étape suivante).
     Written(Vec<RequirementId>),
     /// Contrôle de forme : exigences acceptées et refusées (avec le motif).
@@ -95,6 +104,9 @@ impl fmt::Display for FramingOutcome {
         };
         match self {
             FramingOutcome::Asked(q) => write!(f, "{} question(s) posée(s) à Hugo", q.len()),
+            FramingOutcome::HandedToGameDesign => {
+                write!(f, "questions finies, le game designer écrit le document")
+            }
             FramingOutcome::Written(r) => write!(f, "exigences écrites : {}", ids(r)),
             FramingOutcome::Checked { accepted, rejected } => write!(
                 f,
@@ -116,6 +128,7 @@ impl fmt::Display for FramingOutcome {
                 Phase::AwaitingBaseline(r) => {
                     write!(f, "exigences à valider par Hugo : {}", ids(r))
                 }
+                Phase::GameDesign => write!(f, "document de game design en cours"),
                 _ => write!(f, "rien à faire"),
             },
         }
@@ -145,6 +158,15 @@ pub fn phase(store: &Store, id: TicketId) -> Result<Phase, StoreError> {
         } else {
             Phase::AwaitingAnswers(open)
         });
+    }
+    if framing == Framing::GameDesign {
+        return Ok(
+            if crate::dossier::approved(store, orchestratix_store::DossierKind::GameDesign, id)? {
+                Phase::WriteRequirements
+            } else {
+                Phase::GameDesign
+            },
+        );
     }
     let reqs = requirements_of(store, id)?;
     let with = |s: RequirementStatus| -> Vec<RequirementId> {
@@ -213,10 +235,11 @@ pub async fn frame<E: Engine>(
         Phase::None => Err(ManagerError::NotReady(format!(
             "l'objectif {id} n'est pas en cours de cadrage"
         ))),
-        p @ (Phase::AwaitingAnswers(_) | Phase::AwaitingBaseline(_)) => {
+        p @ (Phase::AwaitingAnswers(_) | Phase::AwaitingBaseline(_) | Phase::GameDesign) => {
             Ok(FramingOutcome::Waiting(p))
         }
         Phase::Interview => interview(queue, forge, store, &goal, &repo, config).await,
+        Phase::WriteRequirements => write_requirements(queue, store, &goal, &repo, config).await,
         Phase::Check(ids) => check(queue, forge, store, &goal, &repo, &ids, config).await,
         Phase::Rewrite(ids) => rewrite(queue, store, &goal, &ids, config).await,
         Phase::PlanVersions => plan_versions(queue, store, &goal, config).await,
@@ -269,6 +292,25 @@ fn requirement_lines(reqs: &[Requirement]) -> String {
         .collect()
 }
 
+/// Contexte du chef de projet : objectif, dialogue avec Hugo, exigences
+/// déjà écrites.
+fn interview_context(goal: &Ticket, questions: &[Question], known: &[Requirement]) -> String {
+    let mut context = format!("# Objectif {}\n\n{}\n\n", goal.id, goal.description);
+    if !questions.is_empty() {
+        context.push_str(&format!(
+            "# Questions déjà posées et réponses d'Hugo\n\n{}\n",
+            transcript(questions)
+        ));
+    }
+    if !known.is_empty() {
+        context.push_str(&format!(
+            "# Exigences déjà au cahier des charges (ne les réécris pas)\n\n{}\n",
+            requirement_lines(known)
+        ));
+    }
+    context
+}
+
 async fn interview<E: Engine>(
     queue: &GpuQueue<E>,
     forge: &ForgejoClient,
@@ -279,21 +321,8 @@ async fn interview<E: Engine>(
 ) -> Result<FramingOutcome, ManagerError> {
     let questions = store.questions(Some(goal.id))?;
     let rounds = questions.iter().map(|q| q.round).max().unwrap_or(0);
-    let repository = repo.to_string();
-    let known = known_requirements(store, &repository)?;
-    let mut context = format!("# Objectif {}\n\n{}\n\n", goal.id, goal.description);
-    if !questions.is_empty() {
-        context.push_str(&format!(
-            "# Questions déjà posées et réponses d'Hugo\n\n{}\n",
-            transcript(&questions)
-        ));
-    }
-    if !known.is_empty() {
-        context.push_str(&format!(
-            "# Exigences déjà au cahier des charges (ne les réécris pas)\n\n{}\n",
-            requirement_lines(&known)
-        ));
-    }
+    let known = known_requirements(store, &repo.to_string())?;
+    let context = interview_context(goal, &questions, &known);
 
     // Questions sans limite (choix d'Hugo), au moins un tour : le chef de
     // projet arrête quand les réponses suffisent.
@@ -344,7 +373,74 @@ async fn interview<E: Engine>(
         }
     }
 
-    // Les réponses suffisent : on écrit.
+    // Les réponses suffisent. Pour un jeu, le game designer écrit d'abord
+    // son document : les exigences en découleront.
+    if is_game(forge, store, goal, repo).await? {
+        store.set_framing(goal.id, Framing::GameDesign)?;
+        store.add_note(
+            goal.id,
+            "Chef de projet : questions finies ; c'est un jeu, le game designer écrit le \
+document de game design avant les exigences",
+        )?;
+        return Ok(FramingOutcome::HandedToGameDesign);
+    }
+    write_requirements(queue, store, goal, repo, config).await
+}
+
+/// Vrai si l'objectif est un jeu : marqué comme tel au dépôt de l'objectif
+/// (`--jeu`), ou dépôt Godot (il est alors marqué). Un dépôt illisible
+/// n'empêche pas le cadrage : l'objectif est traité comme un logiciel.
+async fn is_game(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    goal: &Ticket,
+    repo: &RepoRef,
+) -> Result<bool, StoreError> {
+    if store.is_game(goal.id)? {
+        return Ok(true);
+    }
+    let godot = match forge.repository(repo).await {
+        Ok(info) if !info.empty => match forge.tree(repo, &info.default_branch).await {
+            Ok(tree) => orchestratix_core::project_kinds(tree.iter().map(|f| f.path.as_str()))
+                .contains(&"godot"),
+            Err(e) => {
+                warn!(repo = %repo, "type de projet illisible : {e}");
+                false
+            }
+        },
+        Ok(_) => false,
+        Err(e) => {
+            warn!(repo = %repo, "type de projet illisible : {e}");
+            false
+        }
+    };
+    if godot {
+        store.set_game(goal.id, true)?;
+    }
+    Ok(godot)
+}
+
+/// Le chef de projet écrit les exigences du cahier des charges, à partir
+/// des réponses d'Hugo et, pour un jeu, du document de game design validé.
+async fn write_requirements<E: Engine>(
+    queue: &GpuQueue<E>,
+    store: &mut Store,
+    goal: &Ticket,
+    repo: &RepoRef,
+    config: &ManagerConfig,
+) -> Result<FramingOutcome, ManagerError> {
+    let questions = store.questions(Some(goal.id))?;
+    let repository = repo.to_string();
+    let known = known_requirements(store, &repository)?;
+    let mut context = interview_context(goal, &questions, &known);
+    if let Some(design) = crate::game_designer::approved_text(store, goal.id)? {
+        context.push_str(&format!(
+            "# Document de game design validé par Hugo\n\n{design}\n\n\
+Écris les exigences à partir de ce document : chaque ligne du tableau d'équilibrage devient une \
+exigence dont le critère reprend la valeur et l'unité ; chaque point de « Ressenti à vérifier » \
+devient une exigence dont le critère dit qu'Hugo le constate en jouant.\n\n"
+        ));
+    }
     let max = config.max_requirements;
     let system = with_skills(
         store,
@@ -1469,6 +1565,113 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(&out, FramingOutcome::Asked(q) if q[0].round == 5));
+    }
+
+    #[tokio::test]
+    async fn a_game_goes_through_the_game_designer_before_requirements() {
+        use crate::manager::{Step, next_step};
+        use orchestratix_store::{DossierKind, DossierStatus};
+        let server = forge().await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = framed_goal(&mut store);
+        store.set_game(goal, true).unwrap();
+        let config = cfg();
+        let q = store
+            .ask_questions(goal, 1, &["Combien de vies ?".into()])
+            .unwrap();
+        store.answer_question(q[0].id, "3").unwrap();
+        // Les réponses suffisent : la main passe au game designer, sans
+        // exigence écrite.
+        let ready = json!({"decision": "ready", "reason": "ok", "questions": []}).to_string();
+        let out = with_queue(&[&ready], async |q| {
+            frame(q, &client, &mut store, goal, &config).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, FramingOutcome::HandedToGameDesign));
+        assert_eq!(store.framing(goal).unwrap(), Framing::GameDesign);
+        assert!(store.ticket_requirements(goal).unwrap().is_empty());
+        assert_eq!(phase(&store, goal).unwrap(), Phase::GameDesign);
+        let none = Default::default();
+        let next = |s: &Store| next_step(s, &none, &Default::default()).unwrap();
+        assert_eq!(
+            next(&store),
+            Some(Step::Design(DossierKind::GameDesign, goal))
+        );
+        // Proposé, relu, puis attendu chez Hugo : le chef de projet n'écrit rien.
+        store
+            .propose_dossier(
+                DossierKind::GameDesign,
+                goal,
+                "hugo/cb",
+                "# Game design",
+                Some(3),
+            )
+            .unwrap();
+        assert_eq!(
+            next(&store),
+            Some(Step::ReviewDossier(DossierKind::GameDesign, goal))
+        );
+        store
+            .set_dossier_status(
+                DossierKind::GameDesign,
+                goal,
+                DossierStatus::AwaitingHugo,
+                None,
+            )
+            .unwrap();
+        assert_eq!(next(&store), None);
+        // Hugo valide : les exigences s'écrivent sans nouvelle question.
+        store
+            .set_dossier_status(DossierKind::GameDesign, goal, DossierStatus::Approved, None)
+            .unwrap();
+        assert_eq!(phase(&store, goal).unwrap(), Phase::WriteRequirements);
+        assert_eq!(next(&store), Some(Step::Frame(goal)));
+        let good = json!({"requirements": [
+            req("La balle doit aller à 300 px/s", "vitesse mesurée de 300 px/s", "v0.1")
+        ]})
+        .to_string();
+        let out = with_queue(&[&good], async |q| {
+            frame(q, &client, &mut store, goal, &config).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, FramingOutcome::Written(ids) if ids.len() == 1));
+        assert_eq!(store.framing(goal).unwrap(), Framing::Written);
+    }
+
+    #[tokio::test]
+    async fn a_godot_repository_is_a_game() {
+        let server = forge().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/cb"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"full_name": "hugo/cb", "default_branch": "main", "empty": false}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/cb/git/trees/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tree": [{"path": "project.godot", "type": "blob", "size": 12, "sha": "s1"}],
+                "truncated": false
+            })))
+            .mount(&server)
+            .await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = framed_goal(&mut store);
+        let q = store.ask_questions(goal, 1, &["Vies ?".into()]).unwrap();
+        store.answer_question(q[0].id, "3").unwrap();
+        let ready = json!({"decision": "ready", "reason": "ok", "questions": []}).to_string();
+        let out = with_queue(&[&ready], async |q| {
+            frame(q, &client, &mut store, goal, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, FramingOutcome::HandedToGameDesign));
+        assert!(store.is_game(goal).unwrap());
     }
 
     #[tokio::test]
