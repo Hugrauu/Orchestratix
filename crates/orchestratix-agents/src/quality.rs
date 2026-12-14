@@ -467,9 +467,9 @@ pub struct Audit {
     /// Vérifications pas encore relues par la qualité.
     pub unreviewed: Vec<VerificationId>,
     /// Anomalies ouvertes.
-    pub open_anomalies: Vec<TicketId>,
+    pub open_anomalies: Vec<String>,
     /// Tâches pas encore terminées.
-    pub open_tasks: Vec<TicketId>,
+    pub open_tasks: Vec<String>,
 }
 
 impl Audit {
@@ -553,9 +553,9 @@ pub fn audit(store: &Store, repository: &str, version: Option<&str>) -> Result<A
             continue;
         }
         if t.anomaly {
-            a.open_anomalies.push(t.id);
+            a.open_anomalies.push(t.reference());
         } else {
-            a.open_tasks.push(t.id);
+            a.open_tasks.push(t.reference());
         }
     }
     // Les anomalies de sécurité ne servent aucune exigence : elles bloquent
@@ -566,9 +566,9 @@ pub fn audit(store: &Store, repository: &str, version: Option<&str>) -> Result<A
                 && t.repository.as_deref() == Some(repository)
                 && !t.status().is_final()
                 && t.title.starts_with(SECURITY_PREFIX)
-                && !a.open_anomalies.contains(&t.id)
+                && !a.open_anomalies.contains(&t.reference())
             {
-                a.open_anomalies.push(t.id);
+                a.open_anomalies.push(t.reference());
             }
         }
     }
@@ -718,7 +718,7 @@ mod tests {
             .transition(&mut secu, TicketStatus::Planned, "")
             .unwrap();
         let a = audit(&store, "hugo/cb", Some("v0.1")).unwrap();
-        assert_eq!(a.open_anomalies, [secu.id]);
+        assert_eq!(a.open_anomalies, [secu.reference()]);
         // La v0.2 n'est même pas validée.
         assert_eq!(
             audit(&store, "hugo/cb", Some("v0.2"))

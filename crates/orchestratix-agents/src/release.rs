@@ -216,12 +216,12 @@ pub fn notes(
     if !globals.is_empty() {
         out.push_str("\n### Travail réalisé\n\n");
         for g in &globals {
-            out.push_str(&format!("- {} {}\n", g.id, g.title));
+            out.push_str(&format!("- {} {}\n", g.reference(), g.title));
             for t in tickets
                 .iter()
                 .filter(|t| t.parent == Some(g.id) && t.status() == TicketStatus::Done)
             {
-                out.push_str(&format!("  - {} {}\n", t.id, t.title));
+                out.push_str(&format!("  - {} {}\n", t.reference(), t.title));
             }
         }
     }
@@ -242,7 +242,7 @@ pub fn notes(
     if !fixed.is_empty() {
         out.push_str("\n### Anomalies corrigées\n\n");
         for t in fixed {
-            out.push_str(&format!("- {} {}\n", t.id, t.title));
+            out.push_str(&format!("- {} {}\n", t.reference(), t.title));
         }
     }
     let demos: Vec<Verification> = store
@@ -500,7 +500,7 @@ mod tests {
         assert!(n.starts_with("## v0.1 – 2026-12-12"));
         assert!(n.contains("EXG-001 Le jeu doit donner 3 vies"));
         assert!(!n.contains("EXG-002"));
-        assert!(n.contains("  - #2 Compter les vies"), "{n}");
+        assert!(n.contains("  - n° 2 Compter les vies"), "{n}");
         assert!(n.contains("Partie complète"));
     }
 

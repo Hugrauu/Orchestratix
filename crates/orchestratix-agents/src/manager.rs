@@ -207,7 +207,8 @@ pub async fn plan_goal<E: Engine>(
     let mut goal = store.ticket(id)?;
     if !goal.goal {
         return Err(ManagerError::NotReady(format!(
-            "le ticket {id} n'est pas un objectif"
+            "le ticket {} n'est pas un objectif",
+            goal.reference()
         )));
     }
     if goal.parent.is_some() {
@@ -219,24 +220,26 @@ pub async fn plan_goal<E: Engine>(
         || !store.children(id)?.is_empty()
     {
         return Err(ManagerError::NotReady(format!(
-            "l'objectif {id} est déjà découpé (état « {} »)",
+            "l'objectif {} est déjà découpé (état « {} »)",
+            goal.reference(),
             goal.status()
         )));
     }
     if store.framing(id)? != orchestratix_store::Framing::Off {
         return Err(ManagerError::NotReady(format!(
-            "l'objectif {id} passe par le cadrage (questions, exigences, versions)"
+            "l'objectif {} passe par le cadrage (questions, exigences, versions)",
+            goal.reference()
         )));
     }
     let repo = repo_of(&goal)?;
-    info!(goal = %id, repo = %repo, "chef de projet : découpage");
+    info!(goal = id.0, repo = %repo, "chef de projet : découpage");
 
     let result = plan(queue, forge, store, &goal, &repo, config).await;
     let (summary, tasks, prompt_tokens, completion_tokens) = match result {
         Ok(r) => r,
         Err(e @ ManagerError::Question(_)) => return Err(e),
         Err(e) => {
-            warn!(goal = %id, error = %e, "découpage impossible");
+            warn!(goal = id.0, error = %e, "découpage impossible");
             let note = format!("Chef de projet : découpage impossible ({e})");
             if goal.status() == TicketStatus::Blocked {
                 store.add_note(id, &note)?;
@@ -259,7 +262,7 @@ pub async fn plan_goal<E: Engine>(
             "Chef de projet ({}) : découpé en {} ticket(s) : {}. {summary}",
             config.model,
             tickets.len(),
-            list_ids(&tickets)
+            store.references(&tickets)
         ),
     )?;
     Ok(GoalPlan {
@@ -302,7 +305,11 @@ async fn plan<E: Engine>(
         .filter(|t| t.status() != TicketStatus::Abandoned)
         .collect();
 
-    let mut prompt = format!("# Objectif {}\n\n{}\n\n", goal.id, goal.description);
+    let mut prompt = format!(
+        "# Objectif {}\n\n{}\n\n",
+        goal.reference(),
+        goal.description
+    );
     if !goal.acceptance_criteria.is_empty() {
         prompt.push_str("# Exigences à satisfaire\n\n");
         for c in &goal.acceptance_criteria {
@@ -313,7 +320,12 @@ async fn plan<E: Engine>(
     if !others.is_empty() {
         prompt.push_str("# Tickets déjà connus (ne les recrée pas)\n\n");
         for t in others.iter().take(40) {
-            prompt.push_str(&format!("- {} [{}] {}\n", t.id, t.status(), t.title));
+            prompt.push_str(&format!(
+                "- {} [{}] {}\n",
+                t.reference(),
+                t.status(),
+                t.title
+            ));
         }
         prompt.push('\n');
     }
@@ -429,7 +441,8 @@ pub async fn resolve_blocked<E: Engine>(
             store,
             id,
             &format!(
-                "ticket {id} « {} » bloqué malgré les relances et redécoupages. Derniers faits : {}",
+                "ticket {} « {} » bloqué malgré les relances et redécoupages. Derniers faits : {}",
+                ticket.reference(),
                 ticket.title,
                 facts.join(" / ")
             ),
@@ -473,12 +486,16 @@ pub async fn resolve_blocked<E: Engine>(
         allowed.push("retry");
     }
 
-    info!(ticket = %id, "chef de projet : reprise d'un ticket bloqué");
+    info!(ticket = id.0, "chef de projet : reprise d'un ticket bloqué");
     let tree = match forge.repository(&repo).await? {
         info if info.empty => Vec::new(),
         info => forge.tree(&repo, &info.default_branch).await?,
     };
-    let mut prompt = format!("# Ticket bloqué {} : {}\n\n", ticket.id, ticket.title);
+    let mut prompt = format!(
+        "# Ticket bloqué {} : {}\n\n",
+        ticket.reference(),
+        ticket.title
+    );
     if !ticket.description.is_empty() {
         prompt.push_str(&ticket.description);
         prompt.push_str("\n\n");
@@ -581,7 +598,10 @@ réécris-le en un seul ticket",
         store,
         &ticket,
         &tasks,
-        &format!("Chef de projet : issu du redécoupage de {}", ticket.id),
+        &format!(
+            "Chef de projet : issu du redécoupage de {}",
+            ticket.reference()
+        ),
     )?;
     close_pull_request(
         forge,
@@ -589,8 +609,8 @@ réécris-le en un seul ticket",
         &repo,
         &format!(
             "Le chef de projet redécoupe le ticket {} en {} : {reason}",
-            ticket.id,
-            list_ids(&into)
+            ticket.reference(),
+            store.references(&into)
         ),
     )
     .await?;
@@ -600,7 +620,7 @@ réécris-le en un seul ticket",
         &format!(
             "Chef de projet ({}) : redécoupé en {} ({reason})",
             config.model,
-            list_ids(&into)
+            store.references(&into)
         ),
     )?;
     Ok(Resolution::Split { into, reason })
@@ -827,23 +847,38 @@ impl Step {
     }
 }
 
-impl fmt::Display for Step {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Step {
+    /// Phrase montrée à Hugo ; le ticket y est désigné par son numéro dans
+    /// le projet (`n° 3`), lu en base.
+    pub fn describe(&self, store: &Store) -> String {
+        let id = match self.ticket() {
+            Some(t) => store
+                .ticket(t)
+                .map(|t| t.reference())
+                .unwrap_or_else(|_| format!("d'identifiant interne {}", t.0)),
+            None => String::new(),
+        };
+        let mut f = String::new();
+        let _ = self.write(&mut f, &id);
+        f
+    }
+
+    fn write(&self, f: &mut impl fmt::Write, id: &str) -> fmt::Result {
         match self {
             Step::Tidy(repo) => {
                 write!(f, "dépôt {repo} → responsable qualité (ménage et sécurité)")
             }
-            Step::Unblock(id) => write!(f, "ticket {id} bloqué, je le reprends"),
-            Step::Frame(id) => write!(f, "objectif {id} à cadrer"),
-            Step::Qualify(id) => write!(
+            Step::Unblock(_) => write!(f, "ticket {id} bloqué, je le reprends"),
+            Step::Frame(_) => write!(f, "objectif {id} à cadrer"),
+            Step::Qualify(_) => write!(
                 f,
                 "objectif {id} → responsable qualité (relecture SMART des exigences)"
             ),
-            Step::ReviewVerifications(id) => write!(
+            Step::ReviewVerifications(_) => write!(
                 f,
                 "objectif {id} → responsable qualité (relecture du plan de vérification)"
             ),
-            Step::Design(kind, id) => {
+            Step::Design(kind, _) => {
                 let spec = crate::dossier::spec(*kind);
                 write!(
                     f,
@@ -852,29 +887,29 @@ impl fmt::Display for Step {
                     spec.document
                 )
             }
-            Step::ReviewDossier(kind, id) => {
+            Step::ReviewDossier(kind, _) => {
                 write!(
                     f,
                     "objectif {id} : je relis le {}",
                     crate::dossier::spec(*kind).document
                 )
             }
-            Step::Plan(id) => write!(f, "objectif {id} à découper"),
-            Step::PlanVerification(id) => {
+            Step::Plan(_) => write!(f, "objectif {id} à découper"),
+            Step::PlanVerification(_) => {
                 write!(f, "objectif {id} → chef testeur (plan de vérification)")
             }
-            Step::Campaign(id) => {
+            Step::Campaign(_) => {
                 write!(f, "ticket global {id} → testeur (campagne de vérification)")
             }
-            Step::Split(id) => write!(
+            Step::Split(_) => write!(
                 f,
                 "ticket global {id} → responsable dev (découpage en tâches)"
             ),
-            Step::WriteTests(id) => write!(f, "ticket {id} → testeur (tests d'abord)"),
-            Step::Develop(id) => write!(f, "ticket {id} → développeur"),
-            Step::CheckCi(id) => write!(f, "ticket {id} → testeur (verdict de la CI)"),
-            Step::Review(id) => write!(f, "ticket {id} → relecteur"),
-            Step::Integrate(id) => write!(f, "ticket {id} → intégrateur"),
+            Step::WriteTests(_) => write!(f, "ticket {id} → testeur (tests d'abord)"),
+            Step::Develop(_) => write!(f, "ticket {id} → développeur"),
+            Step::CheckCi(_) => write!(f, "ticket {id} → testeur (verdict de la CI)"),
+            Step::Review(_) => write!(f, "ticket {id} → relecteur"),
+            Step::Integrate(_) => write!(f, "ticket {id} → intégrateur"),
         }
     }
 }
@@ -1114,7 +1149,7 @@ async fn restart(
         repo,
         &format!(
             "Le chef de projet relance le ticket {} depuis la branche principale : {reason}",
-            ticket.id
+            ticket.reference()
         ),
     )
     .await?;
@@ -1192,13 +1227,6 @@ pub(crate) fn repo_of(ticket: &Ticket) -> Result<RepoRef, ManagerError> {
         .as_deref()
         .and_then(RepoRef::parse)
         .ok_or_else(|| ManagerError::NotReady("aucun dépôt « proprietaire/nom » associé".into()))
-}
-
-pub(crate) fn list_ids(ids: &[TicketId]) -> String {
-    ids.iter()
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 pub(crate) fn cut(s: &str, max: usize) -> String {
@@ -2040,7 +2068,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(a.status, DossierStatus::ToWrite);
-        assert!(a.note.contains(&format!("ticket {id}")), "{}", a.note);
+        assert!(
+            a.note.contains(&format!("ticket {}", store.reference(id))),
+            "{}",
+            a.note
+        );
     }
 
     #[tokio::test]

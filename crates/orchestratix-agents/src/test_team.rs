@@ -183,7 +183,8 @@ pub async fn plan_verification<E: Engine>(
     }
     let mut prompt = format!(
         "# Objectif {}\n\n{}\n\n# Exigences à couvrir\n\n",
-        goal.id, goal.description
+        goal.reference(),
+        goal.description
     );
     for r in &todo {
         prompt.push_str(&format!(
@@ -282,7 +283,11 @@ pub async fn plan_verification<E: Engine>(
                 .join(", ")
         ),
     )?;
-    info!(objective = %objective, verifications = ids.len(), "plan de vérification");
+    info!(
+        objective = objective.0,
+        verifications = ids.len(),
+        "plan de vérification"
+    );
     Ok(ids)
 }
 
@@ -563,12 +568,7 @@ pub async fn run_campaign<E: Engine>(
     if !report.anomalies.is_empty() {
         note.push_str(&format!(
             ", anomalie(s) ouverte(s) : {}",
-            report
-                .anomalies
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            store.references(&report.anomalies)
         ));
     }
     if report.waiting_ci {
@@ -613,7 +613,8 @@ Procédure : {}\nCritère de réussite : {}",
         TicketStatus::Planned,
         &format!(
             "Anomalie ouverte par le testeur ({}, ticket global {})",
-            v.id, global.id
+            v.id,
+            global.reference()
         ),
     )?;
     Ok(t.id)
