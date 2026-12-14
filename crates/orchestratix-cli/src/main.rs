@@ -495,6 +495,7 @@ impl TeamArgs {
                 .clone()
                 .unwrap_or_else(|| self.modele.clone()),
             context_tokens: self.contexte,
+            skills: skill_set(),
             ..Default::default()
         }
     }
@@ -1226,6 +1227,9 @@ fn skills_report(set: &SkillSet, roles: &[Role]) -> String {
             let mut when = Vec::new();
             if let Some(p) = &s.project {
                 when.push(format!("projet {p}"));
+            }
+            if !s.steps.is_empty() {
+                when.push(format!("étapes : {}", s.steps.join(", ")));
             }
             if !s.keywords.is_empty() {
                 when.push(format!("mots : {}", s.keywords.join(", ")));
@@ -3256,7 +3260,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let report = super::skills_report(&set, &[Role::Developer, Role::Tester]);
+        let report = super::skills_report(&set, &[Role::Developer, Role::ReleaseManager]);
         assert!(
             report.starts_with("Développeur (developpeur)\n"),
             "{report}"
@@ -3264,8 +3268,9 @@ mod tests {
         assert!(report.contains("godot4-gdscript"), "{report}");
         assert!(report.contains("(de base, projet godot)"), "{report}");
         assert!(report.contains("(personnelle, mots : test)"), "{report}");
+        assert!(report.contains("(de base, étapes : code)"), "{report}");
         assert!(
-            report.ends_with("Testeur (testeur)\n  (aucune)\n"),
+            report.ends_with("Responsable release (responsable-release)\n  (aucune)\n"),
             "{report}"
         );
     }

@@ -90,7 +90,7 @@ Orchestratix n'exécute jamais le code des agents : les tests tournent dans la C
 
 ### Les compétences
 
-Chaque poste reçoit des compétences (skills) : des consignes de métier ajoutées à son prompt quand elles servent, par exemple `godot4-gdscript` pour un projet Godot. Ce sont de courts fichiers Markdown : ceux de base sont dans [`skills/`](skills/), les vôtres dans `~/.config/orchestratix/skills/` (un fichier du même nom remplace celui de base, `actif: non` le coupe). `orchestratix competences` liste celles de chaque poste, et le journal du ticket note celles qui ont servi.
+Chaque poste reçoit des compétences (skills) : des consignes de métier ajoutées à son prompt quand elles servent, par exemple `godot4-gdscript` pour un projet Godot. Ce sont de courts fichiers Markdown : ceux de base sont dans [`skills/`](skills/), les vôtres dans `~/.config/orchestratix/skills/` (un fichier du même nom remplace celui de base, `actif: non` le coupe). `orchestratix competences` liste celles de chaque poste, et le journal du ticket note celles qui ont servi. Les étapes possibles : `questions`, `exigences`, `reecriture`, `versions`, `plan`, `deblocage` (chef de projet), `architecture`, `decoupage` (responsable dev), `code`, `relecture`, `tests`, `plan-verification`, `campagne`, `smart`, `verifications` (responsable qualité).
 
 ```
 ---
@@ -99,6 +99,7 @@ description: Écrire et relire du GDScript pour Godot 4
 roles: developpeur, relecteur          # ou « tous »
 projet: godot                          # facultatif : type de projet exigé
 mots: collision, rebond                # facultatif : mots dont l'un doit figurer dans le ticket
+etapes: code, relecture                # facultatif : étapes du travail où elle sert
 ---
 Consignes en Markdown…
 ```

@@ -20,8 +20,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 use orchestratix_core::{
-    ChatMessage, Engine, Moscow, Requirement, RequirementId, RequirementStatus, Ticket, TicketId,
-    TicketStatus,
+    ChatMessage, Engine, Moscow, Requirement, RequirementId, RequirementStatus, Role, Ticket,
+    TicketId, TicketStatus,
 };
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
 use orchestratix_scheduler::GpuQueue;
@@ -31,8 +31,8 @@ use orchestratix_store::{
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::llm;
 use crate::manager::{ManagerConfig, ManagerError};
+use crate::{llm, skills};
 
 /// Signature des commentaires du chef de projet dans Forgejo.
 const SIGNATURE: &str = "Agent chef de projet d'Orchestratix.";
@@ -302,14 +302,18 @@ async fn interview<E: Engine>(
             rounds + 1,
             config.interview_rounds
         );
+        let system = with_skills(
+            store,
+            goal,
+            config,
+            "questions",
+            questions_system_prompt(max, allowed),
+        )?;
         let answer = llm::ask(
             queue,
             store,
             ask_params(config, goal, Some(&questions_schema(allowed))),
-            vec![
-                ChatMessage::system(questions_system_prompt(max, allowed)),
-                ChatMessage::user(prompt),
-            ],
+            vec![ChatMessage::system(system), ChatMessage::user(prompt)],
             |raw| parse_questions(raw, allowed, max, &questions),
         )
         .await?;
@@ -334,14 +338,18 @@ async fn interview<E: Engine>(
 
     // Les réponses suffisent (ou le nombre de tours est atteint) : on écrit.
     let max = config.max_requirements;
+    let system = with_skills(
+        store,
+        goal,
+        config,
+        "exigences",
+        requirements_system_prompt(max),
+    )?;
     let answer = llm::ask(
         queue,
         store,
         ask_params(config, goal, Some(REQUIREMENTS_SCHEMA)),
-        vec![
-            ChatMessage::system(requirements_system_prompt(max)),
-            ChatMessage::user(context),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(context)],
         |raw| parse_requirements(raw, max, &known),
     )
     .await?;
@@ -385,6 +393,28 @@ async fn interview<E: Engine>(
         ),
     )?;
     Ok(FramingOutcome::Written(ids))
+}
+
+/// Prompt système du chef de projet, avec ses compétences pour cette étape.
+fn with_skills(
+    store: &mut Store,
+    goal: &Ticket,
+    config: &ManagerConfig,
+    step: &str,
+    system: String,
+) -> Result<String, StoreError> {
+    skills::system_with_skills(
+        store,
+        goal.id,
+        &config.skills,
+        skills::Usage {
+            role: Role::ProjectManager,
+            step,
+            kinds: &[],
+            text: &skills::ticket_text(goal),
+        },
+        system,
+    )
 }
 
 fn ask_params<'a>(
@@ -533,14 +563,12 @@ async fn rewrite<E: Engine>(
             req.version.as_deref().unwrap_or("?"),
             req.review_note.as_deref().unwrap_or("non précisé"),
         );
+        let system = with_skills(store, goal, config, "reecriture", rewrite_system_prompt())?;
         let answer = llm::ask(
             queue,
             store,
             ask_params(config, goal, Some(REQUIREMENTS_SCHEMA)),
-            vec![
-                ChatMessage::system(rewrite_system_prompt()),
-                ChatMessage::user(prompt),
-            ],
+            vec![ChatMessage::system(system), ChatMessage::user(prompt)],
             |raw| {
                 let mut list = parse_requirements(raw, 1, &others)?;
                 Ok(list.remove(0))
@@ -585,14 +613,12 @@ async fn plan_versions<E: Engine>(
         requirement_lines(&reqs)
     );
     let max = config.max_tickets;
+    let system = with_skills(store, goal, config, "versions", globals_system_prompt(max))?;
     let answer = llm::ask(
         queue,
         store,
         ask_params(config, goal, Some(GLOBALS_SCHEMA)),
-        vec![
-            ChatMessage::system(globals_system_prompt(max)),
-            ChatMessage::user(prompt),
-        ],
+        vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| parse_globals(raw, max, &reqs),
     )
     .await?;

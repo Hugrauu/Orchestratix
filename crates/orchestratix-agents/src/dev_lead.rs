@@ -207,9 +207,12 @@ async fn split<E: Engine>(
         store,
         global.id,
         &config.skills,
-        Role::DevLead,
-        &kinds,
-        &skills::ticket_text(global),
+        skills::Usage {
+            role: Role::DevLead,
+            step: "decoupage",
+            kinds: &kinds,
+            text: &skills::ticket_text(global),
+        },
         split_system_prompt(max),
     )?;
     let answer = llm::ask(
@@ -320,9 +323,12 @@ async fn write_architecture<E: Engine>(
         store,
         global.id,
         &config.skills,
-        Role::DevLead,
-        kinds,
-        &skills::ticket_text(global),
+        skills::Usage {
+            role: Role::DevLead,
+            step: "architecture",
+            kinds,
+            text: &skills::ticket_text(global),
+        },
         architecture_system_prompt(),
     )?;
     let answer = llm::ask(
