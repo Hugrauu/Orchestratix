@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Commandes proposées à côté du champ, avec ce qu'elles font.
-pub const COMMANDS: [(&str, &str); 19] = [
+pub const COMMANDS: [(&str, &str); 20] = [
     ("travailler ", "Développeur sur un ticket"),
     ("relire ", "Relecteur sur la PR d'un ticket"),
     ("tester ", "Testeur dev : tests d'abord ou verdict de la CI"),
@@ -28,6 +28,7 @@ pub const COMMANDS: [(&str, &str); 19] = [
     ("audit", "Audit qualité du dépôt courant"),
     ("depot liste", "Dépôts Forgejo accessibles"),
     ("modeles", "Modèles installés et modèle de chaque rôle"),
+    ("competences", "Compétences de chaque poste (--voir NOM)"),
     (
         "modele choisir ",
         "Modèle des agents (--role pour un seul rôle)",
@@ -412,6 +413,11 @@ pub fn settings_file() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(config.join("orchestratix").join("env"))
+}
+
+/// Dossier des compétences personnelles (`~/.config/orchestratix/skills`).
+pub fn skills_dir() -> Option<PathBuf> {
+    settings_file().map(|f| f.with_file_name("skills"))
 }
 
 /// Lit les lignes `export NOM=valeur` (ou `NOM=valeur`) d'un fichier

@@ -27,8 +27,10 @@
 //! déterministe, et borné par un budget de caractères pour ne pas manger la
 //! fenêtre de contexte des modèles locaux.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::Role;
 
@@ -116,6 +118,11 @@ pub const STEPS: &[(&str, &str)] = &[
         "responsable qualité : relecture des vérifications",
     ),
 ];
+
+/// Fichier du dossier personnel qui coupe des compétences pour un poste :
+/// une ligne « poste nom » par compétence coupée (« tous nom » pour tous les
+/// postes).
+pub const DISABLED_FILE: &str = "desactivees.txt";
 
 /// Budget par défaut des compétences ajoutées à un prompt, en caractères
 /// (environ 1 500 tokens).
@@ -346,6 +353,11 @@ pub struct SkillSet {
     skills: Vec<Skill>,
     /// Budget des compétences ajoutées à un prompt, en caractères.
     pub budget: usize,
+    /// Compétences coupées : (poste, ou `None` pour tous, nom).
+    disabled: HashSet<(Option<Role>, String)>,
+    /// Dossier personnel relu avant chaque choix, pour qu'une équipe déjà
+    /// lancée suive les changements faits depuis la fenêtre ou la CLI.
+    user_dir: Option<PathBuf>,
 }
 
 impl Default for SkillSet {
@@ -360,6 +372,8 @@ impl SkillSet {
         SkillSet {
             skills: Vec::new(),
             budget: DEFAULT_SKILL_BUDGET,
+            disabled: HashSet::new(),
+            user_dir: None,
         }
     }
 
@@ -406,6 +420,19 @@ impl SkillSet {
             .filter(|p| p.extension().is_some_and(|x| x == "md"))
             .collect();
         paths.sort();
+        let disabled = dir.join(DISABLED_FILE);
+        match std::fs::read_to_string(&disabled) {
+            Ok(text) => {
+                let (set, bad) = parse_disabled(&text);
+                self.disabled = set;
+                problems.extend(
+                    bad.into_iter()
+                        .map(|b| format!("{} : {b}", disabled.display())),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => problems.push(format!("{} : {e}", disabled.display())),
+        }
         for path in paths {
             let file = path
                 .file_name()
@@ -422,15 +449,69 @@ impl SkillSet {
         problems
     }
 
+    /// Compétences prévues pour un poste, coupées comprises.
+    pub fn for_role(&self, role: Role) -> impl Iterator<Item = &Skill> {
+        self.skills
+            .iter()
+            .filter(move |s| s.roles.is_empty() || s.roles.contains(&role))
+    }
+
+    /// Indique si une compétence est active pour un poste (ni coupée dans
+    /// son fichier, ni dans [`DISABLED_FILE`]).
+    pub fn is_active(&self, role: Role, skill: &Skill) -> bool {
+        skill.enabled
+            && !self.disabled.contains(&(None, skill.name.clone()))
+            && !self.disabled.contains(&(Some(role), skill.name.clone()))
+    }
+
+    /// Coupe ou rallume une compétence pour un poste (`None` : tous).
+    pub fn set_disabled(&mut self, role: Option<Role>, name: &str, disabled: bool) {
+        let key = (role, name.to_owned());
+        if disabled {
+            self.disabled.insert(key);
+        } else {
+            self.disabled.remove(&key);
+        }
+    }
+
+    /// Compétences de base et celles du dossier personnel, relu à chaque
+    /// choix (voir [`SkillSet::select`]). Renvoie aussi les fichiers ignorés.
+    pub fn with_user_dir(dir: &Path) -> (SkillSet, Vec<String>) {
+        let mut set = SkillSet::builtin();
+        let problems = set.load_dir(dir);
+        set.user_dir = Some(dir.to_path_buf());
+        (set, problems)
+    }
+
+    /// L'ensemble à jour du dossier personnel, s'il y en a un.
+    fn current(&self) -> Cow<'_, SkillSet> {
+        match &self.user_dir {
+            Some(dir) => {
+                let mut fresh = SkillSet::builtin();
+                fresh.budget = self.budget;
+                // Les fichiers invalides ont été signalés au lancement.
+                let _ = fresh.load_dir(dir);
+                Cow::Owned(fresh)
+            }
+            None => Cow::Borrowed(self),
+        }
+    }
+
     /// Choisit les compétences d'un poste pour une tâche, dans la limite du
     /// budget, et prépare la section du prompt système.
     pub fn select(&self, role: Role, context: &SkillContext<'_>) -> SkillSelection {
+        let current = self.current();
+        let this = current.as_ref();
         let mut selection = SkillSelection::default();
         let mut sections = Vec::new();
         let mut size = 0;
-        for skill in self.skills.iter().filter(|s| s.applies(role, context)) {
+        for skill in this
+            .skills
+            .iter()
+            .filter(|s| s.applies(role, context) && this.is_active(role, s))
+        {
             let section = format!("## {}\n\n{}\n", skill.name, skill.body);
-            if size + section.len() > self.budget {
+            if size + section.len() > this.budget {
                 selection.skipped.push(skill.name.clone());
                 continue;
             }
@@ -446,6 +527,57 @@ impl SkillSet {
         }
         selection
     }
+}
+
+/// Lit le fichier des compétences coupées. Renvoie les coupures et les
+/// lignes invalides.
+pub fn parse_disabled(text: &str) -> (HashSet<(Option<Role>, String)>, Vec<String>) {
+    let (mut set, mut problems) = (HashSet::new(), Vec::new());
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some("tous"), Some(name), None) => {
+                set.insert((None, name.to_owned()));
+            }
+            (Some(key), Some(name), None) => match Role::from_key(key) {
+                Some(role) => {
+                    set.insert((Some(role), name.to_owned()));
+                }
+                None => problems.push(format!("poste inconnu « {key} »")),
+            },
+            _ => problems.push(format!(
+                "ligne invalide « {line} » (attendu : « poste nom »)"
+            )),
+        }
+    }
+    (set, problems)
+}
+
+/// Contenu du fichier des compétences coupées après avoir coupé ou rallumé
+/// une compétence ; les commentaires et les autres lignes sont gardés.
+pub fn edit_disabled(text: &str, role: Option<Role>, name: &str, disabled: bool) -> String {
+    let key = role.map_or("tous", Role::key);
+    let wanted = format!("{key} {name}");
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|l| l.split_whitespace().collect::<Vec<_>>().join(" ") != wanted)
+        .map(str::to_owned)
+        .collect();
+    if lines.is_empty() {
+        lines.push(
+            "# Compétences coupées, une par ligne : « poste nom » (« tous nom » pour tous les postes)."
+                .into(),
+        );
+    }
+    if disabled {
+        lines.push(wanted);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]
@@ -602,18 +734,82 @@ mod tests {
     }
 
     #[test]
+    fn disabled_file_round_trip() {
+        let text = edit_disabled("", Some(Role::Reviewer), "grille-de-relecture", true);
+        let text = edit_disabled(&text, None, "godot4-gdscript", true);
+        assert!(text.starts_with('#'));
+        assert!(text.ends_with("relecteur grille-de-relecture\ntous godot4-gdscript\n"));
+        let (set, problems) = parse_disabled(&format!("{text}stagiaire x\nune ligne de trop\n"));
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(set.contains(&(Some(Role::Reviewer), "grille-de-relecture".into())));
+        assert!(set.contains(&(None, "godot4-gdscript".into())));
+        // Rallumer enlève la ligne, et elle n'est jamais en double.
+        let again = edit_disabled(&text, None, "godot4-gdscript", true);
+        assert_eq!(again.matches("tous godot4-gdscript").count(), 1);
+        let on = edit_disabled(&text, None, "godot4-gdscript", false);
+        assert!(!on.contains("tous godot4"));
+        assert!(on.contains("relecteur grille-de-relecture"));
+    }
+
+    #[test]
+    fn disabled_for_one_role_only() {
+        let mut set = SkillSet::builtin();
+        let review = SkillContext {
+            step: "relecture",
+            ..GODOT
+        };
+        set.set_disabled(Some(Role::Reviewer), "godot4-gdscript", true);
+        assert!(
+            !set.select(Role::Reviewer, &review)
+                .used
+                .contains(&"godot4-gdscript".into())
+        );
+        assert!(
+            set.select(Role::Developer, &GODOT)
+                .used
+                .contains(&"godot4-gdscript".into())
+        );
+        let godot = set
+            .all()
+            .iter()
+            .find(|s| s.name == "godot4-gdscript")
+            .unwrap();
+        assert!(!set.is_active(Role::Reviewer, godot));
+        assert!(set.is_active(Role::Developer, godot));
+        set.set_disabled(None, "godot4-gdscript", true);
+        assert!(
+            !set.select(Role::Developer, &GODOT)
+                .used
+                .contains(&"godot4-gdscript".into())
+        );
+        assert_eq!(
+            set.for_role(Role::ReleaseManager).count(),
+            0,
+            "aucune compétence de base pour le responsable release"
+        );
+    }
+
+    #[test]
     fn loads_user_directory() {
         let dir = std::env::temp_dir().join(format!("orchestratix-skills-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("bon.md"), "---\nroles: testeur\n---\nTeste bien").unwrap();
         std::fs::write(dir.join("faux.md"), "rien").unwrap();
         std::fs::write(dir.join("note.txt"), "ignoré").unwrap();
+        std::fs::write(dir.join(DISABLED_FILE), "testeur bon\n").unwrap();
         let mut set = SkillSet::empty();
         let problems = set.load_dir(&dir);
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(set.all().len(), 1);
         assert_eq!(set.all()[0].name, "bon");
         assert_eq!(set.all()[0].origin, SkillOrigin::User);
+        assert!(!set.is_active(Role::Tester, &set.all()[0]));
+        // Une équipe lancée suit les changements du dossier personnel.
+        let (live, _) = SkillSet::with_user_dir(&dir);
+        let tester = SkillContext::default();
+        assert!(live.select(Role::Tester, &tester).used.is_empty());
+        std::fs::write(dir.join(DISABLED_FILE), "").unwrap();
+        assert_eq!(live.select(Role::Tester, &tester).used, vec!["bon"]);
+        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("faux.md"));
         assert!(
