@@ -2258,11 +2258,13 @@ dependencies = [
  "orchestratix-ollama",
  "orchestratix-store",
  "orchestratix-view",
+ "reqwest",
  "serde",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
