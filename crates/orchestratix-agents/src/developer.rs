@@ -172,7 +172,7 @@ pub async fn work_on_ticket<E: Engine>(
     } else {
         store.add_note(id, &format!("Développeur ({}) : {what}", config.model))?;
     }
-    info!(ticket = %id, repo = %repo, "développeur au travail");
+    info!(ticket = id.0, repo = %repo, "développeur au travail");
 
     match develop(queue, forge, store, &ticket, &repo, config).await {
         Ok(outcome) => {
@@ -205,11 +205,11 @@ pub async fn work_on_ticket<E: Engine>(
         // Question posée à Hugo : le ticket attend sa réponse, sans blocage.
         Err(e @ DeveloperError::Question(_)) => Err(e),
         Err(e) => {
-            warn!(ticket = %id, error = %e, "ticket bloqué");
+            warn!(ticket = id.0, error = %e, "ticket bloqué");
             if let Err(e2) =
                 store.transition(&mut ticket, TicketStatus::Blocked, &format!("Bloqué : {e}"))
             {
-                warn!(ticket = %id, error = %e2, "impossible de noter le blocage");
+                warn!(ticket = id.0, error = %e2, "impossible de noter le blocage");
             }
             Err(e)
         }
@@ -368,7 +368,9 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
     let changed_files: Vec<String> = changes.iter().map(|c| c.path().to_owned()).collect();
     let message = format!(
         "{} {}\n\n{summary}\n\nAgent : développeur ({})",
-        ticket.id, ticket.title, config.model
+        ticket.reference(),
+        ticket.title,
+        config.model
     );
 
     if let Some(pr) = existing_pr {
@@ -429,7 +431,7 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
         }
     };
 
-    let mut body = format!("{summary}\n\n## Ticket {}\n\n", ticket.id);
+    let mut body = format!("{summary}\n\n## Ticket {}\n\n", ticket.reference());
     if let Some(issue) = ticket.issue {
         // Mot-clé reconnu par Forgejo : la fusion fermera le ticket miroir.
         body.push_str(&format!("Closes #{issue}\n\n"));
@@ -452,7 +454,7 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
     let pull_request = forge
         .create_pull_request(
             repo,
-            &format!("{} {}", ticket.id, ticket.title),
+            &format!("{} {}", ticket.reference(), ticket.title),
             &body,
             &branch,
             &info.default_branch,
@@ -483,9 +485,10 @@ pub(crate) async fn free_branch(
         .count()
         .max(1);
     // Une branche du même nom peut rester d'une ancienne base de données :
-    // on prend le premier numéro libre.
+    // on prend le premier numéro libre. Le numéro est celui du ticket dans
+    // son projet, comme sur la page web.
     loop {
-        let candidate = format!("orchestratix/ticket-{}-{n}", ticket.id.0);
+        let candidate = format!("orchestratix/ticket-{}-{n}", ticket.number);
         if !forge.branch_exists(repo, &candidate).await? {
             return Ok(candidate);
         }
@@ -579,7 +582,7 @@ Règles :
 }
 
 fn ticket_prompt(ticket: &Ticket, repo: &RepoRef, branch: &str, context: &str) -> String {
-    let mut s = format!("# Ticket {} : {}\n\n", ticket.id, ticket.title);
+    let mut s = format!("# Ticket {} : {}\n\n", ticket.reference(), ticket.title);
     if !ticket.description.is_empty() {
         s.push_str(&ticket.description);
         s.push_str("\n\n");

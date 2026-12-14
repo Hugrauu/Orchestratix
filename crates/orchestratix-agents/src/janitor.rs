@@ -134,7 +134,10 @@ pub async fn tidy_repository(
             if store.test_issue(id)? == Some(issue.number) {
                 continue;
             }
-            let reason = format!("la tâche {id} ne suit plus ce ticket de rédaction des tests");
+            let reason = format!(
+                "la tâche {} ne suit plus ce ticket de rédaction des tests",
+                store.reference(id)
+            );
             if !dry_run {
                 info!(issue = issue.number, %reason, "ménage : ticket Forgejo fermé");
                 forge
@@ -159,10 +162,14 @@ pub async fn tidy_repository(
         }
         let reason = if all_ids.contains(&id) {
             format!(
-                "aucun ticket d'Orchestratix ne le suit (doublon ou ancienne base : le ticket {id} actuel est suivi ailleurs)"
+                "aucun ticket d'Orchestratix ne le suit (doublon ou ancienne base : le ticket {} actuel est suivi ailleurs)",
+                store.reference(id)
             )
         } else {
-            format!("le ticket {id} n'existe plus dans la base d'Orchestratix")
+            format!(
+                "le ticket {} n'existe plus dans la base d'Orchestratix",
+                store.reference(id)
+            )
         };
         if !dry_run {
             info!(issue = issue.number, %reason, "ménage : ticket Forgejo fermé");
@@ -199,11 +206,14 @@ fn pr_reason(tickets: &[Ticket], number: u64, head: &str) -> String {
         Some(t) if t.status().is_final() => {
             format!(
                 "le ticket {} est {}",
-                t.id,
+                t.reference(),
                 t.status().label().to_lowercase()
             )
         }
-        Some(t) => format!("le ticket {} est reparti sur une autre pull request", t.id),
+        Some(t) => format!(
+            "le ticket {} est reparti sur une autre pull request",
+            t.reference()
+        ),
         None => "aucun ticket d'Orchestratix ne la suit".into(),
     }
 }

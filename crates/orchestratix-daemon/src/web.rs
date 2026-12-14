@@ -512,7 +512,7 @@ struct Board {
     questions: Vec<(Question, String, Option<String>)>,
     /// Dossiers (architecture, …) qui attendent Hugo, avec le titre de
     /// l'objectif.
-    dossiers: Vec<(Dossier, String)>,
+    dossiers: Vec<(Dossier, Ticket)>,
     tickets: Vec<Ticket>,
     metrics: Metrics,
     machine: MachineStats,
@@ -624,7 +624,7 @@ fn load_board(state: &Shared) -> Result<Board, String> {
         if q.answer.is_none() {
             let (goal, repo) = store
                 .ticket(q.ticket)
-                .map(|t| (t.title, t.repository))
+                .map(|t| (format!("{} {}", t.reference(), t.title), t.repository))
                 .unwrap_or_default();
             questions.push((q, goal, repo));
         }
@@ -635,7 +635,7 @@ fn load_board(state: &Shared) -> Result<Board, String> {
             orchestratix_agents::dossier::awaiting_hugo(&store, kind).map_err(|e| e.to_string())?
         {
             if let Some(d) = store.dossier(kind, id).map_err(|e| e.to_string())? {
-                let goal = store.ticket(id).map(|t| t.title).unwrap_or_default();
+                let goal = store.ticket(id).map_err(|e| e.to_string())?;
                 dossiers.push((d, goal));
             }
         }
@@ -789,7 +789,11 @@ fn quote(s: &str) -> String {
 struct DossierForm {
     /// Commande de la sorte de dossier, par exemple « architecture ».
     sorte: String,
+    /// Numéro de l'objectif dans son projet.
     objectif: u64,
+    /// Projet de l'objectif (`proprietaire/nom`) : le dossier n'est pas
+    /// forcément celui du projet en cours.
+    projet: String,
     /// « valider » ou « refuser ».
     decision: String,
     #[serde(default)]
@@ -804,15 +808,21 @@ fn dossier_line(form: &DossierForm) -> Result<String, String> {
         .find(|s| s.command == form.sorte)
         .ok_or_else(|| format!("sorte de dossier inconnue : {}", form.sorte))?;
     match form.decision.as_str() {
-        "valider" => Ok(format!("{} valider {}", spec.command, form.objectif)),
+        "valider" => Ok(format!(
+            "{} valider {} --projet {}",
+            spec.command,
+            form.objectif,
+            quote(&form.projet)
+        )),
         "refuser" if form.motif.trim().is_empty() => Err(format!(
             "dites ce qui ne va pas, pour que {} puisse reprendre.",
             spec.author_name
         )),
         "refuser" => Ok(format!(
-            "{} refuser {} --motif {}",
+            "{} refuser {} --projet {} --motif {}",
             spec.command,
             form.objectif,
+            quote(&form.projet),
             quote(form.motif.trim())
         )),
         other => Err(format!("décision inconnue : {other}")),
@@ -1434,10 +1444,9 @@ fn home_tab(b: &mut String, board: &Board) {
             };
             let _ = write!(
                 b,
-                "<div class=\"q\"><div class=\"muted\">{} · ticket {} {} · tour {}</div>\
+                "<div class=\"q\"><div class=\"muted\">{} · objectif {} · tour {}</div>\
                  <p>{}</p><p>{link}</p></div>",
                 q.asked_by.title().to_lowercase(),
-                q.ticket,
                 escape(goal),
                 q.round,
                 escape(&q.text),
@@ -1462,22 +1471,26 @@ fn home_tab(b: &mut String, board: &Board) {
              <form method=\"post\" action=\"/dossier\">\
              <input type=\"hidden\" name=\"sorte\" value=\"{}\">\
              <input type=\"hidden\" name=\"objectif\" value=\"{}\">\
+             <input type=\"hidden\" name=\"projet\" value=\"{}\">\
              <button name=\"decision\" value=\"valider\">Valider</button></form>\
              <form method=\"post\" action=\"/dossier\">\
              <input type=\"hidden\" name=\"sorte\" value=\"{}\">\
              <input type=\"hidden\" name=\"objectif\" value=\"{}\">\
+             <input type=\"hidden\" name=\"projet\" value=\"{}\">\
              <textarea name=\"motif\" rows=\"3\" placeholder=\"Ce qui ne va pas\" required></textarea>\
              <button name=\"decision\" value=\"refuser\">Refuser</button></form></div></section>",
             spec.title,
-            a.objective,
-            escape(goal),
+            goal.reference(),
+            escape(&goal.title),
             escape(&a.repository),
             pr,
             escape(&a.content),
             spec.command,
-            a.objective.0,
+            goal.number,
+            escape(&a.repository),
             spec.command,
-            a.objective.0
+            goal.number,
+            escape(&a.repository)
         );
     }
 
@@ -1588,7 +1601,7 @@ fn tickets_tab(b: &mut String, board: &Board) {
             let _ = write!(
                 b,
                 "<li>{} {kind}{} <span class=\"{class}\">{}</span><span class=\"muted\">{pr}</span></li>",
-                t.id,
+                t.reference(),
                 escape(&t.title),
                 status.label()
             );
@@ -1690,7 +1703,7 @@ fn feed_items(b: &mut String, feed: &[orchestratix_store::FeedItem]) {
             b,
             "<li><span class=\"muted\">{} · {} {}</span><br>{}</li>",
             escape(&f.time),
-            f.ticket,
+            f.reference(),
             escape(&f.title),
             escape(&f.note)
         );
@@ -2193,13 +2206,16 @@ mod tests {
         assert!(html.contains("Architecture à valider"));
         assert!(html.contains("# Architecture &lt;Jeu&gt;"));
         assert!(html.contains("PR n° 7"));
+        // L'objectif est désigné par son numéro dans son projet.
+        assert!(html.contains("name=\"objectif\" value=\"1\""));
+        assert!(html.contains("name=\"projet\" value=\"hugo/cb\""));
         let r = app
             .clone()
             .oneshot(request(
                 "POST",
                 "/dossier",
                 true,
-                "sorte=architecture&objectif=1&decision=valider",
+                "sorte=architecture&objectif=1&projet=hugo%2Fcb&decision=valider",
             ))
             .await
             .unwrap();
@@ -2286,6 +2302,35 @@ mod tests {
             models: None,
             projects: None,
         }
+    }
+
+    #[test]
+    fn a_new_project_numbers_its_tickets_from_one() {
+        let mut store = Store::open_in_memory().unwrap();
+        for (repo, title) in [
+            ("hugo/jeu", "Ancien 1"),
+            ("hugo/jeu", "Ancien 2"),
+            ("hugo/cb", "Raquette"),
+        ] {
+            store
+                .create_ticket(NewTicket {
+                    title: title.into(),
+                    repository: Some(repo.into()),
+                    ..NewTicket::default()
+                })
+                .unwrap();
+        }
+        let mut b = board(None);
+        b.repository = Some("hugo/cb".into());
+        b.tickets = store
+            .tickets()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.repository == b.repository)
+            .collect();
+        let html = render_tab(Tab::Tickets, &b);
+        assert!(html.contains("<li>n° 1 Raquette"), "{html}");
+        assert!(!html.contains("n° 3"));
     }
 
     #[test]
@@ -2612,23 +2657,40 @@ mod tests {
         let form = |decision: &str, motif: &str| DossierForm {
             sorte: "architecture".into(),
             objectif: 4,
+            projet: "hugo/cb".into(),
             decision: decision.into(),
             motif: motif.into(),
         };
         assert_eq!(
             dossier_line(&form("valider", "")).unwrap(),
-            "architecture valider 4"
+            "architecture valider 4 --projet \"hugo/cb\""
         );
         assert_eq!(
             split_words(&dossier_line(&form("refuser", "Trop \"lourd\"")).unwrap()).unwrap(),
-            ["architecture", "refuser", "4", "--motif", "Trop \"lourd\""]
+            [
+                "architecture",
+                "refuser",
+                "4",
+                "--projet",
+                "hugo/cb",
+                "--motif",
+                "Trop \"lourd\""
+            ]
         );
         assert!(dossier_line(&form("refuser", "  ")).is_err());
         let mut game = form("refuser", "Trop lent");
         game.sorte = "game-design".into();
         assert_eq!(
             split_words(&dossier_line(&game).unwrap()).unwrap(),
-            ["game-design", "refuser", "4", "--motif", "Trop lent"]
+            [
+                "game-design",
+                "refuser",
+                "4",
+                "--projet",
+                "hugo/cb",
+                "--motif",
+                "Trop lent"
+            ]
         );
         let mut other = form("valider", "");
         other.sorte = "equipe".into();

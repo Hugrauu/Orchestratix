@@ -123,7 +123,8 @@ pub async fn sync_repository(
                 &repo,
                 issue.number,
                 &format!(
-                    "Pris en charge par Orchestratix : ticket {id}{}.\n\n---\nAgent chef de projet d'Orchestratix.",
+                    "Pris en charge par Orchestratix : ticket {}{}.\n\n---\nAgent chef de projet d'Orchestratix.",
+                    store.reference(id),
                     if issue.labels.iter().any(|l| l == TASK_LABEL) {
                         ""
                     } else {
@@ -192,7 +193,11 @@ pub async fn sync_repository(
                 store.update(&ticket)?;
                 numbers.insert(ticket.id, n);
                 report.published.push((ticket.id, n));
-                info!(ticket = %ticket.id, issue = n, "ticket publié dans Forgejo");
+                info!(
+                    ticket = ticket.id.0,
+                    issue = n,
+                    "ticket publié dans Forgejo"
+                );
                 n
             }
         };
@@ -390,7 +395,8 @@ async fn sync_test_issue(
 tests sont écrits sur la branche de la tâche, puis le développeur code jusqu'à ce qu'ils passent.\n\n\
 Ce ticket se ferme dès que les tests sont écrits ; il bloque la tâche jusque-là.\n\n---\n\
 Suivi par Orchestratix (ticket {}).\n{TESTS_MARKER}{} -->",
-        ticket.id, ticket.id.0
+        ticket.reference(),
+        ticket.id.0
     );
     let wanted: Vec<u64> = labels
         .iter()
@@ -404,7 +410,11 @@ Suivi par Orchestratix (ticket {}).\n{TESTS_MARKER}{} -->",
         }
         let n = forge.create_issue(repo, &title, &body, &wanted).await?;
         store.set_test_issue(ticket.id, Some(n))?;
-        info!(ticket = %ticket.id, issue = n, "ticket de rédaction des tests publié");
+        info!(
+            ticket = ticket.id.0,
+            issue = n,
+            "ticket de rédaction des tests publié"
+        );
         return Ok(true);
     };
     let Some(issue) = issues.get(&n) else {
@@ -498,7 +508,11 @@ fn import(store: &mut Store, repository: &str, issue: &Issue) -> Result<TicketId
             issue.number
         ),
     )?;
-    info!(ticket = %ticket.id, issue = issue.number, "ticket importé de Forgejo");
+    info!(
+        ticket = ticket.id.0,
+        issue = issue.number,
+        "ticket importé de Forgejo"
+    );
     Ok(ticket.id)
 }
 
@@ -537,7 +551,7 @@ fn render(
     }
     let link = |id: TicketId| match numbers.get(&id) {
         Some(n) => format!("#{n}"),
-        None => format!("ticket {id}"),
+        None => format!("ticket {}", store.reference(id)),
     };
     if let Some(p) = ticket.parent {
         let parent = store.ticket(p)?;
@@ -559,7 +573,9 @@ fn render(
     s.push_str(&format!(
         "---\nTicket {} d'Orchestratix, priorité {}. Le journal est publié en commentaires. \
 Fermez ce ticket pour l'abandonner.\n{MARKER}{} -->",
-        ticket.id, ticket.priority, ticket.id.0
+        ticket.reference(),
+        ticket.priority,
+        ticket.id.0
     ));
     Ok(s)
 }
@@ -656,7 +672,11 @@ async fn sync_questions(
                 ticket.id,
                 &format!("Question pour Hugo publiée dans Forgejo : #{n}"),
             )?;
-            info!(ticket = %ticket.id, issue = n, "question publiée dans Forgejo");
+            info!(
+                ticket = ticket.id.0,
+                issue = n,
+                "question publiée dans Forgejo"
+            );
             report.questions.push((q.id, n));
             continue;
         };
@@ -715,7 +735,7 @@ fn question_issue(q: &orchestratix_store::Question, ticket: &Ticket) -> (String,
     };
     let about = match ticket.issue {
         Some(n) => format!("#{n} « {} »", ticket.title),
-        None => format!("le ticket {} « {} »", ticket.id, ticket.title),
+        None => format!("le ticket {} « {} »", ticket.reference(), ticket.title),
     };
     let role = q.asked_by.title().to_lowercase();
     let body = format!(

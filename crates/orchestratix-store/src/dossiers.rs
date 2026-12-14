@@ -196,9 +196,12 @@ impl Store {
         status: DossierStatus,
         note: Option<&str>,
     ) -> Result<Dossier> {
-        let current = self
-            .dossier(kind, objective)?
-            .ok_or_else(|| StoreError::Corrupt(format!("pas de dossier pour {objective}")))?;
+        let current = self.dossier(kind, objective)?.ok_or_else(|| {
+            StoreError::Corrupt(format!(
+                "pas de dossier pour l'objectif d'identifiant interne {}",
+                objective.0
+            ))
+        })?;
         let refusals = match (current.status, status) {
             (DossierStatus::Proposed, DossierStatus::ToWrite) => current.refusals + 1,
             (DossierStatus::AwaitingHugo, _) | (_, DossierStatus::Approved) => 0,
@@ -311,6 +314,8 @@ mod tests {
                 .conn
                 .execute_batch(&format!(
                     "DROP TABLE dossiers;
+                     DROP INDEX tickets_number;
+                     ALTER TABLE tickets DROP COLUMN number;
                      ALTER TABLE tickets DROP COLUMN game;
                      ALTER TABLE questions DROP COLUMN issue;
                      CREATE TABLE architectures (

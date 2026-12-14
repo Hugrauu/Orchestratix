@@ -64,7 +64,7 @@ pub(crate) fn system_with_skills(
     }
     if !selection.skipped.is_empty() {
         warn!(
-            %ticket,
+            ticket = ticket.0,
             role = role.title(),
             skipped = selection.skipped.join(", "),
             "compétences écartées : budget dépassé"
