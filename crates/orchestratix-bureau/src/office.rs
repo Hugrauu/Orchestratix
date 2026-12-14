@@ -39,6 +39,7 @@ fn desk(role: Role) -> (Tile, Tile) {
     let (i, j) = match role {
         Role::ProjectManager => (1.2, 1.4),
         Role::Architect => (2.9, 1.4),
+        Role::GameDesigner => (8.6, 4.2),
         Role::DevLead => (4.6, 1.4),
         Role::Developer => (6.6, 1.4),
         Role::Reviewer => (4.6, 3.6),

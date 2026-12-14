@@ -62,6 +62,9 @@ pub enum Framing {
     Off,
     /// Le chef de projet interroge Hugo.
     Interview,
+    /// Pour un jeu : les questions sont finies, le chef de projet attend le
+    /// document de game design validé pour écrire les exigences.
+    GameDesign,
     /// Les exigences sont écrites ; la suite dépend de leur état.
     Written,
 }
@@ -71,14 +74,20 @@ impl Framing {
         match self {
             Framing::Off => "off",
             Framing::Interview => "interview",
+            Framing::GameDesign => "game_design",
             Framing::Written => "written",
         }
     }
 
     fn from_code(code: &str) -> Option<Self> {
-        [Framing::Off, Framing::Interview, Framing::Written]
-            .into_iter()
-            .find(|f| f.code() == code)
+        [
+            Framing::Off,
+            Framing::Interview,
+            Framing::GameDesign,
+            Framing::Written,
+        ]
+        .into_iter()
+        .find(|f| f.code() == code)
     }
 }
 
@@ -102,6 +111,30 @@ impl Store {
         let changed = self.conn.execute(
             "UPDATE tickets SET framing = ?2 WHERE id = ?1",
             params![ticket.0 as i64, framing.code()],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(ticket));
+        }
+        Ok(())
+    }
+
+    /// Vrai si l'objectif est un jeu : il passe par le game designer.
+    pub fn is_game(&self, ticket: TicketId) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT game FROM tickets WHERE id = ?1",
+                [ticket.0 as i64],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound(ticket))
+    }
+
+    /// Marque un objectif comme jeu (ou non).
+    pub fn set_game(&mut self, ticket: TicketId, game: bool) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE tickets SET game = ?2 WHERE id = ?1",
+            params![ticket.0 as i64, game],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(ticket));
@@ -198,6 +231,25 @@ fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn games_and_their_framing_step() {
+        let mut store = Store::open_in_memory().unwrap();
+        let id = store
+            .create_ticket(crate::NewTicket {
+                title: "Un casse-briques".into(),
+                goal: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        assert!(!store.is_game(id).unwrap());
+        store.set_game(id, true).unwrap();
+        assert!(store.is_game(id).unwrap());
+        store.set_framing(id, Framing::GameDesign).unwrap();
+        assert_eq!(store.framing(id).unwrap(), Framing::GameDesign);
+        assert!(store.is_game(TicketId(99)).is_err());
+    }
     use crate::NewTicket;
 
     #[test]

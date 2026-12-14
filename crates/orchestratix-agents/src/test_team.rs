@@ -781,10 +781,21 @@ mod tests {
         }
         // Architecture validée par le chef de projet et Hugo.
         store
-            .propose_architecture(goal, "hugo/cb", "# Architecture", None)
+            .propose_dossier(
+                orchestratix_store::DossierKind::Architecture,
+                goal,
+                "hugo/cb",
+                "# Architecture",
+                None,
+            )
             .unwrap();
         store
-            .set_architecture_status(goal, orchestratix_store::ArchitectureStatus::Approved, None)
+            .set_dossier_status(
+                orchestratix_store::DossierKind::Architecture,
+                goal,
+                orchestratix_store::DossierStatus::Approved,
+                None,
+            )
             .unwrap();
         (goal, g.id, reqs)
     }
