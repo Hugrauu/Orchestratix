@@ -10,6 +10,7 @@ mod ci;
 pub mod dev_lead;
 pub mod developer;
 pub mod documents;
+pub mod dossier;
 pub mod framing;
 pub mod godot_ci;
 mod guard;
