@@ -967,8 +967,7 @@ fn dispatch(cli: Cli) -> Result {
             open_store(cli.base).and_then(|store| questions(&store, toutes))
         }
         Command::Repondre { question, reponse } => open_store(cli.base).and_then(|mut store| {
-            let q = store.answer_question(question, &reponse)?;
-            store.add_note(q.ticket, &format!("Hugo a répondu à {} : {}", q.id, reponse.trim()))?;
+            let q = orchestratix_agents::questions::answer(&mut store, question, &reponse)?;
             println!("Réponse à {} enregistrée.", q.id);
             let open = store
                 .questions(Some(q.ticket))?
@@ -2415,6 +2414,12 @@ async fn team_session<E: orchestratix_core::Engine>(
                     skip.insert(id);
                 }
             }
+            // Un agent a posé une question à Hugo : le ticket attend sa
+            // réponse, ce n'est pas une panne.
+            Err(e) if orchestratix_agents::questions::waiting(store, id)? => {
+                failures = 0;
+                println!("Ticket {id} : {e}.");
+            }
             Err(e) => {
                 // Une erreur sur un ticket ne doit pas arrêter l'équipe : il
                 // est mis de côté pour cette séance et l'équipe continue.
@@ -2663,6 +2668,10 @@ fn metriques(store: &Store) -> Result {
     println!(
         "Interventions du chef       {} relance(s), {} redécoupage(s)",
         m.restarts, m.splits
+    );
+    println!(
+        "Questions en dev et en test {} (spécifications à améliorer)",
+        m.work_questions
     );
     Ok(())
 }

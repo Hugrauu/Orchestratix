@@ -136,6 +136,9 @@ pub enum TesterError {
     /// La réponse du modèle reste invalide après tous les essais.
     #[error("réponse du modèle refusée : {0}")]
     Rejected(String),
+    /// L'agent a posé des questions à Hugo : le ticket attend ses réponses.
+    #[error("{}", crate::llm::question_message(.0))]
+    Question(Vec<orchestratix_store::QuestionId>),
     /// La CI ne s'est pas lancée ou n'a pas fini à temps.
     #[error("CI : {0}")]
     Ci(String),
@@ -274,6 +277,7 @@ async fn write<E: Engine>(
             attempts: config.attempts,
             priority: ticket.priority,
             ticket: ticket.id,
+            role: Some(Role::DevTester),
         },
         messages,
         |raw| parse_tests(raw, &tree, config.max_test_files),
@@ -283,6 +287,7 @@ async fn write<E: Engine>(
         llm::AskError::Store(e) => TesterError::Store(e),
         llm::AskError::Model(e) => TesterError::Model(e),
         llm::AskError::Rejected(e) => TesterError::Rejected(e),
+        llm::AskError::Question(q) => TesterError::Question(q),
     })?;
     let (summary, changes) = answer.value;
     let test_files: Vec<String> = changes.iter().map(|c| c.path().to_owned()).collect();

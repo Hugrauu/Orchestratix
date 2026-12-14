@@ -19,6 +19,7 @@ mod llm;
 pub mod manager;
 pub mod metrics;
 pub mod quality;
+pub mod questions;
 pub mod release;
 pub mod reviewer;
 mod skills;

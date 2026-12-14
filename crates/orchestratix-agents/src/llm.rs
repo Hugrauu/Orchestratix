@@ -2,10 +2,10 @@
 //! vérifiée, et nouvel essai avec l'erreur si elle est refusée.
 
 use orchestratix_core::{
-    ChatMessage, ChatRequest, Engine, Priority, StopReason, Ticket, TicketId, TicketStatus,
+    ChatMessage, ChatRequest, Engine, Priority, Role, StopReason, Ticket, TicketId, TicketStatus,
 };
 use orchestratix_scheduler::GpuQueue;
-use orchestratix_store::{Store, StoreError};
+use orchestratix_store::{QuestionId, Store, StoreError};
 use tracing::warn;
 
 /// Paramètres d'une demande structurée.
@@ -28,6 +28,10 @@ pub struct Ask<'a> {
     pub priority: Priority,
     /// Ticket dont le journal reçoit les refus.
     pub ticket: TicketId,
+    /// Poste de l'agent : il peut alors poser ses questions à Hugo au lieu
+    /// de répondre (voir [`crate::questions`]). `None` pour les appels qui
+    /// sont déjà des tours de questions.
+    pub role: Option<Role>,
 }
 
 /// Réponse acceptée, avec la consommation de tous les essais.
@@ -41,6 +45,19 @@ pub enum AskError {
     Store(StoreError),
     Model(String),
     Rejected(String),
+    /// L'agent a posé des questions à Hugo : le ticket attend ses réponses.
+    Question(Vec<QuestionId>),
+}
+
+/// Texte d'erreur commun quand un agent attend Hugo.
+pub fn question_message(ids: &[QuestionId]) -> String {
+    format!(
+        "question(s) posée(s) à Hugo ({}), le ticket attend sa réponse",
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// Début de la raison d'un refus pour réponse coupée (trop longue ou en
@@ -68,12 +85,23 @@ pub async fn ask<E: Engine, T>(
 ) -> Result<Answer<T>, AskError> {
     let (mut prompt_tokens, mut completion_tokens) = (0, 0);
     let mut last_error = String::new();
+    let json = ask.schema.is_some();
+    let schema = match (ask.role, ask.schema) {
+        (Some(_), Some(s)) => Some(crate::questions::extend_schema(s)),
+        (_, s) => s.map(str::to_owned),
+    };
+    if ask.role.is_some()
+        && let Some(first) = messages.first_mut()
+        && first.role == orchestratix_core::ChatRole::System
+    {
+        first.content.push_str(&crate::questions::instruction(json));
+    }
     for attempt in 1..=ask.attempts.max(1) {
         let mut request = ChatRequest::new(ask.model, messages.clone());
         request.temperature = Some(retry_temperature(ask.temperature, attempt));
         request.context_tokens = Some(ask.context_tokens);
         request.max_tokens = Some(ask.max_tokens);
-        request.json_schema = ask.schema.map(str::to_owned);
+        request.json_schema = schema.clone();
         let response = queue
             .submit(request, ask.priority)
             .await
@@ -81,6 +109,14 @@ pub async fn ask<E: Engine, T>(
         prompt_tokens += response.prompt_tokens;
         completion_tokens += response.completion_tokens;
 
+        if let Some(role) = ask.role {
+            let texts = crate::questions::find(&response.message.content, json);
+            if !texts.is_empty() {
+                let asked = crate::questions::record(store, role, ask.ticket, &texts)
+                    .map_err(AskError::Store)?;
+                return Err(AskError::Question(asked.iter().map(|q| q.id).collect()));
+            }
+        }
         let verdict = match response.stop {
             StopReason::Repetition => Err(format!(
                 "{CUT_ANSWER} après {} tokens : le modèle répétait le même texte en boucle",

@@ -110,6 +110,9 @@ pub enum DeveloperError {
     /// La réponse du modèle reste invalide après tous les essais.
     #[error("réponse du modèle refusée : {0}")]
     Rejected(String),
+    /// L'agent a posé des questions à Hugo : le ticket attend ses réponses.
+    #[error("{}", crate::llm::question_message(.0))]
+    Question(Vec<orchestratix_store::QuestionId>),
 }
 
 /// Fait travailler l'agent développeur sur un ticket, jusqu'à la pull request.
@@ -195,6 +198,8 @@ pub async fn work_on_ticket<E: Engine>(
             )?;
             Ok(outcome)
         }
+        // Question posée à Hugo : le ticket attend sa réponse, sans blocage.
+        Err(e @ DeveloperError::Question(_)) => Err(e),
         Err(e) => {
             warn!(ticket = %id, error = %e, "ticket bloqué");
             if let Err(e2) =
@@ -312,6 +317,7 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
             attempts: config.attempts,
             priority: ticket.priority,
             ticket: ticket.id,
+            role: Some(Role::Developer),
         },
         messages,
         |raw| {
@@ -332,6 +338,7 @@ Le contenu ci-dessus est celui de ta pull request actuelle : corrige-la pour ré
         llm::AskError::Store(e) => DeveloperError::Store(e),
         llm::AskError::Model(e) => DeveloperError::Model(e),
         llm::AskError::Rejected(e) => DeveloperError::Rejected(e),
+        llm::AskError::Question(q) => DeveloperError::Question(q),
     })?;
     let (prompt_tokens, completion_tokens) = (answer.prompt_tokens, answer.completion_tokens);
     let (summary, proposed) = answer.value;
