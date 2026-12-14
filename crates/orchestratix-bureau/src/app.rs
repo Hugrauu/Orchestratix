@@ -6,7 +6,7 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
-use orchestratix_core::{Role, Team};
+use orchestratix_core::{Role, SkillSet, Team};
 use orchestratix_store::{Question, Store, TicketEvent};
 use orchestratix_view::machine::{energy_label, gigabytes, megabytes};
 use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot};
@@ -49,6 +49,8 @@ pub struct App {
     new_repo: Option<(String, String)>,
     /// Relire les réglages quand la commande en cours sera finie.
     reload_after_run: bool,
+    /// Compétences des agents (de base et personnelles).
+    skills: SkillSet,
     ctx: egui::Context,
 }
 
@@ -89,6 +91,7 @@ impl App {
             model_list: None,
             new_repo: None,
             reload_after_run: false,
+            skills: load_skills(),
             ctx: cc.egui_ctx.clone(),
         }
         .with_repository_list(&cc.egui_ctx)
@@ -178,6 +181,7 @@ impl App {
         if self.reload_after_run && self.run.as_ref().is_some_and(|r| r.outcome().is_some()) {
             self.reload_after_run = false;
             self.launcher.reload_settings();
+            self.skills = load_skills();
             // Un dépôt vient peut-être d'être créé.
             let ctx = self.ctx.clone();
             self.list_repositories(&ctx);
@@ -578,6 +582,7 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
                     ui.label(agent.state.summary());
                 });
         }
+        self.skills_section(ui, role);
         if let Some(ticket) = self.selected_ticket() {
             for r in self.snap.ci.iter().filter(|r| r.ticket == Some(ticket)) {
                 ui.add_space(6.0);
@@ -608,6 +613,48 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
                 });
             }
         });
+    }
+
+    /// Compétences du poste, à cocher ou décocher.
+    fn skills_section(&mut self, ui: &mut egui::Ui, role: Role) {
+        let skills: Vec<_> = self.skills.for_role(role).cloned().collect();
+        if skills.is_empty() {
+            return;
+        }
+        let active = skills
+            .iter()
+            .filter(|s| self.skills.is_active(role, s))
+            .count();
+        let mut toggle = None;
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(format!("Compétences ({active}/{})", skills.len()))
+            .id_salt(("competences", role.key()))
+            .default_open(true)
+            .show(ui, |ui| {
+                for skill in &skills {
+                    let mut on = self.skills.is_active(role, skill);
+                    let response = ui
+                        .add_enabled(
+                            skill.enabled,
+                            egui::Checkbox::new(&mut on, skill.name.as_str()),
+                        )
+                        .on_hover_text(skill_tooltip(skill));
+                    if response.changed() {
+                        toggle = Some((skill.name.clone(), !on));
+                    }
+                }
+                ui.label(
+                    RichText::new("Les vôtres : ~/.config/orchestratix/skills/")
+                        .small()
+                        .color(MUTED),
+                );
+            });
+        if let Some((name, disable)) = toggle {
+            let verb = if disable { "desactiver" } else { "activer" };
+            let line = format!("competences --poste {} --{verb} {name}", role.key());
+            let ctx = self.ctx.clone();
+            self.launch_settings_command(&ctx, line);
+        }
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
@@ -874,6 +921,35 @@ vous pose ses questions puis écrit le cahier des charges.",
 
 /// Met un texte entre guillemets pour `split_words`.
 /// Résumé de la CI pour le bandeau : « main verte · PR 2 vertes, 1 rouge ».
+/// Compétences de base et personnelles, relues après chaque réglage.
+fn load_skills() -> SkillSet {
+    let mut set = SkillSet::builtin();
+    if let Some(dir) = orchestratix_view::command::skills_dir() {
+        // Les fichiers invalides sont signalés par « orchestratix competences ».
+        let _ = set.load_dir(&dir);
+    }
+    set
+}
+
+/// Bulle d'aide d'une compétence : description, conditions et consignes.
+fn skill_tooltip(skill: &orchestratix_core::Skill) -> String {
+    let mut text = format!("{} ({})", skill.description, skill.origin);
+    if let Some(p) = &skill.project {
+        text.push_str(&format!("\nProjet : {p}"));
+    }
+    if !skill.steps.is_empty() {
+        text.push_str(&format!("\nÉtapes : {}", skill.steps.join(", ")));
+    }
+    if !skill.keywords.is_empty() {
+        text.push_str(&format!("\nMots : {}", skill.keywords.join(", ")));
+    }
+    if !skill.enabled {
+        text.push_str("\nCoupée dans son fichier (actif: non).");
+    }
+    text.push_str(&format!("\n\n{}", skill.body));
+    text
+}
+
 fn ci_overview(records: &[orchestratix_store::CiRecord]) -> String {
     use orchestratix_store::CiVerdict;
     if records.is_empty() {

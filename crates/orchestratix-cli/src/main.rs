@@ -72,9 +72,19 @@ enum Command {
     /// Liste les compétences (skills) de chaque poste : celles de base et
     /// les vôtres, dans ~/.config/orchestratix/skills/.
     Competences {
-        /// N'affiche que ce poste (chef-de-projet, developpeur, relecteur…).
+        /// N'affiche que ce poste (chef-de-projet, developpeur, relecteur…),
+        /// ou « tous » avec --activer/--desactiver.
         #[arg(long)]
         poste: Option<String>,
+        /// Rallume cette compétence pour le poste (--poste obligatoire).
+        #[arg(long, requires = "poste", conflicts_with_all = ["desactiver", "voir"])]
+        activer: Option<String>,
+        /// Coupe cette compétence pour le poste (--poste obligatoire).
+        #[arg(long, requires = "poste", conflicts_with = "voir")]
+        desactiver: Option<String>,
+        /// Affiche les consignes de cette compétence.
+        #[arg(long)]
+        voir: Option<String>,
     },
     /// Liste les modèles installés dans Ollama et ceux chargés en mémoire.
     Modeles,
@@ -863,7 +873,17 @@ fn dispatch(cli: Cli) -> Result {
             postes(minimal);
             Ok(())
         }
-        Command::Competences { poste } => competences(poste.as_deref()),
+        Command::Competences {
+            poste,
+            activer,
+            desactiver,
+            voir,
+        } => match (activer, desactiver, voir) {
+            (Some(name), _, _) => toggle_skill(poste.as_deref().unwrap_or("tous"), &name, false),
+            (_, Some(name), _) => toggle_skill(poste.as_deref().unwrap_or("tous"), &name, true),
+            (_, _, Some(name)) => show_skill(&name),
+            _ => competences(poste.as_deref()),
+        },
         Command::Modeles => runtime().block_on(modeles(&cli.ollama)),
         Command::Demander {
             modele,
@@ -1182,11 +1202,14 @@ fn skill_set() -> SkillSet {
     static SKILLS: OnceLock<SkillSet> = OnceLock::new();
     SKILLS
         .get_or_init(|| {
-            let mut set = SkillSet::builtin();
-            if let Ok(dir) = skills_dir() {
-                for problem in set.load_dir(&dir) {
-                    eprintln!("Compétence ignorée : {problem}");
-                }
+            let Ok(dir) = skills_dir() else {
+                return SkillSet::builtin();
+            };
+            // Le dossier est relu à chaque appel d'un agent : une équipe
+            // lancée suit les compétences coupées ou modifiées entre-temps.
+            let (set, problems) = SkillSet::with_user_dir(&dir);
+            for problem in problems {
+                eprintln!("Compétence ignorée : {problem}");
             }
             set
         })
@@ -1212,17 +1235,71 @@ fn competences(poste: Option<&str>) -> Result {
     Ok(())
 }
 
+/// Coupe ou rallume une compétence pour un poste (« tous » : tous les
+/// postes), dans le fichier des compétences coupées.
+fn toggle_skill(poste: &str, name: &str, disable: bool) -> Result {
+    let role = match poste {
+        "tous" => None,
+        key => Some(Role::from_key(key).ok_or_else(|| {
+            let known: Vec<&str> = Role::ALL.iter().map(|r| r.key()).collect();
+            format!(
+                "poste inconnu « {key} » (postes : tous, {})",
+                known.join(", ")
+            )
+        })?),
+    };
+    let set = skill_set();
+    let skill = set
+        .all()
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| format!("compétence inconnue « {name} » (orchestratix competences)"))?;
+    if let Some(role) = role
+        && !(skill.roles.is_empty() || skill.roles.contains(&role))
+    {
+        return Err(format!("la compétence « {name} » ne sert pas au poste {role}").into());
+    }
+    let dir = skills_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(orchestratix_core::DISABLED_FILE);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    std::fs::write(
+        &file,
+        orchestratix_core::edit_disabled(&text, role, name, disable),
+    )?;
+    let who = role.map_or("tous les postes".to_string(), |r| r.title().to_string());
+    let what = if disable { "coupée" } else { "rallumée" };
+    println!(
+        "Compétence {name} {what} pour {who}. Prise en compte au prochain appel d'un agent, même si l'équipe travaille déjà."
+    );
+    Ok(())
+}
+
+fn show_skill(name: &str) -> Result {
+    let set = skill_set();
+    let skill = set
+        .all()
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| format!("compétence inconnue « {name} » (orchestratix competences)"))?;
+    println!(
+        "{} ({}) : {}\n\n{}",
+        skill.name, skill.origin, skill.description, skill.body
+    );
+    Ok(())
+}
+
 /// Compétences de chaque poste, avec leurs conditions.
 fn skills_report(set: &SkillSet, roles: &[Role]) -> String {
     let mut out = String::new();
     for &role in roles {
         out.push_str(&format!("{} ({})\n", role.title(), role.key()));
         let mut any = false;
-        for s in set
-            .all()
-            .iter()
-            .filter(|s| s.roles.is_empty() || s.roles.contains(&role))
-        {
+        for s in set.for_role(role) {
             any = true;
             let mut when = Vec::new();
             if let Some(p) = &s.project {
@@ -1239,7 +1316,11 @@ fn skills_report(set: &SkillSet, roles: &[Role]) -> String {
             } else {
                 when.join(" ; ")
             };
-            let state = if s.enabled { "" } else { " [désactivée]" };
+            let state = if set.is_active(role, s) {
+                ""
+            } else {
+                " [coupée]"
+            };
             out.push_str(&format!(
                 "  {:<22} {} ({}, {when}){state}\n",
                 s.name, s.description, s.origin
@@ -3260,7 +3341,12 @@ mod tests {
             )
             .unwrap(),
         );
+        set.set_disabled(Some(Role::Developer), "godot4-gdscript", true);
         let report = super::skills_report(&set, &[Role::Developer, Role::ReleaseManager]);
+        assert!(
+            report.contains("(de base, projet godot) [coupée]"),
+            "{report}"
+        );
         assert!(
             report.starts_with("Développeur (developpeur)\n"),
             "{report}"
