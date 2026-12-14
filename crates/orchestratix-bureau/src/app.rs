@@ -41,6 +41,10 @@ pub struct App {
     repos: Vec<String>,
     /// Liste des dépôts en cours de lecture (`orchestratix depot liste`).
     repo_list: Option<Run>,
+    /// Modèles installés dans Ollama, pour le choix du modèle des agents.
+    models: Vec<String>,
+    /// Liste des modèles en cours de lecture (`orchestratix modele liste`).
+    model_list: Option<Run>,
     /// Fenêtre « Nouveau dépôt » : nom et instructions de départ.
     new_repo: Option<(String, String)>,
     /// Relire les réglages quand la commande en cours sera finie.
@@ -81,6 +85,8 @@ impl App {
             office: crate::office::Office::default(),
             repos: Vec::new(),
             repo_list: None,
+            models: Vec::new(),
+            model_list: None,
             new_repo: None,
             reload_after_run: false,
             ctx: cc.egui_ctx.clone(),
@@ -91,6 +97,11 @@ impl App {
     /// Lit la liste des dépôts en fond, sans l'afficher dans la console.
     fn with_repository_list(mut self, ctx: &egui::Context) -> Self {
         self.list_repositories(ctx);
+        let wake = {
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        };
+        self.model_list = self.launcher.run("modele liste", wake).ok();
         self
     }
 
@@ -102,8 +113,8 @@ impl App {
             .ok();
     }
 
-    /// Lance une commande qui change le dépôt courant.
-    fn launch_repository_command(&mut self, ctx: &egui::Context, line: String) {
+    /// Lance une commande qui change les réglages (dépôt ou modèle courant).
+    fn launch_settings_command(&mut self, ctx: &egui::Context, line: String) {
         self.launch(ctx, line);
         self.reload_after_run = self.run.is_some();
     }
@@ -148,6 +159,21 @@ impl App {
                     .collect();
             }
             self.repo_list = None;
+        }
+        if let Some(list) = &self.model_list
+            && let Some(ok) = list.outcome()
+        {
+            if ok {
+                self.models = list
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty() && !l.contains(' '))
+                    .collect();
+            }
+            self.model_list = None;
         }
         if self.reload_after_run && self.run.as_ref().is_some_and(|r| r.outcome().is_some()) {
             self.reload_after_run = false;
@@ -205,6 +231,8 @@ impl App {
             ui.label(RichText::new(team).color(MUTED));
             ui.separator();
             self.repository_picker(ui);
+            ui.separator();
+            self.model_picker(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.snap.team.running {
                     if ui.button("Arrêter l'équipe").clicked() {
@@ -284,7 +312,7 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
             );
         if let Some(name) = picked {
             let ctx = ui.ctx().clone();
-            self.launch_repository_command(&ctx, format!("depot choisir {}", quote(&name)));
+            self.launch_settings_command(&ctx, format!("depot choisir {}", quote(&name)));
         }
         if ui
             .button("Nouveau dépôt…")
@@ -292,6 +320,50 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
             .clicked()
         {
             self.new_repo = Some((String::new(), String::new()));
+        }
+    }
+
+    /// Choix du modèle de tous les agents (le détail par rôle est sur la
+    /// page web et dans `orchestratix modeles`).
+    fn model_picker(&mut self, ui: &mut egui::Ui) {
+        let current = self
+            .launcher
+            .current_model()
+            .unwrap_or_else(|| orchestratix_core::DEFAULT_MODEL.to_string());
+        ui.label(RichText::new("Modèle").color(MUTED));
+        let mut choices = self.models.clone();
+        if !choices.contains(&current) {
+            choices.insert(0, current.clone());
+        }
+        let mut picked = None;
+        egui::ComboBox::from_id_salt("modele")
+            .selected_text(current.as_str())
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                if self.models.is_empty() {
+                    ui.label(
+                        RichText::new(if self.model_list.is_some() {
+                            "lecture d'Ollama…"
+                        } else {
+                            "Ollama ne répond pas"
+                        })
+                        .color(MUTED),
+                    );
+                }
+                for name in &choices {
+                    if ui.selectable_label(*name == current, name).clicked() && *name != current {
+                        picked = Some(name.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "Modèle de tous les agents (efface les choix par rôle). \
+Une équipe déjà lancée le prend en compte à son redémarrage.",
+            );
+        if let Some(name) = picked {
+            let ctx = ui.ctx().clone();
+            self.launch_settings_command(&ctx, format!("modele choisir {}", quote(&name)));
         }
     }
 
@@ -765,7 +837,7 @@ vous pose ses questions puis écrit le cahier des charges.",
             });
         });
         if let Some(line) = create {
-            self.launch_repository_command(ctx, line);
+            self.launch_settings_command(ctx, line);
             close = true;
         }
         if close {

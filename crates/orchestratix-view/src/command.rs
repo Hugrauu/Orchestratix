@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Commandes proposées à côté du champ, avec ce qu'elles font.
-pub const COMMANDS: [(&str, &str); 17] = [
+pub const COMMANDS: [(&str, &str); 19] = [
     ("travailler ", "Développeur sur un ticket"),
     ("relire ", "Relecteur sur la PR d'un ticket"),
     ("tester ", "Testeur dev : tests d'abord ou verdict de la CI"),
@@ -27,6 +27,11 @@ pub const COMMANDS: [(&str, &str); 17] = [
     ("metriques", "Métriques du projet"),
     ("audit", "Audit qualité du dépôt courant"),
     ("depot liste", "Dépôts Forgejo accessibles"),
+    ("modeles", "Modèles installés et modèle de chaque rôle"),
+    (
+        "modele choisir ",
+        "Modèle des agents (--role pour un seul rôle)",
+    ),
 ];
 
 /// Découpe une ligne de commande en mots, comme un terminal : les
@@ -125,8 +130,16 @@ impl Launcher {
         }
         cmd.args(words);
         for (key, value) in &self.settings {
-            // Le dépôt courant est celui du fichier : `depot choisir` l'y écrit.
-            if key == REPOSITORY_KEY || std::env::var_os(key).is_none() {
+            // Le dépôt et les modèles sont ceux du fichier : `depot choisir`
+            // et `modele choisir` les y écrivent. Une valeur vide efface
+            // celle de l'environnement (modèle d'un rôle remis par défaut).
+            if file_wins(key) {
+                if value.is_empty() {
+                    cmd.env_remove(key);
+                } else {
+                    cmd.env(key, value);
+                }
+            } else if std::env::var_os(key).is_none() {
                 cmd.env(key, value);
             }
         }
@@ -143,13 +156,33 @@ impl Launcher {
     /// Dépôt courant : celui du fichier des réglages, sinon celui de
     /// l'environnement.
     pub fn current_repository(&self) -> Option<String> {
-        self.settings
-            .iter()
-            .rev()
-            .find(|(k, _)| k == REPOSITORY_KEY)
-            .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var(REPOSITORY_KEY).ok())
-            .filter(|v| !v.is_empty())
+        self.setting(REPOSITORY_KEY)
+    }
+
+    /// Modèle principal choisi (celui du développeur et, sauf réglage
+    /// propre, des autres rôles).
+    pub fn current_model(&self) -> Option<String> {
+        self.setting(MODEL_KEY)
+    }
+
+    /// Valeur d'un réglage telle que la verront les commandes lancées :
+    /// celle du fichier pour le dépôt et les modèles, sinon celle de
+    /// l'environnement d'abord. Vide = absente.
+    pub fn setting(&self, key: &str) -> Option<String> {
+        let file = || {
+            self.settings
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        let env = || std::env::var(key).ok();
+        let value = if file_wins(key) {
+            file().or_else(env)
+        } else {
+            env().or_else(file)
+        };
+        value.filter(|v| !v.trim().is_empty())
     }
 
     /// Lance une commande tapée par Hugo.
@@ -295,6 +328,72 @@ pub fn interrupt(pid: u32) -> Result<(), String> {
 
 /// Variable du dépôt courant.
 pub const REPOSITORY_KEY: &str = "ORCHESTRATIX_DEPOT";
+
+/// Variable du modèle principal.
+pub const MODEL_KEY: &str = "ORCHESTRATIX_MODELE";
+
+/// Rôles dont le modèle peut être choisi à part : (nom donné à
+/// `modele choisir --role`, libellé, variable, rôle dont il hérite sinon).
+pub const ROLE_MODELS: [(&str, &str, &str, &str); 6] = [
+    ("developpeur", "Développeur", MODEL_KEY, ""),
+    (
+        "relecteur",
+        "Relecteur",
+        "ORCHESTRATIX_MODELE_RELECTEUR",
+        "developpeur",
+    ),
+    (
+        "testeur",
+        "Testeur (et équipe test)",
+        "ORCHESTRATIX_MODELE_TESTEUR",
+        "developpeur",
+    ),
+    (
+        "chef",
+        "Chef de projet",
+        "ORCHESTRATIX_MODELE_CHEF",
+        "developpeur",
+    ),
+    (
+        "responsable-dev",
+        "Responsable dev",
+        "ORCHESTRATIX_MODELE_RESPONSABLE_DEV",
+        "chef",
+    ),
+    (
+        "qualite",
+        "Responsable qualité",
+        "ORCHESTRATIX_MODELE_QUALITE",
+        "relecteur",
+    ),
+];
+
+/// Réglages dont la valeur du fichier l'emporte sur l'environnement.
+fn file_wins(key: &str) -> bool {
+    key == REPOSITORY_KEY || ROLE_MODELS.iter().any(|(_, _, k, _)| *k == key)
+}
+
+impl Launcher {
+    /// Modèle de chaque rôle tel que l'équipe le prendra à son prochain
+    /// lancement : (libellé, modèle, réglé exprès pour ce rôle).
+    pub fn role_models(&self) -> Vec<(&'static str, String, bool)> {
+        let mut resolved: Vec<(&str, String)> = Vec::new();
+        let mut out = Vec::new();
+        for (name, label, key, parent) in ROLE_MODELS {
+            let own = self.setting(key);
+            let model = own.clone().unwrap_or_else(|| {
+                resolved
+                    .iter()
+                    .find(|(n, _)| *n == parent)
+                    .map(|(_, m)| m.clone())
+                    .unwrap_or_else(|| orchestratix_core::DEFAULT_MODEL.to_string())
+            });
+            resolved.push((name, model.clone()));
+            out.push((label, model, own.is_some() && key != MODEL_KEY));
+        }
+        out
+    }
+}
 
 /// Réglages du fichier d'environnement, s'il existe.
 pub fn load_settings() -> Vec<(String, String)> {
