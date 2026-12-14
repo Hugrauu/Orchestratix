@@ -17,6 +17,8 @@ impl fmt::Display for AgentId {
 pub enum Team {
     /// Direction : le chef de projet, qui rend compte à Hugo (le directeur).
     Direction,
+    /// Équipe de game design (projets de jeu).
+    GameDesign,
     /// Équipe de développement.
     Development,
     /// Équipe de test (vérification des exigences).
@@ -27,8 +29,9 @@ pub enum Team {
 
 impl Team {
     /// Toutes les équipes, dans l'ordre de l'organigramme.
-    pub const ALL: [Team; 4] = [
+    pub const ALL: [Team; 5] = [
         Team::Direction,
+        Team::GameDesign,
         Team::Development,
         Team::Test,
         Team::Quality,
@@ -38,6 +41,7 @@ impl Team {
     pub fn title(self) -> &'static str {
         match self {
             Team::Direction => "Direction",
+            Team::GameDesign => "Équipe de game design",
             Team::Development => "Équipe de développement",
             Team::Test => "Équipe de test",
             Team::Quality => "Qualité",
@@ -63,6 +67,10 @@ pub enum Role {
     /// projet : documentation (classes, séquences, états) et prévision de
     /// déploiement. Le découpage attend sa validation.
     Architect,
+    /// Pour un jeu : écrit le document de game design (boucle de jeu,
+    /// mécaniques, progression, équilibrage chiffré, ressenti) avant les
+    /// exigences du chef de projet.
+    GameDesigner,
     /// Découpe un ticket global en tâches liées aux exigences, en suivant
     /// l'architecture, priorise les anomalies.
     DevLead,
@@ -89,8 +97,9 @@ pub enum Role {
 
 impl Role {
     /// Tous les postes, dans l'ordre de l'organigramme.
-    pub const ALL: [Role; 10] = [
+    pub const ALL: [Role; 11] = [
         Role::ProjectManager,
+        Role::GameDesigner,
         Role::Architect,
         Role::DevLead,
         Role::Developer,
@@ -115,6 +124,7 @@ impl Role {
         match self {
             Role::ProjectManager => "Chef de projet",
             Role::Architect => "Architecte logiciel",
+            Role::GameDesigner => "Game designer",
             Role::DevLead => "Responsable dev",
             Role::Developer => "Développeur",
             Role::Reviewer => "Relecteur",
@@ -130,6 +140,7 @@ impl Role {
     pub fn team(self) -> Team {
         match self {
             Role::ProjectManager | Role::Architect => Team::Direction,
+            Role::GameDesigner => Team::GameDesign,
             Role::DevLead | Role::Developer | Role::Reviewer | Role::DevTester => Team::Development,
             Role::TestLead | Role::Tester => Team::Test,
             Role::QualityManager | Role::ReleaseManager => Team::Quality,
@@ -144,6 +155,9 @@ impl Role {
             }
             Role::Architect => {
                 "Propose la solution : diagrammes de classes, de séquence et d'état, prévision de déploiement (mémoire, CPU, GPU, disque)"
+            }
+            Role::GameDesigner => {
+                "Pour un jeu : boucle de jeu, contrôles, mécaniques, progression, équilibrage chiffré et ressenti à vérifier"
             }
             Role::DevLead => {
                 "Découpe les tickets globaux en tâches liées aux exigences et à l'architecture, priorise les anomalies"
@@ -170,7 +184,10 @@ impl Role {
 
     /// Indique si ce poste peut refuser un livrable.
     pub fn can_reject_deliverable(self) -> bool {
-        !matches!(self, Role::Developer | Role::DevLead | Role::Architect)
+        !matches!(
+            self,
+            Role::Developer | Role::DevLead | Role::Architect | Role::GameDesigner
+        )
     }
 }
 
@@ -207,7 +224,12 @@ mod tests {
             .collect();
         assert_eq!(
             cannot,
-            vec![Role::Architect, Role::DevLead, Role::Developer]
+            vec![
+                Role::GameDesigner,
+                Role::Architect,
+                Role::DevLead,
+                Role::Developer
+            ]
         );
     }
 

@@ -95,7 +95,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -436,6 +436,15 @@ impl Store {
                 PRAGMA user_version = 17;
                 COMMIT;"
             ))?;
+        }
+        if version < 18 {
+            // Objectif de jeu : il passe par le game designer.
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE tickets ADD COLUMN game INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 18;
+                COMMIT;",
+            )?;
         }
         Ok(Self { conn })
     }

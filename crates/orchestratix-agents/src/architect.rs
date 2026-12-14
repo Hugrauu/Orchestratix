@@ -26,12 +26,10 @@ use orchestratix_core::{
 };
 use orchestratix_forgejo::ForgejoClient;
 use orchestratix_scheduler::GpuQueue;
-use orchestratix_store::{
-    Dossier, DossierKind, DossierStatus, Framing, Question, Store, StoreError,
-};
+use orchestratix_store::{DossierKind, DossierStatus, Framing, Store, StoreError};
 use tracing::info;
 
-use crate::dossier::{self, DossierSpec, section};
+use crate::dossier::{self, DesignOutcome, DossierSpec, section};
 use crate::manager::{ManagerConfig, ManagerError, repo_of};
 use crate::{llm, skills};
 
@@ -192,11 +190,6 @@ pub fn questions_waiting(store: &Store) -> Result<Vec<TicketId>, StoreError> {
     dossier::questions_waiting(store, Role::Architect)
 }
 
-/// Objectifs dont le dossier attend la relecture du chef de projet.
-pub fn architectures_to_review(store: &Store) -> Result<Vec<TicketId>, StoreError> {
-    dossier::to_review(store, DossierKind::Architecture)
-}
-
 /// Objectifs dont le dossier attend la validation d'Hugo.
 pub fn awaiting_hugo(store: &Store) -> Result<Vec<TicketId>, StoreError> {
     dossier::awaiting_hugo(store, DossierKind::Architecture)
@@ -245,16 +238,13 @@ fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError>
             c.description
         ));
     }
+    if let Some(design) = crate::game_designer::approved_text(store, objective.id)? {
+        prompt.push_str(&format!(
+            "\n# Document de game design validé par Hugo\n\n{}\n",
+            crate::manager::cut(&design, 8_000)
+        ));
+    }
     Ok(prompt)
-}
-
-/// Ce qu'a fait l'architecte.
-#[derive(Debug, Clone)]
-pub enum DesignOutcome {
-    /// Questions posées à Hugo : le dossier attend ses réponses.
-    Asked(Vec<Question>),
-    /// Dossier proposé.
-    Proposed(Dossier),
 }
 
 /// L'architecte pose ses questions à Hugo s'il en a, sinon écrit (ou
@@ -627,11 +617,17 @@ stateDiagram-v2
         let none = Default::default();
         let next = |s: &Store| next_step(s, &none, &Default::default()).unwrap();
         assert!(!cleared(&store, global).unwrap());
-        assert_eq!(next(&store), Some(Step::Design(goal)));
+        assert_eq!(
+            next(&store),
+            Some(Step::Design(DossierKind::Architecture, goal))
+        );
         store
             .propose_dossier(DossierKind::Architecture, goal, "hugo/cb", DOSSIER, Some(5))
             .unwrap();
-        assert_eq!(next(&store), Some(Step::ReviewArchitecture(goal)));
+        assert_eq!(
+            next(&store),
+            Some(Step::ReviewDossier(DossierKind::Architecture, goal))
+        );
         store
             .set_dossier_status(
                 DossierKind::Architecture,
@@ -656,6 +652,32 @@ stateDiagram-v2
         assert_eq!(
             approved_text(&store, global).unwrap().as_deref(),
             Some(DOSSIER)
+        );
+    }
+
+    #[test]
+    fn the_architect_reads_the_validated_game_design() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, _) = objective(&mut store);
+        let t = store.ticket(goal).unwrap();
+        assert!(!needs_prompt(&store, &t).unwrap().contains("game design"));
+        store
+            .propose_dossier(
+                DossierKind::GameDesign,
+                goal,
+                "hugo/cb",
+                "# Game design\nBalle",
+                None,
+            )
+            .unwrap();
+        assert!(!needs_prompt(&store, &t).unwrap().contains("Balle"));
+        store
+            .set_dossier_status(DossierKind::GameDesign, goal, DossierStatus::Approved, None)
+            .unwrap();
+        assert!(
+            needs_prompt(&store, &t)
+                .unwrap()
+                .contains("# Game design\nBalle")
         );
     }
 

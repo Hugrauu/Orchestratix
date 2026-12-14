@@ -11,15 +11,18 @@ use crate::{NOW, Result, Store, StoreError};
 pub enum DossierKind {
     /// Dossier d'architecture (architecte).
     Architecture,
+    /// Document de game design d'un jeu (game designer).
+    GameDesign,
 }
 
 impl DossierKind {
     /// Toutes les sortes de dossiers.
-    pub const ALL: [DossierKind; 1] = [DossierKind::Architecture];
+    pub const ALL: [DossierKind; 2] = [DossierKind::GameDesign, DossierKind::Architecture];
 
     fn code(self) -> &'static str {
         match self {
             DossierKind::Architecture => "architecture",
+            DossierKind::GameDesign => "game_design",
         }
     }
 
@@ -276,6 +279,17 @@ mod tests {
         assert_eq!(a.status, DossierStatus::Approved);
         assert_eq!(a.pull_request, None);
         assert_eq!(store.dossiers(A).unwrap().len(), 1);
+        // Une autre sorte de dossier sur le même objectif reste à part.
+        let g = DossierKind::GameDesign;
+        assert!(store.dossier(g, id).unwrap().is_none());
+        store
+            .propose_dossier(g, id, "hugo/cb", "# Game design", Some(4))
+            .unwrap();
+        assert_eq!(store.dossiers(g).unwrap().len(), 1);
+        assert_eq!(
+            store.dossier(A, id).unwrap().unwrap().status,
+            DossierStatus::Approved
+        );
     }
 
     #[test]
@@ -297,6 +311,7 @@ mod tests {
                 .conn
                 .execute_batch(&format!(
                     "DROP TABLE dossiers;
+                     ALTER TABLE tickets DROP COLUMN game;
                      CREATE TABLE architectures (
                         objective_id INTEGER PRIMARY KEY REFERENCES tickets(id),
                         repository TEXT NOT NULL, status TEXT NOT NULL,

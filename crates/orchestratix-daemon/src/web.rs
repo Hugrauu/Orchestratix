@@ -850,6 +850,9 @@ struct NewForm {
     titre: String,
     #[serde(default)]
     description: String,
+    /// Case « C'est un jeu » cochée (objectif seulement).
+    #[serde(default)]
+    jeu: Option<String>,
 }
 
 /// Ligne de commande d'un nouvel objectif (cadré par le chef de projet) ou
@@ -867,7 +870,8 @@ fn new_line(form: &NewForm, repository: Option<&str>) -> Result<String, String> 
             } else {
                 format!("{title}\n\n{description}")
             };
-            Ok(format!("objectif {}", quote(&text)))
+            let game = if form.jeu.is_some() { " --jeu" } else { "" };
+            Ok(format!("objectif {}{game}", quote(&text)))
         }
         "ticket" => {
             let repository = repository
@@ -1556,6 +1560,9 @@ fn tickets_tab(b: &mut String, board: &Board) {
          <label><input type=\"radio\" name=\"genre\" value=\"ticket\"> Ticket direct</label></div>\
          <input type=\"text\" name=\"titre\" required placeholder=\"Titre\">\
          <textarea name=\"description\" rows=\"3\" placeholder=\"Détails (facultatif)\"></textarea>\
+         <div class=\"row\"><label><input type=\"checkbox\" name=\"jeu\" value=\"oui\"> \
+         C'est un jeu : le game designer écrit d'abord le document de game design \
+         (automatique pour un dépôt Godot)</label></div>\
          <button>Créer</button></form>",
     );
     b.push_str("</section>");
@@ -2254,11 +2261,18 @@ mod tests {
             genre: genre.into(),
             titre: titre.into(),
             description: description.into(),
+            jeu: None,
         };
         let words = |l: String| split_words(&l).unwrap();
         assert_eq!(
             words(new_line(&form("objectif", " Un casse-briques ", "3 niveaux"), None).unwrap()),
             ["objectif", "Un casse-briques\n\n3 niveaux"]
+        );
+        let mut game = form("objectif", "Un casse-briques", "");
+        game.jeu = Some("oui".into());
+        assert_eq!(
+            words(new_line(&game, None).unwrap()),
+            ["objectif", "Un casse-briques", "--jeu"]
         );
         assert!(new_line(&form("ticket", "Score", ""), None).is_err());
         assert_eq!(
@@ -2652,6 +2666,12 @@ mod tests {
             ["architecture", "refuser", "4", "--motif", "Trop \"lourd\""]
         );
         assert!(dossier_line(&form("refuser", "  ")).is_err());
+        let mut game = form("refuser", "Trop lent");
+        game.sorte = "game-design".into();
+        assert_eq!(
+            split_words(&dossier_line(&game).unwrap()).unwrap(),
+            ["game-design", "refuser", "4", "--motif", "Trop lent"]
+        );
         let mut other = form("valider", "");
         other.sorte = "equipe".into();
         assert!(dossier_line(&other).is_err());
