@@ -41,7 +41,7 @@ La liste par défaut est en tête du script. Ce sont les finalistes du premier b
 
 - Un modèle absent est téléchargé, testé dans toutes ses variantes, puis supprimé (`--garder` pour le conserver). Les modèles déjà installés ne sont jamais supprimés. Il faut environ 40 Go libres pour le plus gros (Qwen4).
 - Un modèle qui ne marche pas ne bloque pas le banc. Un téléchargement refusé (nom inconnu, disque plein, Ollama trop ancien), un chargement impossible (mémoire insuffisante) ou deux erreurs de suite (plantage, délai dépassé) marquent la variante **en échec**. Le banc attend alors qu'Ollama réponde à nouveau, puis passe à la suivante.
-- Les résultats sont enregistrés dans `benchmark/resultats/` (Markdown et JSON) après chaque variante : rien n'est perdu si le banc s'arrête en route.
+- Les résultats sont enregistrés dans `~/.local/share/orchestratix/benchmark/` (Markdown et JSON), hors du dépôt pour ne pas bloquer le bouton « Mettre à jour », après chaque variante : rien n'est perdu si le banc s'arrête en route.
 
 ## Mettre plus d'experts sur la carte graphique
 
