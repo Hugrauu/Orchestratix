@@ -123,7 +123,11 @@ fn forgejo_client() -> reqwest::Client {
 
 fn router(state: AppState) -> Router {
     let private = Router::new()
-        .route("/", get(|State(s): State<AppState>| show(s, Tab::Home)))
+        .route("/", get(portal))
+        .route(
+            "/accueil",
+            get(|State(s): State<AppState>| show(s, Tab::Home)),
+        )
         .route(
             "/projets",
             get(|State(s): State<AppState>| show(s, Tab::Projects)).post(project_action),
@@ -297,6 +301,51 @@ async fn forgejo(State(state): State<AppState>, request: Request) -> Response {
 
 // ------------------------------------------------------------------ Accès
 
+/// Page d'arrivée, après le jeton : Orchestratix ou Forgejo. Forgejo y
+/// ramène aussi après sa connexion (il renvoie vers « / »).
+async fn portal(State(state): State<AppState>) -> Response {
+    let pending = tokio::task::spawn_blocking(move || {
+        let store = Store::open(&state.base).ok()?;
+        let questions = store
+            .questions(None)
+            .ok()?
+            .iter()
+            .filter(|q| q.answer.is_none())
+            .count();
+        let architectures = orchestratix_agents::architect::awaiting_hugo(&store)
+            .ok()?
+            .len();
+        Some(questions + architectures)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0);
+    Html(portal_page(pending)).into_response()
+}
+
+fn portal_page(pending: usize) -> String {
+    let waiting = match pending {
+        0 => String::new(),
+        n => format!(" <span class=\"badge\">{n}</span>"),
+    };
+    page(
+        "Accès",
+        &format!(
+            "<main><h1>Orchestratix</h1>\
+             <a class=\"choice\" href=\"{}\"><strong>Orchestratix{waiting}</strong>\
+             <span class=\"muted\">Pilotage de l'équipe : projets, questions, tickets, \
+             métriques, modèles, mise à jour</span></a>\
+             <a class=\"choice\" href=\"/user/login?redirect_to=%2Fexplore%2Frepos\">\
+             <strong>Forgejo</strong><span class=\"muted\">La forge : dépôts, code, \
+             tickets et pull requests des agents (avec votre compte Forgejo)</span></a>\
+             </main>",
+            Tab::Home.path()
+        ),
+        None,
+    )
+}
+
 /// Compare sans s'arrêter au premier caractère différent.
 fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len()
@@ -427,7 +476,7 @@ impl Tab {
 
     fn path(self) -> &'static str {
         match self {
-            Tab::Home => "/",
+            Tab::Home => "/accueil",
             Tab::Projects => "/projets",
             Tab::Team => "/equipe",
             Tab::Tickets => "/tickets",
@@ -694,7 +743,7 @@ fn error_page(message: &str) -> Response {
         Html(page(
             "Impossible",
             &format!(
-                "<main><p class=\"ko\">{}</p><p><a href=\"/\">Retour</a></p></main>",
+                "<main><p class=\"ko\">{}</p><p><a href=\"/accueil\">Retour</a></p></main>",
                 escape(message)
             ),
             None,
@@ -1016,7 +1065,7 @@ async fn start_team(State(state): State<AppState>) -> Response {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
-            Redirect::to("/").into_response()
+            Redirect::to(Tab::Home.path()).into_response()
         }
         Err(e) => error_page(&e),
     }
@@ -1034,7 +1083,7 @@ async fn stop_team(State(state): State<AppState>) -> Response {
     match interrupt(pid) {
         Ok(()) => {
             info!(pid, "page web : arrêt de l'équipe demandé");
-            Redirect::to("/").into_response()
+            Redirect::to(Tab::Home.path()).into_response()
         }
         Err(e) => error_page(&e),
     }
@@ -1113,7 +1162,10 @@ nav a.on{background:#5b3fc4;color:#fff}\
 .badge{background:#e9d5ff;color:#2e1f4d;border-radius:1rem;padding:0 .4rem;font-size:.8rem;font-weight:bold}\
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .2rem;border-bottom:1px solid #2e2840;vertical-align:top}\
 th{font-weight:normal;color:#9a93ad;width:55%}\
-.project{margin:0 0 .6rem;font-size:.9rem}";
+.project{margin:0 0 .6rem;font-size:.9rem}\
+.choice{display:block;background:#221d30;border-radius:.6rem;padding:1.2rem 1rem;\
+margin-bottom:1rem;text-decoration:none;color:inherit;border:1px solid #4a4160}\
+.choice strong{display:block;font-size:1.2rem;color:#c9b8ff;margin-bottom:.3rem}";
 
 /// Page complète ; `refresh` : secondes avant rechargement automatique.
 fn page(title: &str, body: &str, refresh: Option<u32>) -> String {
@@ -1160,7 +1212,7 @@ fn nav(current: Option<Tab>, questions: usize) -> String {
             tab.label()
         );
     }
-    b.push_str("</nav>");
+    b.push_str("<a href=\"/user/login?redirect_to=%2Fexplore%2Frepos\">Forgejo</a></nav>");
     b
 }
 
@@ -1967,10 +2019,21 @@ mod tests {
         assert!(cookie.starts_with("orchestratix=secret;"));
         assert!(cookie.contains("SameSite=Lax") && cookie.contains("HttpOnly"));
 
-        let r = app.oneshot(request("GET", "/", true, "")).await.unwrap();
+        // Après le jeton : le choix entre Orchestratix et Forgejo.
+        let r = app
+            .clone()
+            .oneshot(request("GET", "/", true, ""))
+            .await
+            .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let html = text(r).await;
-        assert!(html.contains("Lancer l'équipe"));
+        assert!(html.contains("href=\"/accueil\""));
+        assert!(html.contains("href=\"/user/login?redirect_to=%2Fexplore%2Frepos\""));
+        let r = app
+            .oneshot(request("GET", "/accueil", true, ""))
+            .await
+            .unwrap();
+        assert!(text(r).await.contains("Lancer l'équipe"));
     }
 
     #[tokio::test]
@@ -2057,7 +2120,7 @@ mod tests {
         let app = router(st.clone());
         let html = text(
             app.clone()
-                .oneshot(request("GET", "/", true, ""))
+                .oneshot(request("GET", "/accueil", true, ""))
                 .await
                 .unwrap(),
         )
@@ -2127,7 +2190,7 @@ mod tests {
         let app = router(st.clone());
         let html = text(
             app.clone()
-                .oneshot(request("GET", "/", true, ""))
+                .oneshot(request("GET", "/accueil", true, ""))
                 .await
                 .unwrap(),
         )
