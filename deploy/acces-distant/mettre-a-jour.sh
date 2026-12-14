@@ -26,8 +26,10 @@ cd "$ROOT"
 etape "Code source ($ROOT)"
 branche=$(git rev-parse --abbrev-ref HEAD)
 [ "$branche" = main ] || echec "le dépôt est sur la branche « $branche » : revenez sur main (git checkout main) sur le PC."
-[ -z "$(git status --porcelain --untracked-files=no)" ] \
-    || echec "des fichiers suivis ont été modifiés à la main (git status) : rien n'est fait."
+modifies=$(git status --porcelain --untracked-files=no)
+[ -z "$modifies" ] \
+    || echec "des fichiers suivis ont été modifiés à la main, rien n'est fait :
+$modifies"
 avant=$(git rev-parse --short HEAD)
 git pull --ff-only --quiet origin main
 apres=$(git rev-parse --short HEAD)
