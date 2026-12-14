@@ -90,6 +90,13 @@ enum Command {
     /// Cahier des charges : exigences (EXG-…) tenues par le chef de projet.
     #[command(subcommand)]
     Exigence(exigences::RequirementCommand),
+    /// Dossiers d'architecture : à valider ou refuser par Hugo.
+    Architecture {
+        #[command(subcommand)]
+        commande: ArchitectureCommand,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
     /// Plan de vérification : vérifications (TST-…) avec leur méthode I/A/D/T.
     #[command(subcommand)]
     Verification(exigences::VerificationCommand),
@@ -328,13 +335,34 @@ enum ModelCommand {
         #[arg(required_unless_present = "defaut")]
         nom: Option<String>,
         /// Rôle seul à changer : developpeur, relecteur, testeur, chef,
-        /// responsable-dev, qualite. Sans --role, tous les rôles prennent ce
+        /// architecte, responsable-dev, qualite. Sans --role, tous les rôles prennent ce
         /// modèle (les choix faits par rôle sont effacés).
         #[arg(long)]
         role: Option<String>,
         /// Remet le rôle donné par --role sur le modèle dont il hérite.
         #[arg(long, requires = "role", conflicts_with = "nom")]
         defaut: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ArchitectureCommand {
+    /// Liste les dossiers d'architecture et leur état.
+    Liste,
+    /// Valide le dossier d'un objectif : sa PR est fusionnée et le
+    /// découpage en tâches peut commencer.
+    Valider {
+        /// Objectif concerné.
+        objectif: u64,
+    },
+    /// Refuse le dossier d'un objectif : sa PR est fermée avec le motif et
+    /// l'architecte le réécrit.
+    Refuser {
+        /// Objectif concerné.
+        objectif: u64,
+        /// Ce qui ne va pas, pour l'architecte.
+        #[arg(long)]
+        motif: String,
     },
 }
 
@@ -459,6 +487,9 @@ struct TeamArgs {
     /// Modèle du chef de projet (par défaut celui du développeur).
     #[arg(long, env = "ORCHESTRATIX_MODELE_CHEF")]
     modele_chef: Option<String>,
+    /// Modèle de l'architecte (par défaut celui du chef de projet).
+    #[arg(long, env = "ORCHESTRATIX_MODELE_ARCHITECTE")]
+    modele_architecte: Option<String>,
     /// Modèle du responsable dev (par défaut celui du chef de projet).
     #[arg(long, env = "ORCHESTRATIX_MODELE_RESPONSABLE_DEV")]
     modele_responsable_dev: Option<String>,
@@ -499,6 +530,17 @@ impl TeamArgs {
             context_tokens: self.contexte,
             ..Default::default()
         }
+    }
+
+    /// Architecte : le modèle du chef de projet, sauf choix contraire, et de
+    /// quoi écrire un dossier complet (diagrammes compris).
+    fn architect(&self) -> ManagerConfig {
+        let mut config = self.manager();
+        if let Some(m) = &self.modele_architecte {
+            config.model = m.clone();
+        }
+        config.max_answer_tokens = config.max_answer_tokens.max(8_192);
+        config
     }
 
     fn dev_lead(&self) -> ManagerConfig {
@@ -584,8 +626,16 @@ struct ForgeArgs {
     /// tickets (par défaut le jeton principal).
     #[arg(long, env = "ORCHESTRATIX_FORGEJO_TOKEN_CHEF", hide_env_values = true)]
     jeton_chef: Option<String>,
-    /// Jeton du compte Forgejo du responsable dev, qui écrit la note
-    /// d'architecture (par défaut le jeton principal).
+    /// Jeton du compte Forgejo de l'architecte, qui propose le dossier
+    /// d'architecture en PR (par défaut le jeton principal).
+    #[arg(
+        long,
+        env = "ORCHESTRATIX_FORGEJO_TOKEN_ARCHITECTE",
+        hide_env_values = true
+    )]
+    jeton_architecte: Option<String>,
+    /// Jeton du compte Forgejo du responsable dev (par défaut le jeton
+    /// principal).
     #[arg(
         long,
         env = "ORCHESTRATIX_FORGEJO_TOKEN_RESPONSABLE_DEV",
@@ -609,6 +659,7 @@ struct Accounts {
     tester: ForgejoClient,
     integrator: ForgejoClient,
     manager: ForgejoClient,
+    architect: ForgejoClient,
     dev_lead: ForgejoClient,
     janitor: ForgejoClient,
 }
@@ -653,6 +704,7 @@ impl ForgeArgs {
     fn show_accounts(&self) {
         let agents = [
             ("chef de projet", &self.jeton_chef, "CHEF"),
+            ("architecte", &self.jeton_architecte, "ARCHITECTE"),
             (
                 "responsable dev",
                 &self.jeton_responsable_dev,
@@ -695,6 +747,7 @@ Ouvrez un nouveau terminal après ./installer.sh, ou « source ~/.config/orchest
             tester: self.agent_client(&self.jeton_testeur)?,
             integrator: self.agent_client(&self.jeton_integrateur)?,
             manager: self.agent_client(&self.jeton_chef)?,
+            architect: self.agent_client(&self.jeton_architecte)?,
             dev_lead: self.agent_client(&self.jeton_responsable_dev)?,
             janitor: self.agent_client(&self.jeton_menage)?,
         })
@@ -874,6 +927,8 @@ fn dispatch(cli: Cli) -> Result {
         Command::Verification(cmd) => {
             open_store(cli.base).and_then(|mut store| exigences::verification(&mut store, cmd))
         }
+        Command::Architecture { commande, forge } => open_store(cli.base)
+            .and_then(|mut store| runtime().block_on(architecture(&forge, &mut store, commande))),
         Command::Questions { toutes } => {
             open_store(cli.base).and_then(|store| questions(&store, toutes))
         }
@@ -1785,6 +1840,7 @@ struct Crew<'a, E: orchestratix_core::Engine> {
     reviewer: ReviewerConfig,
     tester: TesterConfig,
     manager: ManagerConfig,
+    architect: ManagerConfig,
     dev_lead: ManagerConfig,
     test_team: ManagerConfig,
     quality: ManagerConfig,
@@ -1813,6 +1869,7 @@ async fn run_agents(
             reviewer: team.reviewer(),
             tester: team.tester(),
             manager: team.manager(),
+            architect: team.architect(),
             dev_lead: team.dev_lead(),
             test_team: team.test_team(),
             quality: team.quality(),
@@ -2070,6 +2127,8 @@ async fn team_session<E: orchestratix_core::Engine>(
                     | Step::Split(_)
                     | Step::Frame(_)
                     | Step::Qualify(_)
+                    | Step::Design(_)
+                    | Step::ReviewArchitecture(_)
                     | Step::ReviewVerifications(_)
                     | Step::Unblock(_)
                     | Step::PlanVerification(_)
@@ -2115,6 +2174,8 @@ async fn team_session<E: orchestratix_core::Engine>(
             Step::Frame(id) => frame(crew, store, *id, false).await.map(|_| ()),
             Step::Qualify(id) => frame(crew, store, *id, true).await.map(|_| ()),
             Step::ReviewVerifications(id) => review_verifications(crew, store, *id).await,
+            Step::Design(id) => design(crew, store, *id).await,
+            Step::ReviewArchitecture(id) => review_architecture(crew, store, *id).await,
             Step::PlanVerification(id) => plan_verification(crew, store, *id).await,
             Step::Campaign(id) => campaign(crew, store, *id).await,
             Step::WriteTests(id) => write_tests(crew, store, *id).await,
@@ -2220,6 +2281,13 @@ async fn team_session<E: orchestratix_core::Engine>(
             _ => {}
         }
     }
+    let architectures = orchestratix_agents::architect::awaiting_hugo(store)?;
+    for id in &architectures {
+        println!(
+            "\nObjectif {id} : {}",
+            architecture_waiting_line(store, *id)?
+        );
+    }
     for repo in known_repositories(store, depots).unwrap_or_default() {
         for a in orchestratix_agents::release::ready_versions(store, &repo).unwrap_or_default() {
             println!(
@@ -2236,7 +2304,10 @@ async fn team_session<E: orchestratix_core::Engine>(
             println!("  {} {}", t.id, t.title);
         }
     }
-    if later.is_empty() && framing.iter().all(|(_, p)| !p.waits_for_hugo()) {
+    if later.is_empty()
+        && architectures.is_empty()
+        && framing.iter().all(|(_, p)| !p.waits_for_hugo())
+    {
         println!("\nPlus rien à faire : tous les tickets sont terminés.");
     }
     Ok(())
@@ -2262,6 +2333,17 @@ async fn synchronize(
                 }
                 for id in &r.closed_by_hand {
                     println!("Forgejo ({repo}) : ticket {id} fermé à la main, abandonné.");
+                }
+                for d in &r.architectures {
+                    use orchestratix_agents::architect::HugoDecision;
+                    match d {
+                        HugoDecision::Approved(id) => println!(
+                            "Forgejo ({repo}) : architecture de l'objectif {id} validée par Hugo, le découpage peut commencer."
+                        ),
+                        HugoDecision::Rejected(id, _) => println!(
+                            "Forgejo ({repo}) : architecture de l'objectif {id} refusée par Hugo, l'architecte la reprend."
+                        ),
+                    }
                 }
                 if verbose {
                     println!(
@@ -2568,12 +2650,13 @@ async fn integrate(forge: &ForgejoClient, store: &mut Store, id: TicketId) -> Re
 }
 
 /// Comptes Forgejo des agents, créés par installer.sh.
-const AGENT_ACCOUNTS: [&str; 7] = [
+const AGENT_ACCOUNTS: [&str; 8] = [
     "developpeur",
     "relecteur",
     "testeur",
     "integrateur",
     "chef-de-projet",
+    "architecte",
     "responsable-dev",
     "menage",
 ];
@@ -2836,6 +2919,117 @@ async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
 /// Fait avancer le cadrage d'un objectif d'une étape.
 /// Cadrage d'un objectif. `quality` : la relecture SMART des exigences en
 /// brouillon est faite avec le modèle du responsable qualité.
+/// Architecte : dossier d'architecture d'un objectif, proposé en PR.
+async fn design<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result {
+    eprintln!(
+        "L'architecte ({}) écrit le dossier d'architecture de l'objectif {id}…",
+        crew.architect.model
+    );
+    let a = orchestratix_agents::architect::design(
+        crew.queue,
+        &crew.forge.architect,
+        store,
+        id,
+        &crew.architect,
+    )
+    .await?;
+    match a.pull_request {
+        Some(n) => println!(
+            "Architecte : dossier proposé dans la PR n° {n} (proposition {}), à relire par le chef de projet.",
+            a.proposals
+        ),
+        None => println!(
+            "Architecte : dossier proposé sur la branche principale (proposition {}).",
+            a.proposals
+        ),
+    }
+    Ok(())
+}
+
+/// Chef de projet : relecture du dossier d'architecture.
+async fn review_architecture<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result {
+    use orchestratix_agents::architect::{self, ReviewOutcome};
+    eprintln!(
+        "Le chef de projet ({}) relit le dossier d'architecture de l'objectif {id}…",
+        crew.manager.model
+    );
+    match architect::review(crew.queue, &crew.forge.manager, store, id, &crew.manager).await? {
+        ReviewOutcome::ChangesRequested(text) => {
+            println!("Chef de projet : corrections demandées à l'architecte.\n{text}");
+        }
+        ReviewOutcome::Approved | ReviewOutcome::ForwardedToHugo => {
+            println!("Chef de projet : {}", architecture_waiting_line(store, id)?);
+        }
+    }
+    Ok(())
+}
+
+/// Ligne qui dit à Hugo comment décider d'un dossier d'architecture.
+fn architecture_waiting_line(store: &Store, id: TicketId) -> Result<String> {
+    let a = store
+        .architecture(id)?
+        .ok_or_else(|| format!("aucun dossier d'architecture pour l'objectif {id}"))?;
+    let n = id.0;
+    Ok(match a.pull_request {
+        Some(pr) => format!(
+            "l'architecture attend votre validation : fusionnez la PR n° {pr} de {} pour la valider, ou fermez-la avec un commentaire (ou orchestratix architecture valider {n} / refuser {n} --motif \"…\").",
+            a.repository
+        ),
+        None => format!(
+            "l'architecture ({}) attend votre validation : orchestratix architecture valider {n}, ou refuser {n} --motif \"…\".",
+            orchestratix_agents::architect::ARCHITECTURE_PATH
+        ),
+    })
+}
+
+/// `orchestratix architecture …` : décisions d'Hugo sur les dossiers.
+async fn architecture(forge: &ForgeArgs, store: &mut Store, cmd: ArchitectureCommand) -> Result {
+    use orchestratix_agents::architect;
+    match cmd {
+        ArchitectureCommand::Liste => {
+            let all = store.architectures()?;
+            if all.is_empty() {
+                println!("Aucun dossier d'architecture.");
+            }
+            for a in all {
+                let goal = store.ticket(a.objective)?;
+                println!(
+                    "{} {} — {} — {}{}",
+                    a.objective,
+                    goal.title,
+                    a.repository,
+                    a.status.label(),
+                    a.pull_request
+                        .map(|n| format!(" (PR n° {n})"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+        ArchitectureCommand::Valider { objectif } => {
+            // La fusion passe par le compte de l'intégrateur.
+            let accounts = forge.accounts()?;
+            let id = TicketId(objectif);
+            architect::approve(&accounts.integrator, store, id).await?;
+            println!("Architecture de l'objectif {id} validée : le découpage peut commencer.");
+        }
+        ArchitectureCommand::Refuser { objectif, motif } => {
+            let accounts = forge.accounts()?;
+            let id = TicketId(objectif);
+            architect::reject(&accounts.architect, store, id, &motif).await?;
+            println!("Architecture de l'objectif {id} refusée : l'architecte la réécrit.");
+        }
+    }
+    Ok(())
+}
+
 async fn frame<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
     store: &mut Store,

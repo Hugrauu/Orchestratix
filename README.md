@@ -72,8 +72,9 @@ orchestratix equipe
 
 1. **Cadrage** : le chef de projet vous pose quelques questions (dans la fenêtre, la page web, le terminal ou en commentaire Forgejo), puis écrit le cahier des charges : des exigences mesurables, relues par le responsable qualité.
 2. **Validation** : vous validez le cahier des charges (`orchestratix exigence valider`).
-3. **Réalisation**, sans vous : découpage en versions et en tâches, tests écrits d'abord, code, CI, relecture, fusion, campagnes de vérification. Un ticket bloqué est toujours repris automatiquement, quitte à tout remettre à plat.
-4. **Recette** : quand une version est prête, `equipe` vous l'annonce ; vous jouez les démonstrations (`orchestratix recette`), puis `orchestratix livrer` crée la version dans Forgejo.
+3. **Architecture** : une fois les exigences rangées en versions, l'architecte écrit `docs/architecture.md` (diagrammes de classes, de séquence et d'état en Mermaid, prévision de déploiement mémoire/CPU/GPU/disque) et le propose en pull request. Le chef de projet le relit, puis vous **fusionnez la PR pour valider** ou la **fermez avec un commentaire pour refuser** (ou depuis la page web, ou `orchestratix architecture valider N` / `refuser N --motif "…"`). Rien n'est découpé avant votre validation.
+4. **Réalisation**, sans vous : découpage en tâches à partir de l'architecture, tests écrits d'abord, code, CI, relecture, fusion, campagnes de vérification. Un ticket bloqué est toujours repris automatiquement, quitte à tout remettre à plat.
+5. **Recette** : quand une version est prête, `equipe` vous l'annonce ; vous jouez les démonstrations (`orchestratix recette`), puis `orchestratix livrer` crée la version dans Forgejo.
 
 Tout est visible aussi dans Forgejo : chaque agent y a son compte, les tickets y sont recopiés avec leur état, et vous pouvez y écrire vos propres tickets.
 
@@ -81,8 +82,8 @@ Tout est visible aussi dans Forgejo : chaque agent y a son compte, les tickets y
 
 | Équipe | Postes |
 |---|---|
-| Direction | chef de projet (orchestre chaque étape, cadre les objectifs, reprend les tickets bloqués) |
-| Développement | responsable dev (architecture, découpage), développeur, relecteur, testeur dev (tests GUT d'abord) |
+| Direction | chef de projet (orchestre chaque étape, cadre les objectifs, reprend les tickets bloqués), architecte logiciel (dossier d'architecture et prévision de déploiement) |
+| Développement | responsable dev (découpage en tâches), développeur, relecteur, testeur dev (tests GUT d'abord) |
 | Test | chef testeur (plan de vérification I/A/D/T), testeur (campagnes) |
 | Qualité | responsable qualité (SMART, ménage de la forge, sécurité, audit), responsable release |
 
@@ -92,7 +93,7 @@ Orchestratix n'exécute jamais le code des agents : les tests tournent dans la C
 
 Par défaut, tous les agents utilisent **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`), un mélange d'experts : Ollama met les couches communes sur la carte graphique et les experts en mémoire vive. Il faut 32 Go de RAM et environ 28 Go libres sur le disque. Le modèle réfléchit avant de répondre (`ORCHESTRATIX_REFLEXION`, 0 pour répondre directement) : plus lent, plus sûr.
 
-Pour changer de modèle : `./installer.sh --modele NOM`, ou `ORCHESTRATIX_MODELE` dans `~/.config/orchestratix/env` ; `ORCHESTRATIX_MODELE_RELECTEUR`, `_TESTEUR`, `_CHEF`, `_RESPONSABLE_DEV` et `_QUALITE` changent celui d'un seul rôle. Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
+Pour changer de modèle : `./installer.sh --modele NOM`, ou `ORCHESTRATIX_MODELE` dans `~/.config/orchestratix/env` ; `ORCHESTRATIX_MODELE_RELECTEUR`, `_TESTEUR`, `_CHEF`, `_ARCHITECTE`, `_RESPONSABLE_DEV` et `_QUALITE` changent celui d'un seul rôle. Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
 
 ## Où sont les données
 

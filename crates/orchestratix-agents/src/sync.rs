@@ -52,6 +52,9 @@ pub struct SyncReport {
     pub updated: usize,
     /// Questions du cadrage auxquelles Hugo a répondu dans Forgejo.
     pub answers: Vec<orchestratix_store::QuestionId>,
+    /// Décisions d'Hugo sur les dossiers d'architecture (PR fusionnée ou
+    /// fermée dans Forgejo).
+    pub architectures: Vec<crate::architect::HugoDecision>,
 }
 
 /// Échec de la synchronisation.
@@ -117,12 +120,17 @@ pub async fn sync_repository(
     }
 
     // Réponses d'Hugo aux questions du cadrage, écrites en commentaire.
+    let import_error = |e| match e {
+        crate::framing::ImportError::Store(e) => SyncError::Store(e),
+        crate::framing::ImportError::Forge(e) => SyncError::Forge(e),
+    };
     report.answers = crate::framing::import_answers(forge, store, repository)
         .await
-        .map_err(|e| match e {
-            crate::framing::ImportError::Store(e) => SyncError::Store(e),
-            crate::framing::ImportError::Forge(e) => SyncError::Forge(e),
-        })?;
+        .map_err(import_error)?;
+    // Validation ou refus de l'architecture par Hugo (PR fusionnée ou fermée).
+    report.architectures = crate::architect::import_decisions(forge, store, repository)
+        .await
+        .map_err(import_error)?;
 
     // 2. Publication et mise à jour des tickets d'Orchestratix.
     let tickets: Vec<Ticket> = store

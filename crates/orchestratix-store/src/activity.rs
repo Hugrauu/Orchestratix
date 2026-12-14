@@ -74,6 +74,7 @@ pub struct FeedItem {
 pub(crate) fn role_code(role: Role) -> &'static str {
     match role {
         Role::ProjectManager => "project_manager",
+        Role::Architect => "architect",
         Role::DevLead => "dev_lead",
         Role::Developer => "developer",
         Role::Reviewer => "reviewer",
