@@ -109,6 +109,9 @@ pub enum ReviewerError {
     /// La réponse du modèle reste invalide après tous les essais.
     #[error("réponse du modèle refusée : {0}")]
     Rejected(String),
+    /// L'agent a posé des questions à Hugo : le ticket attend ses réponses.
+    #[error("{}", crate::llm::question_message(.0))]
+    Question(Vec<orchestratix_store::QuestionId>),
 }
 
 /// Fait relire la pull request d'un ticket.
@@ -281,6 +284,7 @@ async fn review<E: Engine>(
             attempts: config.attempts,
             priority: ticket.priority,
             ticket: ticket.id,
+            role: Some(Role::Reviewer),
         },
         messages,
         parse_verdict,
@@ -290,6 +294,7 @@ async fn review<E: Engine>(
         llm::AskError::Store(e) => ReviewerError::Store(e),
         llm::AskError::Model(e) => ReviewerError::Model(e),
         llm::AskError::Rejected(e) => ReviewerError::Rejected(e),
+        llm::AskError::Question(q) => ReviewerError::Question(q),
     })?;
     let (verdict, summary, problems) = answer.value;
 

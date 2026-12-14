@@ -907,7 +907,7 @@ fn home_tab(b: &mut String, board: &Board) {
         for (q, goal) in &board.questions {
             let _ = write!(
                 b,
-                "<div class=\"q\"><div class=\"muted\">{} · {} · objectif {} {} · tour {}</div>\
+                "<div class=\"q\"><div class=\"muted\">{} · {} · ticket {} {} · tour {}</div>\
                  <p>{}</p><form method=\"post\" action=\"/repondre\">\
                  <input type=\"hidden\" name=\"question\" value=\"{}\">\
                  <textarea name=\"reponse\" rows=\"3\" required></textarea>\
@@ -1133,6 +1133,10 @@ fn metrics_tab(b: &mut String, board: &Board) {
         (
             "Interventions du chef de projet",
             format!("{} relance(s), {} redécoupage(s)", m.restarts, m.splits),
+        ),
+        (
+            "Questions en dev et en test (spécifications à améliorer)",
+            m.work_questions.to_string(),
         ),
         (
             "Exigences conformes",

@@ -144,6 +144,9 @@ pub enum ManagerError {
     /// La réponse du modèle reste invalide après tous les essais.
     #[error("réponse du modèle refusée : {0}")]
     Rejected(String),
+    /// L'agent a posé des questions à Hugo : le ticket attend ses réponses.
+    #[error("{}", crate::llm::question_message(.0))]
+    Question(Vec<orchestratix_store::QuestionId>),
 }
 
 impl From<llm::AskError> for ManagerError {
@@ -152,6 +155,7 @@ impl From<llm::AskError> for ManagerError {
             llm::AskError::Store(e) => ManagerError::Store(e),
             llm::AskError::Model(e) => ManagerError::Model(e),
             llm::AskError::Rejected(e) => ManagerError::Rejected(e),
+            llm::AskError::Question(q) => ManagerError::Question(q),
         }
     }
 }
@@ -226,6 +230,7 @@ pub async fn plan_goal<E: Engine>(
     let result = plan(queue, forge, store, &goal, &repo, config).await;
     let (summary, tasks, prompt_tokens, completion_tokens) = match result {
         Ok(r) => r,
+        Err(e @ ManagerError::Question(_)) => return Err(e),
         Err(e) => {
             warn!(goal = %id, error = %e, "découpage impossible");
             let note = format!("Chef de projet : découpage impossible ({e})");
@@ -335,6 +340,7 @@ async fn plan<E: Engine>(
             attempts: config.attempts,
             priority: goal.priority,
             ticket: goal.id,
+            role: Some(Role::ProjectManager),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {
@@ -526,6 +532,7 @@ Le travail demandé doit être nettement plus petit : moins de fichiers, des fic
             attempts: config.attempts,
             priority: ticket.priority,
             ticket: id,
+            role: Some(Role::ProjectManager),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {
@@ -890,7 +897,15 @@ pub fn pending_steps(
     untidy: &BTreeSet<String>,
 ) -> Result<Vec<Step>, StoreError> {
     let mut steps: Vec<Step> = untidy.iter().cloned().map(Step::Tidy).collect();
-    let keep = |id: &TicketId| !skip.contains(id);
+    // Un ticket dont un agent attend la réponse d'Hugo à une question est
+    // laissé de côté ; l'équipe continue le reste.
+    let waiting: HashSet<TicketId> = store
+        .questions(None)?
+        .into_iter()
+        .filter(|q| q.answer.is_none())
+        .map(|q| q.ticket)
+        .collect();
+    let keep = |id: &TicketId| !skip.contains(id) && !waiting.contains(id);
     steps.extend(
         blocked_tickets(store)?
             .into_iter()
@@ -950,7 +965,7 @@ pub fn pending_steps(
             .filter(keep)
             .map(Step::Campaign),
     );
-    for id in open_tasks(store, skip)? {
+    for id in open_tasks(store, skip)?.into_iter().filter(keep) {
         steps.push(step_of(&store.ticket(id)?));
     }
     Ok(steps)

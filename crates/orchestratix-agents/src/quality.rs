@@ -75,6 +75,7 @@ async fn verdict<E: Engine>(
             attempts: config.attempts,
             priority: ticket.priority,
             ticket: ticket.id,
+            role: Some(Role::QualityManager),
         },
         vec![ChatMessage::system(system), ChatMessage::user(prompt)],
         |raw| {
