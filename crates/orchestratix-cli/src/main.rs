@@ -143,6 +143,9 @@ enum Command {
     /// Prépare les dépôts de la forge.
     #[command(subcommand)]
     Depot(DepotCommand),
+    /// Choisit le modèle des agents.
+    #[command(subcommand)]
+    Modele(ModelCommand),
     /// Fait travailler l'agent développeur sur un ticket, jusqu'à la pull request
     /// (ou corrige la PR si le relecteur a demandé des changements).
     Travailler {
@@ -311,6 +314,27 @@ enum OrderCommand {
     Annuler {
         /// Numéro de l'ordre.
         numero: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommand {
+    /// Liste les modèles installés dans Ollama, un nom par ligne.
+    Liste,
+    /// Choisit le modèle des agents : il est écrit dans
+    /// ~/.config/orchestratix/env (ORCHESTRATIX_MODELE, ou celui du rôle).
+    Choisir {
+        /// Modèle installé dans Ollama (voir `orchestratix modeles`).
+        #[arg(required_unless_present = "defaut")]
+        nom: Option<String>,
+        /// Rôle seul à changer : developpeur, relecteur, testeur, chef,
+        /// responsable-dev, qualite. Sans --role, tous les rôles prennent ce
+        /// modèle (les choix faits par rôle sont effacés).
+        #[arg(long)]
+        role: Option<String>,
+        /// Remet le rôle donné par --role sur le modèle dont il hérite.
+        #[arg(long, requires = "role", conflicts_with = "nom")]
+        defaut: bool,
     },
 }
 
@@ -1071,6 +1095,20 @@ fn dispatch(cli: Cli) -> Result {
             }
             Ok(())
         }),
+        Command::Modele(ModelCommand::Liste) => runtime().block_on(async {
+            for m in OllamaClient::new(&cli.ollama).installed_models().await? {
+                println!("{}", m.name);
+            }
+            Ok(())
+        }),
+        Command::Modele(ModelCommand::Choisir { nom, role, defaut }) => {
+            runtime().block_on(choose_model(
+                &cli.ollama,
+                nom.as_deref().unwrap_or_default(),
+                role.as_deref(),
+                defaut,
+            ))
+        }
         Command::Depot(DepotCommand::Choisir { depot, forge }) => {
             runtime().block_on(choose_repository(&depot, &forge))
         }
@@ -1149,7 +1187,35 @@ async fn modeles(url: &str) -> Result {
             m.quantization
         );
     }
+    print_model_settings(&installed);
     Ok(())
+}
+
+/// Modèle de chaque rôle au prochain lancement de l'équipe, réflexion.
+fn print_model_settings(installed: &[orchestratix_ollama::InstalledModel]) {
+    use orchestratix_view::command::{Launcher, load_settings};
+    let launcher = Launcher::new("orchestratix".into(), None).with_settings(load_settings());
+    println!("\nModèle par rôle (au prochain lancement de l'équipe) :");
+    for (label, model, own) in launcher.role_models() {
+        let mut notes = Vec::new();
+        if own {
+            notes.push("choisi pour ce rôle");
+        }
+        if !installed.is_empty() && !installed.iter().any(|m| m.name == model) {
+            notes.push("NON INSTALLÉ");
+        }
+        let notes = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", notes.join(", "))
+        };
+        println!("  {label:<26} {model}{notes}");
+    }
+    let thinking = launcher
+        .setting("ORCHESTRATIX_REFLEXION")
+        .unwrap_or_else(|| DEFAULT_THINKING.to_string());
+    println!("Réflexion : {thinking} tokens (modèles qui savent réfléchir)");
+    println!("Changer : orchestratix modele choisir NOM [--role ROLE]");
 }
 
 async fn demander(url: &str, request: ChatRequest) -> Result {
@@ -2545,8 +2611,30 @@ fn set_setting(text: &str, key: &str, value: &str) -> String {
     out.join("\n") + "\n"
 }
 
+/// Retire la ligne `export NOM=…` d'un fichier de réglages.
+fn remove_setting(text: &str, key: &str) -> String {
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            let t = t.strip_prefix("export ").unwrap_or(t).trim_start();
+            !t.strip_prefix(key).is_some_and(|r| r.starts_with('='))
+        })
+        .collect();
+    if kept.is_empty() {
+        String::new()
+    } else {
+        kept.join("\n") + "\n"
+    }
+}
+
 /// Écrit le dépôt courant dans le fichier des réglages.
 fn save_current_repository(depot: &str) -> Result {
+    edit_settings(|text| set_setting(text, "ORCHESTRATIX_DEPOT", depot))
+}
+
+/// Réécrit le fichier des réglages.
+fn edit_settings(change: impl FnOnce(&str) -> String) -> Result {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let path = settings_file()?;
@@ -2554,7 +2642,7 @@ fn save_current_repository(depot: &str) -> Result {
         std::fs::create_dir_all(dir)?;
     }
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let new = set_setting(&text, "ORCHESTRATIX_DEPOT", depot);
+    let new = change(&text);
     // Le fichier contient les jetons : lisible par vous seul.
     std::fs::OpenOptions::new()
         .write(true)
@@ -2570,6 +2658,82 @@ fn save_current_repository(depot: &str) -> Result {
 const CURRENT_REPOSITORY_NOTE: &str = "Pris en compte par la fenêtre et les nouveaux terminaux ; \
 dans un terminal déjà ouvert : source ~/.config/orchestratix/env. Une équipe déjà lancée garde \
 l'ancien dépôt jusqu'à son redémarrage.";
+
+/// Nouveau contenu du fichier des réglages après un `modele choisir`.
+fn model_settings(text: &str, model: Option<&str>, role: Option<&str>) -> Result<String> {
+    use orchestratix_view::command::{MODEL_KEY, ROLE_MODELS};
+    match role {
+        None => {
+            let model = model.ok_or("modèle manquant")?;
+            let mut text = set_setting(text, MODEL_KEY, model);
+            for (_, _, key, _) in ROLE_MODELS {
+                if key != MODEL_KEY {
+                    text = remove_setting(&text, key);
+                }
+            }
+            Ok(text)
+        }
+        Some(role) => {
+            let (_, _, key, _) = ROLE_MODELS
+                .iter()
+                .find(|(name, ..)| *name == role)
+                .ok_or_else(|| {
+                    let names: Vec<&str> = ROLE_MODELS.iter().map(|(n, ..)| *n).collect();
+                    format!("rôle « {role} » inconnu : {}", names.join(", "))
+                })?;
+            Ok(match model {
+                Some(m) => set_setting(text, key, m),
+                None if *key == MODEL_KEY => {
+                    return Err("le développeur n'hérite d'aucun rôle : donnez un modèle".into());
+                }
+                None => remove_setting(text, key),
+            })
+        }
+    }
+}
+
+async fn choose_model(url: &str, name: &str, role: Option<&str>, default: bool) -> Result {
+    let model = if default {
+        None
+    } else {
+        let installed = OllamaClient::new(url).installed_models().await?;
+        // « gemma4 » désigne « gemma4:latest », comme dans Ollama.
+        let found = installed
+            .iter()
+            .map(|m| m.name.as_str())
+            .find(|m| *m == name || m.strip_suffix(":latest") == Some(name));
+        let Some(found) = found else {
+            let names: Vec<&str> = installed.iter().map(|m| m.name.as_str()).collect();
+            return Err(format!(
+                "modèle « {name} » absent d'Ollama (installés : {}) ; ollama pull {name} d'abord",
+                if names.is_empty() {
+                    "aucun".to_string()
+                } else {
+                    names.join(", ")
+                }
+            )
+            .into());
+        };
+        Some(found.to_string())
+    };
+    // Vérifie le rôle avant d'écrire quoi que ce soit.
+    model_settings("", model.as_deref(), role)?;
+    edit_settings(|text| {
+        model_settings(text, model.as_deref(), role).unwrap_or_else(|_| text.to_string())
+    })?;
+    match (role, &model) {
+        (None, Some(m)) => println!("Modèle de tous les agents : {m}"),
+        (Some(r), Some(m)) => println!("Modèle du rôle {r} : {m}"),
+        (Some(r), None) => println!("Le rôle {r} reprend le modèle dont il hérite."),
+        (None, None) => {}
+    }
+    println!("{CURRENT_MODEL_NOTE}");
+    Ok(())
+}
+
+const CURRENT_MODEL_NOTE: &str = "Pris en compte par la fenêtre, la page web et les nouveaux \
+terminaux ; dans un terminal déjà ouvert : source ~/.config/orchestratix/env. Une équipe déjà \
+lancée garde l'ancien modèle jusqu'à son redémarrage.";
 
 async fn choose_repository(depot: &str, forge: &ForgeArgs) -> Result {
     let repo = RepoRef::parse(depot)
@@ -2942,7 +3106,28 @@ fn gib(bytes: u64) -> String {
 
 #[cfg(test)]
 mod settings_tests {
-    use super::set_setting;
+    use super::{model_settings, remove_setting, set_setting};
+
+    #[test]
+    fn choosing_a_model_for_everyone_clears_role_choices() {
+        let text = "export ORCHESTRATIX_MODELE=qwen3.6:35b-a3b\n\
+export ORCHESTRATIX_MODELE_RELECTEUR=gpt-oss:20b\nexport ORCHESTRATIX_DEPOT=hugo/b\n";
+        assert_eq!(
+            model_settings(text, Some("gemma4:26b"), None).unwrap(),
+            "export ORCHESTRATIX_MODELE=gemma4:26b\nexport ORCHESTRATIX_DEPOT=hugo/b\n"
+        );
+        assert_eq!(
+            model_settings(text, Some("gemma4:26b"), Some("chef")).unwrap(),
+            format!("{text}export ORCHESTRATIX_MODELE_CHEF=gemma4:26b\n")
+        );
+        assert_eq!(
+            model_settings(text, None, Some("relecteur")).unwrap(),
+            "export ORCHESTRATIX_MODELE=qwen3.6:35b-a3b\nexport ORCHESTRATIX_DEPOT=hugo/b\n"
+        );
+        assert!(model_settings(text, Some("x"), Some("stagiaire")).is_err());
+        assert!(model_settings(text, None, Some("developpeur")).is_err());
+        assert_eq!(remove_setting("export A=1\n", "A"), "");
+    }
 
     #[test]
     fn current_repository_line_is_replaced_or_added() {
