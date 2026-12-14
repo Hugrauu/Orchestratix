@@ -69,7 +69,9 @@ aide() {
 Usage : ./installer.sh [options]
 
   --utilisateur NOM   compte Forgejo administrateur (défaut : $UTILISATEUR)
-  --depot NOM         dépôt de jeu à créer pour les agents (défaut : $DEPOT)
+  --modele NOM        modèle Ollama à télécharger et à donner aux agents (sans
+                      cette option : celui déjà choisi ; $MODELE n'est téléchargé
+                      que si aucun modèle n'est installé)
   --modele NOM        modèle Ollama à télécharger (défaut : $MODELE)
   --sans-ollama       ne pas installer ni configurer Ollama
   --sans-modele       ne pas télécharger le modèle
@@ -308,8 +310,15 @@ if [ "$AVEC_OLLAMA" = 1 ]; then
     attendre http://127.0.0.1:11434/api/version 60 || echec "Ollama ne répond pas (journalctl -u ollama)."
     info "Ollama $(curl -fsS http://127.0.0.1:11434/api/version | champ version)"
     if [ "$AVEC_MODELE" = 1 ]; then
-        if ollama list | awk 'NR > 1 {print $1}' | grep -x "$MODELE" >/dev/null; then
+        installes=$(ollama list | awk 'NR > 1 {print $1}')
+        if printf '%s\n' "$installes" | grep -x "$MODELE" >/dev/null; then
             info "Modèle $MODELE déjà présent."
+        elif [ "$MODELE_DONNE" = 0 ] && [ -n "$installes" ]; then
+            # Des modèles sont déjà là : on ne télécharge pas le modèle par
+            # défaut dans le dos d'Hugo, on garde le premier installé.
+            ancien=$MODELE
+            MODELE=$(printf '%s\n' "$installes" | head -n 1)
+            attention "$ancien n'est pas installé : les agents prennent $MODELE. Pour en changer : onglet « Modèles » de la page web, liste « Modèle » de la fenêtre, ou orchestratix modele choisir NOM. Pour télécharger un autre modèle : ./installer.sh --modele NOM."
         else
             # Le modèle va dans le dossier d'Ollama (service systemd) ou dans ~/.ollama.
             dossier=/usr/share/ollama/.ollama
@@ -323,10 +332,10 @@ if [ "$AVEC_OLLAMA" = 1 ]; then
         memoire=$(awk '/^MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
         [ "$memoire" -ge 28 ] || [ "$MODELE" != qwen3.6:35b-a3b ] \
             || attention "$MODELE garde ses experts en mémoire vive : prévoir 32 Go (ici $memoire Go)."
-        anciens=$(ollama list | awk 'NR > 1 {print $1}' | grep -vx "$MODELE" || true)
-        if [ -n "$anciens" ]; then
-            info "Autres modèles installés, à supprimer s'ils ne servent plus (ollama rm NOM) :"
-            printf '%s\n' "$anciens" | sed 's/^/      /'
+        autres=$(ollama list | awk 'NR > 1 {print $1}' | grep -vx "$MODELE" || true)
+        if [ -n "$autres" ]; then
+            info "Modèle des agents : $MODELE. Autres modèles installés (au choix dans l'onglet « Modèles » ; ollama rm NOM pour en supprimer un) :"
+            printf '%s\n' "$autres" | sed 's/^/      /'
         fi
     fi
 fi
