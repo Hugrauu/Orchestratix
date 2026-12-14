@@ -53,6 +53,14 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../../skills/developpement-tdd.md"),
     ),
     (
+        "diagrammes-mermaid.md",
+        include_str!("../../../skills/diagrammes-mermaid.md"),
+    ),
+    (
+        "dossier-architecture.md",
+        include_str!("../../../skills/dossier-architecture.md"),
+    ),
+    (
         "exigences-smart.md",
         include_str!("../../../skills/exigences-smart.md"),
     ),
@@ -69,12 +77,16 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../../skills/inspection-analyse.md"),
     ),
     (
-        "note-architecture.md",
-        include_str!("../../../skills/note-architecture.md"),
+        "prevision-deploiement.md",
+        include_str!("../../../skills/prevision-deploiement.md"),
     ),
     (
         "questions-au-directeur.md",
         include_str!("../../../skills/questions-au-directeur.md"),
+    ),
+    (
+        "relecture-architecture.md",
+        include_str!("../../../skills/relecture-architecture.md"),
     ),
     (
         "reprise-ticket-bloque.md",
@@ -105,7 +117,14 @@ pub const STEPS: &[(&str, &str)] = &[
         "chef de projet : découpage d'un objectif sans cadrage",
     ),
     ("deblocage", "chef de projet : reprise d'un ticket bloqué"),
-    ("architecture", "responsable dev : note d'architecture"),
+    (
+        "architecture",
+        "architecte : dossier d'architecture et prévision de déploiement",
+    ),
+    (
+        "revue-architecture",
+        "chef de projet : relecture du dossier d'architecture",
+    ),
     ("decoupage", "responsable dev : découpage en tâches"),
     ("code", "développeur"),
     ("relecture", "relecteur"),
@@ -195,6 +214,7 @@ impl Role {
     pub fn key(self) -> &'static str {
         match self {
             Role::ProjectManager => "chef-de-projet",
+            Role::Architect => "architecte",
             Role::DevLead => "responsable-dev",
             Role::Developer => "developpeur",
             Role::Reviewer => "relecteur",

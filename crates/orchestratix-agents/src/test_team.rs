@@ -95,6 +95,7 @@ pub fn objectives_to_verify(store: &Store) -> Result<Vec<TicketId>, StoreError> 
             && t.parent.is_none()
             && !matches!(t.status(), TicketStatus::Abandoned)
             && store.framing(t.id)? == Framing::Written
+            && crate::architect::cleared(store, t.id)?
             && !uncovered(store, t.id)?.is_empty()
         {
             out.push(t.id);
@@ -191,6 +192,12 @@ pub async fn plan_verification<E: Engine>(
             r.version.as_deref().unwrap_or("?"),
             r.statement,
             r.criterion
+        ));
+    }
+    if let Some(architecture) = crate::architect::approved_text(store, objective)? {
+        prompt.push_str(&format!(
+            "\n# Architecture validée (composants, séquences, états, prévision de déploiement)\n\n{}\n",
+            crate::manager::cut(&architecture, 12_000)
         ));
     }
     let rejected = rejected_for(store, &repo, &todo)?;
@@ -316,6 +323,9 @@ exigence est couverte au moins une fois.
 - procedure : pour T, le fichier de test (test/test_….gd) et ce qu'il vérifie ; pour A et I, \
 les fichiers à lire et les points à contrôler ; pour D, les étapes que Hugo suit.
 - success_criterion : le résultat attendu, précis et mesurable.
+- Appuie-toi sur l'architecture validée quand elle est donnée : composants et fichiers à tester, \
+scénarios des diagrammes de séquence, transitions des diagrammes d'état, seuils de la prévision \
+de déploiement (mémoire, CPU, disque) à mesurer par analyse.
 - 1 à {max} vérifications. Tout est écrit en français."
     )
 }
@@ -753,6 +763,13 @@ mod tests {
         ] {
             store.transition(&mut g, s, "").unwrap();
         }
+        // Architecture validée par le chef de projet et Hugo.
+        store
+            .propose_architecture(goal, "hugo/cb", "# Architecture", None)
+            .unwrap();
+        store
+            .set_architecture_status(goal, orchestratix_store::ArchitectureStatus::Approved, None)
+            .unwrap();
         (goal, g.id, reqs)
     }
 

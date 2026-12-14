@@ -1,7 +1,7 @@
 ---
 nom: godot4-gdscript
 description: Écrire, tester et relire du GDScript pour Godot 4 (pas de syntaxe Godot 3)
-roles: chef-de-projet, responsable-dev, developpeur, relecteur, testeur-dev, testeur
+roles: chef-de-projet, architecte, responsable-dev, developpeur, relecteur, testeur-dev, testeur
 projet: godot
 ---
 C'est un projet Godot 4 en GDScript : scènes (.tscn) et scripts (.gd) écrits à la main.

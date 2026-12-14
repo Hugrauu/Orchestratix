@@ -5,6 +5,7 @@
 //! avec des garde-fous techniques, puis agit sur la forge et note tout dans le
 //! journal du ticket.
 
+pub mod architect;
 mod ci;
 pub mod dev_lead;
 pub mod developer;

@@ -59,8 +59,12 @@ pub enum Role {
     /// Interroge Hugo, tient le cahier des charges, découpe le besoin en
     /// versions et tickets globaux, décide de l'action suivante.
     ProjectManager,
-    /// Découpe un ticket global en tâches liées aux exigences, tient la note
-    /// d'architecture, priorise les anomalies.
+    /// Propose la solution technique à partir des exigences du chef de
+    /// projet : documentation (classes, séquences, états) et prévision de
+    /// déploiement. Le découpage attend sa validation.
+    Architect,
+    /// Découpe un ticket global en tâches liées aux exigences, en suivant
+    /// l'architecture, priorise les anomalies.
     DevLead,
     /// Prend une tâche, code et ouvre une pull request.
     Developer,
@@ -85,8 +89,9 @@ pub enum Role {
 
 impl Role {
     /// Tous les postes, dans l'ordre de l'organigramme.
-    pub const ALL: [Role; 9] = [
+    pub const ALL: [Role; 10] = [
         Role::ProjectManager,
+        Role::Architect,
         Role::DevLead,
         Role::Developer,
         Role::Reviewer,
@@ -109,6 +114,7 @@ impl Role {
     pub fn title(self) -> &'static str {
         match self {
             Role::ProjectManager => "Chef de projet",
+            Role::Architect => "Architecte logiciel",
             Role::DevLead => "Responsable dev",
             Role::Developer => "Développeur",
             Role::Reviewer => "Relecteur",
@@ -123,7 +129,7 @@ impl Role {
     /// Équipe du poste.
     pub fn team(self) -> Team {
         match self {
-            Role::ProjectManager => Team::Direction,
+            Role::ProjectManager | Role::Architect => Team::Direction,
             Role::DevLead | Role::Developer | Role::Reviewer | Role::DevTester => Team::Development,
             Role::TestLead | Role::Tester => Team::Test,
             Role::QualityManager | Role::ReleaseManager => Team::Quality,
@@ -136,8 +142,11 @@ impl Role {
             Role::ProjectManager => {
                 "Interroge Hugo, tient le cahier des charges (exigences SMART), découpe en versions et tickets globaux, décide de la suite"
             }
+            Role::Architect => {
+                "Propose la solution : diagrammes de classes, de séquence et d'état, prévision de déploiement (mémoire, CPU, GPU, disque)"
+            }
             Role::DevLead => {
-                "Découpe les tickets globaux en tâches liées aux exigences, tient l'architecture, priorise les anomalies"
+                "Découpe les tickets globaux en tâches liées aux exigences et à l'architecture, priorise les anomalies"
             }
             Role::Developer => "Prend une tâche, code sur sa branche, ouvre une pull request",
             Role::Reviewer => "Relit chaque PR, commente, demande des changements ou approuve",
@@ -161,7 +170,7 @@ impl Role {
 
     /// Indique si ce poste peut refuser un livrable.
     pub fn can_reject_deliverable(self) -> bool {
-        !matches!(self, Role::Developer | Role::DevLead)
+        !matches!(self, Role::Developer | Role::DevLead | Role::Architect)
     }
 }
 
@@ -191,12 +200,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_dev_lead_and_developer_cannot_reject() {
+    fn producers_cannot_reject() {
         let cannot: Vec<Role> = Role::ALL
             .into_iter()
             .filter(|r| !r.can_reject_deliverable())
             .collect();
-        assert_eq!(cannot, vec![Role::DevLead, Role::Developer]);
+        assert_eq!(
+            cannot,
+            vec![Role::Architect, Role::DevLead, Role::Developer]
+        );
     }
 
     #[test]

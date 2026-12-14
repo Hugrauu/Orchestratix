@@ -707,6 +707,12 @@ pub enum Step {
     /// Relire les exigences d'un objectif : forme puis SMART (responsable
     /// qualité, avec le modèle).
     Qualify(TicketId),
+    /// Écrire ou réécrire le dossier d'architecture d'un objectif dont les
+    /// versions sont planifiées (architecte, avec le modèle).
+    Design(TicketId),
+    /// Relire le dossier d'architecture proposé (chef de projet, avec le
+    /// modèle) avant qu'il parte chez Hugo.
+    ReviewArchitecture(TicketId),
     /// Découper un objectif en tickets (chef de projet, avec le modèle).
     Plan(TicketId),
     /// Découper un ticket global en tâches liées aux exigences (responsable
@@ -736,7 +742,10 @@ impl Step {
     /// Poste de l'agent qui fait cette étape.
     pub fn role(&self) -> Role {
         match self {
-            Step::Unblock(_) | Step::Frame(_) | Step::Plan(_) => Role::ProjectManager,
+            Step::Unblock(_) | Step::Frame(_) | Step::Plan(_) | Step::ReviewArchitecture(_) => {
+                Role::ProjectManager
+            }
+            Step::Design(_) => Role::Architect,
             Step::Split(_) => Role::DevLead,
             Step::Develop(_) => Role::Developer,
             Step::Review(_) => Role::Reviewer,
@@ -757,6 +766,8 @@ impl Step {
             Step::Unblock(id)
             | Step::Frame(id)
             | Step::Qualify(id)
+            | Step::Design(id)
+            | Step::ReviewArchitecture(id)
             | Step::ReviewVerifications(id)
             | Step::Plan(id)
             | Step::Split(id)
@@ -787,6 +798,10 @@ impl fmt::Display for Step {
                 f,
                 "objectif {id} → responsable qualité (relecture du plan de vérification)"
             ),
+            Step::Design(id) => write!(f, "objectif {id} → architecte (dossier d'architecture)"),
+            Step::ReviewArchitecture(id) => {
+                write!(f, "objectif {id} : je relis le dossier d'architecture")
+            }
             Step::Plan(id) => write!(f, "objectif {id} à découper"),
             Step::PlanVerification(id) => {
                 write!(f, "objectif {id} → chef testeur (plan de vérification)")
@@ -831,6 +846,7 @@ pub fn goals_to_plan(store: &Store) -> Result<Vec<TicketId>, StoreError> {
             && t.status() == TicketStatus::Planned
             && store.children(t.id)?.is_empty()
             && store.framing(t.id)? == orchestratix_store::Framing::Off
+            && crate::architect::cleared(store, t.id)?
         {
             out.push(t.id);
         }
@@ -840,7 +856,8 @@ pub fn goals_to_plan(store: &Store) -> Result<Vec<TicketId>, StoreError> {
 
 /// Décide de l'action suivante : ménage d'abord s'il reste des branches ou
 /// des PR à ranger, puis tickets bloqués, cadrage des objectifs (sauf ce qui
-/// attend Hugo), objectifs à découper, et enfin
+/// attend Hugo), dossier d'architecture, objectifs à découper (une fois
+/// l'architecture validée), et enfin
 /// l'étape suivante du ticket le plus prioritaire (un ticket à la fois,
 /// jusqu'à sa fusion). `skip` écarte les tickets mis de côté pour la séance.
 pub fn next_step(
@@ -880,6 +897,20 @@ pub fn pending_steps(
                     Step::Frame(id)
                 }
             }),
+    );
+    // Architecture : rien de l'objectif n'est découpé avant que le chef de
+    // projet puis Hugo aient validé le dossier.
+    steps.extend(
+        crate::architect::objectives_to_design(store)?
+            .into_iter()
+            .filter(keep)
+            .map(Step::Design),
+    );
+    steps.extend(
+        crate::architect::architectures_to_review(store)?
+            .into_iter()
+            .filter(keep)
+            .map(Step::ReviewArchitecture),
     );
     steps.extend(
         crate::test_team::objectives_to_verify(store)?
