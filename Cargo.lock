@@ -2254,6 +2254,7 @@ dependencies = [
  "axum",
  "orchestratix-agents",
  "orchestratix-core",
+ "orchestratix-ollama",
  "orchestratix-store",
  "orchestratix-view",
  "serde",
