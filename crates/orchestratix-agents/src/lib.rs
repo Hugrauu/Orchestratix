@@ -12,6 +12,7 @@ pub mod developer;
 pub mod documents;
 pub mod dossier;
 pub mod framing;
+pub mod game_designer;
 pub mod godot_ci;
 mod guard;
 pub mod integrator;

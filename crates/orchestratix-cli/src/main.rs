@@ -115,6 +115,13 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
+    /// Documents de game design (jeux) : à valider ou refuser par Hugo.
+    GameDesign {
+        #[command(subcommand)]
+        commande: DossierCommand,
+        #[command(flatten)]
+        forge: ForgeArgs,
+    },
     /// Plan de vérification : vérifications (TST-…) avec leur méthode I/A/D/T.
     #[command(subcommand)]
     Verification(exigences::VerificationCommand),
@@ -223,6 +230,10 @@ enum Command {
         /// cahier des charges.
         #[arg(long)]
         sans_cadrage: bool,
+        /// C'est un jeu : le game designer écrit le document de game design
+        /// avant les exigences (automatique pour un dépôt Godot).
+        #[arg(long, conflicts_with = "sans_cadrage")]
+        jeu: bool,
         #[command(flatten)]
         equipe: TeamArgs,
         #[command(flatten)]
@@ -355,7 +366,7 @@ enum ModelCommand {
         #[arg(required_unless_present = "defaut")]
         nom: Option<String>,
         /// Rôle seul à changer : developpeur, relecteur, testeur, chef,
-        /// architecte, responsable-dev, qualite. Sans --role, tous les rôles prennent ce
+        /// architecte, game-designer, responsable-dev, qualite. Sans --role, tous les rôles prennent ce
         /// modèle (les choix faits par rôle sont effacés).
         #[arg(long)]
         role: Option<String>,
@@ -543,6 +554,9 @@ struct TeamArgs {
     /// Modèle de l'architecte (par défaut celui du chef de projet).
     #[arg(long, env = "ORCHESTRATIX_MODELE_ARCHITECTE")]
     modele_architecte: Option<String>,
+    /// Modèle du game designer (par défaut celui du chef de projet).
+    #[arg(long, env = "ORCHESTRATIX_MODELE_GAME_DESIGNER")]
+    modele_game_designer: Option<String>,
     /// Modèle du responsable dev (par défaut celui du chef de projet).
     #[arg(long, env = "ORCHESTRATIX_MODELE_RESPONSABLE_DEV")]
     modele_responsable_dev: Option<String>,
@@ -593,6 +607,17 @@ impl TeamArgs {
     fn architect(&self) -> ManagerConfig {
         let mut config = self.manager();
         if let Some(m) = &self.modele_architecte {
+            config.model = m.clone();
+        }
+        config.max_answer_tokens = config.max_answer_tokens.max(8_192);
+        config
+    }
+
+    /// Game designer : le modèle du chef de projet, sauf choix contraire,
+    /// et de quoi écrire un document complet.
+    fn game_designer(&self) -> ManagerConfig {
+        let mut config = self.manager();
+        if let Some(m) = &self.modele_game_designer {
             config.model = m.clone();
         }
         config.max_answer_tokens = config.max_answer_tokens.max(8_192);
@@ -691,6 +716,14 @@ struct ForgeArgs {
         hide_env_values = true
     )]
     jeton_architecte: Option<String>,
+    /// Jeton du compte Forgejo du game designer, qui propose le document de
+    /// game design en PR (par défaut le jeton principal).
+    #[arg(
+        long,
+        env = "ORCHESTRATIX_FORGEJO_TOKEN_GAME_DESIGNER",
+        hide_env_values = true
+    )]
+    jeton_game_designer: Option<String>,
     /// Jeton du compte Forgejo du responsable dev (par défaut le jeton
     /// principal).
     #[arg(
@@ -717,6 +750,7 @@ struct Accounts {
     integrator: ForgejoClient,
     manager: ForgejoClient,
     architect: ForgejoClient,
+    game_designer: ForgejoClient,
     dev_lead: ForgejoClient,
     janitor: ForgejoClient,
 }
@@ -726,6 +760,7 @@ impl Accounts {
     fn dossier_author(&self, role: orchestratix_core::Role) -> &ForgejoClient {
         match role {
             orchestratix_core::Role::Architect => &self.architect,
+            orchestratix_core::Role::GameDesigner => &self.game_designer,
             _ => &self.manager,
         }
     }
@@ -771,6 +806,7 @@ impl ForgeArgs {
     fn show_accounts(&self) {
         let agents = [
             ("chef de projet", &self.jeton_chef, "CHEF"),
+            ("game designer", &self.jeton_game_designer, "GAME_DESIGNER"),
             ("architecte", &self.jeton_architecte, "ARCHITECTE"),
             (
                 "responsable dev",
@@ -815,6 +851,7 @@ Ouvrez un nouveau terminal après ./installer.sh, ou « source ~/.config/orchest
             integrator: self.agent_client(&self.jeton_integrateur)?,
             manager: self.agent_client(&self.jeton_chef)?,
             architect: self.agent_client(&self.jeton_architecte)?,
+            game_designer: self.agent_client(&self.jeton_game_designer)?,
             dev_lead: self.agent_client(&self.jeton_responsable_dev)?,
             janitor: self.agent_client(&self.jeton_menage)?,
         })
@@ -917,6 +954,7 @@ fn director_order(cli: &Cli) -> Result<bool> {
             depot,
             priorite,
             sans_cadrage,
+            jeu,
             ..
         } => {
             if RepoRef::parse(depot).is_none() {
@@ -933,6 +971,7 @@ fn director_order(cli: &Cli) -> Result<bool> {
             if !sans_cadrage {
                 store.set_framing(id, orchestratix_store::Framing::Interview)?;
             }
+            store.set_game(id, *jeu)?;
             let o = store.create_order(kind, Some(id), None, &label)?;
             println!(
                 "Objectif {id} enregistré. L'équipe travaille : ordre {} en attente, le chef de projet s'en occupe juste après l'étape en cours.",
@@ -1013,6 +1052,14 @@ fn dispatch(cli: Cli) -> Result {
                 commande,
             ))
         }),
+        Command::GameDesign { commande, forge } => open_store(cli.base).and_then(|mut store| {
+            runtime().block_on(dossier(
+                &forge,
+                &mut store,
+                &orchestratix_agents::game_designer::SPEC,
+                commande,
+            ))
+        }),
         Command::Questions { toutes } => {
             open_store(cli.base).and_then(|store| questions(&store, toutes))
         }
@@ -1081,6 +1128,7 @@ fn dispatch(cli: Cli) -> Result {
             depot,
             priorite,
             sans_cadrage,
+            jeu,
             equipe,
             forge,
         } => {
@@ -1100,6 +1148,7 @@ fn dispatch(cli: Cli) -> Result {
                             &depot,
                             priorite.into(),
                         )?;
+                        store.set_game(id, jeu)?;
                         println!("Objectif {id} enregistré.");
                         let mode = if sans_cadrage {
                             Mode::Plan
@@ -2099,6 +2148,7 @@ struct Crew<'a, E: orchestratix_core::Engine> {
     tester: TesterConfig,
     manager: ManagerConfig,
     architect: ManagerConfig,
+    game_designer: ManagerConfig,
     dev_lead: ManagerConfig,
     test_team: ManagerConfig,
     quality: ManagerConfig,
@@ -2128,6 +2178,7 @@ async fn run_agents(
             tester: team.tester(),
             manager: team.manager(),
             architect: team.architect(),
+            game_designer: team.game_designer(),
             dev_lead: team.dev_lead(),
             test_team: team.test_team(),
             quality: team.quality(),
@@ -2409,8 +2460,8 @@ async fn team_session<E: orchestratix_core::Engine>(
                     | Step::Split(_)
                     | Step::Frame(_)
                     | Step::Qualify(_)
-                    | Step::Design(_)
-                    | Step::ReviewArchitecture(_)
+                    | Step::Design(..)
+                    | Step::ReviewDossier(..)
                     | Step::ReviewVerifications(_)
                     | Step::Unblock(_)
                     | Step::PlanVerification(_)
@@ -2456,9 +2507,9 @@ async fn team_session<E: orchestratix_core::Engine>(
             Step::Frame(id) => frame(crew, store, *id, false).await.map(|_| ()),
             Step::Qualify(id) => frame(crew, store, *id, true).await.map(|_| ()),
             Step::ReviewVerifications(id) => review_verifications(crew, store, *id).await,
-            Step::Design(id) => design(crew, store, *id).await,
-            Step::ReviewArchitecture(id) => {
-                review_dossier(crew, store, &orchestratix_agents::architect::SPEC, *id).await
+            Step::Design(kind, id) => design(crew, store, *kind, *id).await,
+            Step::ReviewDossier(kind, id) => {
+                review_dossier(crew, store, orchestratix_agents::dossier::spec(*kind), *id).await
             }
             Step::PlanVerification(id) => plan_verification(crew, store, *id).await,
             Step::Campaign(id) => campaign(crew, store, *id).await,
@@ -2960,12 +3011,13 @@ async fn integrate(forge: &ForgejoClient, store: &mut Store, id: TicketId) -> Re
 }
 
 /// Comptes Forgejo des agents, créés par installer.sh.
-const AGENT_ACCOUNTS: [&str; 8] = [
+const AGENT_ACCOUNTS: [&str; 9] = [
     "developpeur",
     "relecteur",
     "testeur",
     "integrateur",
     "chef-de-projet",
+    "game-designer",
     "architecte",
     "responsable-dev",
     "menage",
@@ -3326,28 +3378,42 @@ async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
 }
 
 /// Fait avancer le cadrage d'un objectif d'une étape.
-/// Architecte : questions à Hugo, ou dossier d'architecture proposé en PR.
+/// Auteur d'un dossier (game designer, architecte) : questions à Hugo, ou
+/// document proposé en PR.
 async fn design<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
     store: &mut Store,
+    kind: orchestratix_store::DossierKind,
     id: TicketId,
 ) -> Result {
+    use orchestratix_agents::dossier::{DesignOutcome, spec};
+    use orchestratix_store::DossierKind;
+    let spec = spec(kind);
+    let (forge, config) = match kind {
+        DossierKind::Architecture => (&crew.forge.architect, &crew.architect),
+        DossierKind::GameDesign => (&crew.forge.game_designer, &crew.game_designer),
+    };
     eprintln!(
-        "L'architecte ({}) prépare le dossier d'architecture de l'objectif {id}…",
-        crew.architect.model
+        "{} ({}) prépare le {} de l'objectif {id}…",
+        capitalized(spec.author_name),
+        config.model,
+        spec.document
     );
-    use orchestratix_agents::architect::DesignOutcome;
-    let out = orchestratix_agents::architect::design(
-        crew.queue,
-        &crew.forge.architect,
-        store,
-        id,
-        &crew.architect,
-    )
-    .await?;
-    let a = match out {
+    let out = match kind {
+        DossierKind::Architecture => {
+            orchestratix_agents::architect::design(crew.queue, forge, store, id, config).await?
+        }
+        DossierKind::GameDesign => {
+            orchestratix_agents::game_designer::design(crew.queue, forge, store, id, config).await?
+        }
+    };
+    let d = match out {
         DesignOutcome::Asked(questions) => {
-            println!("Architecte : {} question(s) pour vous.", questions.len());
+            println!(
+                "{} : {} question(s) pour vous.",
+                spec.author_label,
+                questions.len()
+            );
             for q in &questions {
                 println!("  {} {}", q.id, q.text);
             }
@@ -3356,16 +3422,16 @@ async fn design<E: orchestratix_core::Engine>(
             );
             return Ok(());
         }
-        DesignOutcome::Proposed(a) => a,
+        DesignOutcome::Proposed(d) => d,
     };
-    match a.pull_request {
+    match d.pull_request {
         Some(n) => println!(
-            "Architecte : dossier proposé dans la PR n° {n} (proposition {}), à relire par le chef de projet.",
-            a.proposals
+            "{} : document proposé dans la PR n° {n} (proposition {}), à relire par le chef de projet.",
+            spec.author_label, d.proposals
         ),
         None => println!(
-            "Architecte : dossier proposé sur la branche principale (proposition {}).",
-            a.proposals
+            "{} : document proposé sur la branche principale (proposition {}).",
+            spec.author_label, d.proposals
         ),
     }
     Ok(())
@@ -3552,7 +3618,7 @@ async fn frame<E: orchestratix_core::Engine>(
             }
         }
         FramingOutcome::Planned(tickets) => print_tickets(store, tickets)?,
-        FramingOutcome::Waiting(_) => {}
+        FramingOutcome::Waiting(_) | FramingOutcome::HandedToGameDesign => {}
     }
     if matches!(
         out,

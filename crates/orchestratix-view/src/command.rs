@@ -339,7 +339,7 @@ pub const MODEL_KEY: &str = "ORCHESTRATIX_MODELE";
 
 /// Rôles dont le modèle peut être choisi à part : (nom donné à
 /// `modele choisir --role`, libellé, variable, rôle dont il hérite sinon).
-pub const ROLE_MODELS: [(&str, &str, &str, &str); 7] = [
+pub const ROLE_MODELS: [(&str, &str, &str, &str); 8] = [
     ("developpeur", "Développeur", MODEL_KEY, ""),
     (
         "relecteur",
@@ -363,6 +363,12 @@ pub const ROLE_MODELS: [(&str, &str, &str, &str); 7] = [
         "architecte",
         "Architecte logiciel",
         "ORCHESTRATIX_MODELE_ARCHITECTE",
+        "chef",
+    ),
+    (
+        "game-designer",
+        "Game designer",
+        "ORCHESTRATIX_MODELE_GAME_DESIGNER",
         "chef",
     ),
     (

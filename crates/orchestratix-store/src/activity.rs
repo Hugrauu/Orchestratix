@@ -75,6 +75,7 @@ pub(crate) fn role_code(role: Role) -> &'static str {
     match role {
         Role::ProjectManager => "project_manager",
         Role::Architect => "architect",
+        Role::GameDesigner => "game_designer",
         Role::DevLead => "dev_lead",
         Role::Developer => "developer",
         Role::Reviewer => "reviewer",

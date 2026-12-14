@@ -73,10 +73,20 @@ pub struct DossierSpec {
     pub context: fn(&Store, &Ticket) -> Result<String, StoreError>,
 }
 
+/// Ce qu'a fait l'auteur d'un dossier.
+#[derive(Debug, Clone)]
+pub enum DesignOutcome {
+    /// Questions posées à Hugo : le dossier attend ses réponses.
+    Asked(Vec<Question>),
+    /// Dossier proposé.
+    Proposed(Dossier),
+}
+
 /// Description d'une sorte de dossier.
 pub fn spec(kind: DossierKind) -> &'static DossierSpec {
     match kind {
         DossierKind::Architecture => &crate::architect::SPEC,
+        DossierKind::GameDesign => &crate::game_designer::SPEC,
     }
 }
 
