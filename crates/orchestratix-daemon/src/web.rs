@@ -32,8 +32,9 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use orchestratix_agents::metrics::{self, Metrics};
 use orchestratix_core::{Ticket, TicketStatus};
+use orchestratix_ollama::{InstalledModel, LoadedModel, OllamaClient};
 use orchestratix_store::{CiVerdict, Question, Store};
-use orchestratix_view::command::{COMMANDS, Launcher, Run, interrupt, split_words};
+use orchestratix_view::command::{COMMANDS, Launcher, ROLE_MODELS, Run, interrupt, split_words};
 use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot, ci_name};
 use serde::Deserialize;
 
@@ -130,6 +131,11 @@ fn router(state: AppState) -> Router {
             "/mise-a-jour",
             get(|State(s): State<AppState>| show(s, Tab::Update)).post(start_update),
         )
+        .route(
+            "/modeles",
+            get(|State(s): State<AppState>| show(s, Tab::Models)),
+        )
+        .route("/modeles/choisir", post(choose_model))
         .route("/commande", post(run_command))
         .route("/commande/{id}", get(show_run))
         .route("/repondre", post(answer))
@@ -255,17 +261,19 @@ enum Tab {
     Metrics,
     Journal,
     Commands,
+    Models,
     Update,
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [
+    const ALL: [Tab; 8] = [
         Tab::Home,
         Tab::Team,
         Tab::Tickets,
         Tab::Metrics,
         Tab::Journal,
         Tab::Commands,
+        Tab::Models,
         Tab::Update,
     ];
 
@@ -277,6 +285,7 @@ impl Tab {
             Tab::Metrics => "/metriques",
             Tab::Journal => "/journal",
             Tab::Commands => "/commandes",
+            Tab::Models => "/modeles",
             Tab::Update => "/mise-a-jour",
         }
     }
@@ -289,6 +298,7 @@ impl Tab {
             Tab::Metrics => "Métriques",
             Tab::Journal => "Journal",
             Tab::Commands => "Commandes",
+            Tab::Models => "Modèles",
             Tab::Update => "Mise à jour",
         }
     }
@@ -304,6 +314,49 @@ struct Board {
     repository: Option<String>,
     runs: Vec<(u64, String, Option<bool>)>,
     update: Option<(Progress, String)>,
+    /// Lu seulement pour l'onglet des modèles.
+    models: Option<ModelsView>,
+}
+
+/// Ce que montre l'onglet des modèles.
+struct ModelsView {
+    /// Version d'Ollama, modèles installés et chargés, ou l'erreur.
+    ollama: Result<(String, Vec<InstalledModel>, Vec<LoadedModel>), String>,
+    /// Modèle de chaque rôle au prochain lancement de l'équipe.
+    roles: Vec<(&'static str, String, bool)>,
+    /// Le modèle principal (celui du développeur).
+    main: String,
+    thinking: String,
+}
+
+/// Interroge Ollama (3 secondes au plus : la page ne doit pas attendre un
+/// serveur arrêté).
+async fn load_models(launcher: &Launcher) -> ModelsView {
+    let url = launcher
+        .setting("ORCHESTRATIX_OLLAMA_URL")
+        .unwrap_or_else(|| orchestratix_ollama::DEFAULT_URL.into());
+    let client = OllamaClient::new(url.clone());
+    let ask = async {
+        tokio::try_join!(
+            client.version(),
+            client.installed_models(),
+            client.loaded_models()
+        )
+    };
+    let ollama = match tokio::time::timeout(Duration::from_secs(3), ask).await {
+        Ok(Ok(found)) => Ok(found),
+        Ok(Err(e)) => Err(format!("Ollama ne répond pas ({url}) : {e}")),
+        Err(_) => Err(format!("Ollama ne répond pas ({url}) en 3 secondes")),
+    };
+    let roles = launcher.role_models();
+    ModelsView {
+        ollama,
+        main: roles.first().map(|(_, m, _)| m.clone()).unwrap_or_default(),
+        roles,
+        thinking: launcher
+            .setting("ORCHESTRATIX_REFLEXION")
+            .unwrap_or_else(|| "4096".into()),
+    }
 }
 
 fn load_board(state: &Shared) -> Result<Board, String> {
@@ -345,14 +398,21 @@ fn load_board(state: &Shared) -> Result<Board, String> {
         repository: state.launcher().current_repository(),
         runs,
         update: state.updater.as_ref().map(|u| (u.progress(), u.log_text())),
+        models: None,
     })
 }
 
 async fn show(state: AppState, tab: Tab) -> Response {
+    let models = if tab == Tab::Models {
+        Some(load_models(&state.launcher()).await)
+    } else {
+        None
+    };
     let board = tokio::task::spawn_blocking(move || load_board(&state))
         .await
         .map_err(|e| e.to_string())
-        .and_then(|b| b);
+        .and_then(|b| b)
+        .map(|b| Board { models, ..b });
     match board {
         Ok(board) => Html(render_tab(tab, &board)).into_response(),
         Err(e) => (
@@ -519,6 +579,52 @@ async fn answer(State(state): State<AppState>, Form(f): Form<AnswerForm>) -> Res
     }
 }
 
+#[derive(Deserialize)]
+struct ModelForm {
+    #[serde(default)]
+    modele: String,
+    /// Vide : tous les rôles.
+    #[serde(default)]
+    role: String,
+    /// Présent : le rôle reprend le modèle dont il hérite.
+    #[serde(default)]
+    defaut: Option<String>,
+}
+
+/// Ligne de commande `modele choisir`.
+fn model_line(form: &ModelForm) -> Result<String, String> {
+    let role = form.role.trim();
+    if role.is_empty() {
+        let model = form.modele.trim();
+        if model.is_empty() {
+            return Err("aucun modèle choisi.".into());
+        }
+        return Ok(format!("modele choisir {}", quote(model)));
+    }
+    if !ROLE_MODELS.iter().any(|(name, ..)| *name == role) {
+        return Err(format!("rôle inconnu : {role}"));
+    }
+    if form.defaut.is_some() {
+        return Ok(format!("modele choisir --role {role} --defaut"));
+    }
+    let model = form.modele.trim();
+    if model.is_empty() {
+        return Err("aucun modèle choisi.".into());
+    }
+    Ok(format!("modele choisir {} --role {role}", quote(model)))
+}
+
+async fn choose_model(State(state): State<AppState>, Form(f): Form<ModelForm>) -> Response {
+    let line = match model_line(&f) {
+        Ok(l) => l,
+        Err(e) => return error_page(&e),
+    };
+    match state.launch(&line, std::slice::from_ref(&line)) {
+        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
+        Err(e) => error_page(&e),
+    }
+}
+
 async fn start_team(State(state): State<AppState>) -> Response {
     let log = state.base.with_file_name("equipe.log");
     match state.launcher().start_team(&log) {
@@ -611,7 +717,7 @@ h1{font-size:1.3rem;margin:.2rem 0 1rem}h2{font-size:1.05rem;margin:1.6rem 0 .5r
 section{background:#221d30;border-radius:.6rem;padding:.8rem 1rem;margin-bottom:1rem}\
 a{color:#b9a4ff}.muted{color:#9a93ad}.ok{color:#7fd48a}.ko{color:#ff8a8a}.wait{color:#f2c46d}\
 ul{padding-left:1.1rem;margin:.3rem 0}li{margin:.25rem 0}\
-input,textarea,button{font:inherit;border-radius:.4rem;border:1px solid #4a4160;background:#16131f;color:inherit;padding:.5rem}\
+input,textarea,button,select{font:inherit;border-radius:.4rem;border:1px solid #4a4160;background:#16131f;color:inherit;padding:.5rem}\
 textarea,input[type=text]{width:100%;box-sizing:border-box}\
 button{background:#5b3fc4;border-color:#5b3fc4;cursor:pointer;margin-top:.4rem}\
 button.danger{background:#7a2b3a;border-color:#7a2b3a}\
@@ -685,6 +791,7 @@ fn render_tab(tab: Tab, board: &Board) -> String {
         Tab::Metrics => metrics_tab(&mut b, board),
         Tab::Journal => journal_tab(&mut b, board),
         Tab::Commands => commands_tab(&mut b, board),
+        Tab::Models => models_tab(&mut b, board),
         Tab::Update => update_tab(&mut b, board),
     }
     let _ = write!(
@@ -1032,6 +1139,153 @@ fn commands_tab(b: &mut String, board: &Board) {
     }
 }
 
+fn gib(bytes: u64) -> String {
+    format!("{:.1} Go", bytes as f64 / 1_073_741_824.0)
+}
+
+fn models_tab(b: &mut String, board: &Board) {
+    b.push_str("<h1>Modèles</h1>");
+    let Some(view) = &board.models else {
+        b.push_str("<section><p class=\"muted\">Non lu.</p></section>");
+        return;
+    };
+    let installed: &[InstalledModel] = match &view.ollama {
+        Ok((_, installed, _)) => installed,
+        Err(_) => &[],
+    };
+    if board.snapshot.team.running {
+        b.push_str(
+            "<section><p class=\"wait\">L'équipe travaille avec les modèles de son lancement : \
+             un nouveau choix compte quand elle est arrêtée puis relancée.</p></section>",
+        );
+    }
+    // Choix du modèle de tous les agents.
+    b.push_str("<h2>Modèle des agents</h2><section>");
+    if installed.is_empty() {
+        b.push_str("<p class=\"muted\">Liste des modèles indisponible.</p>");
+    } else {
+        b.push_str(
+            "<form method=\"post\" action=\"/modeles/choisir\" class=\"row\">\
+             <select name=\"modele\">",
+        );
+        model_options(b, installed, &view.main);
+        b.push_str(
+            "</select><button>Pour tous les agents</button></form>\
+             <p class=\"muted\">Les choix faits par rôle ci-dessous sont alors effacés.</p>",
+        );
+    }
+    b.push_str("<table>");
+    for ((name, ..), (label, model, own)) in ROLE_MODELS.iter().zip(&view.roles) {
+        let missing = !installed.is_empty() && !installed.iter().any(|m| &m.name == model);
+        let _ = write!(b, "<tr><th>{label}</th><td>{}", escape(model));
+        if missing {
+            b.push_str(" <span class=\"ko\">non installé</span>");
+        }
+        if *own {
+            let _ = write!(
+                b,
+                " <span class=\"muted\">(choisi pour ce rôle)</span>\
+                 <form method=\"post\" action=\"/modeles/choisir\">\
+                 <input type=\"hidden\" name=\"role\" value=\"{name}\">\
+                 <input type=\"hidden\" name=\"defaut\" value=\"1\">\
+                 <button>Comme les autres</button></form>"
+            );
+        }
+        b.push_str("</td></tr>");
+    }
+    b.push_str("</table>");
+    if !installed.is_empty() {
+        b.push_str(
+            "<form method=\"post\" action=\"/modeles/choisir\" class=\"row\">\
+             <select name=\"role\">",
+        );
+        for (name, label, ..) in ROLE_MODELS {
+            let _ = write!(b, "<option value=\"{name}\">{label}</option>");
+        }
+        b.push_str("</select><select name=\"modele\">");
+        model_options(b, installed, &view.main);
+        b.push_str(
+            "</select><button>Pour ce rôle seulement</button></form>\
+             <p class=\"muted\">Un modèle différent par rôle oblige Ollama à recharger \
+             le modèle à chaque changement de rôle (20 à 60 s) : deux gros modèles ne \
+             tiennent pas ensemble en mémoire.</p>",
+        );
+    }
+    b.push_str("</section>");
+    // Réglages et état d'Ollama.
+    b.push_str("<h2>Réglages</h2><section><table>");
+    let _ = write!(
+        b,
+        "<tr><th>Réflexion (ORCHESTRATIX_REFLEXION)</th><td>{} tokens</td></tr>\
+         <tr><th>Contexte de l'équipe</th><td>16 384 tokens (+ réflexion)</td></tr>",
+        escape(&view.thinking)
+    );
+    if let Ok((version, ..)) = &view.ollama {
+        let _ = write!(b, "<tr><th>Ollama</th><td>{}</td></tr>", escape(version));
+    }
+    b.push_str("</table></section>");
+    b.push_str("<h2>Installés dans Ollama</h2><section>");
+    match &view.ollama {
+        Err(e) => {
+            let _ = write!(b, "<p class=\"ko\">{}</p>", escape(e));
+        }
+        Ok((_, installed, _)) if installed.is_empty() => {
+            b.push_str("<p class=\"muted\">Aucun modèle installé.</p>");
+        }
+        Ok((_, installed, loaded)) => {
+            b.push_str("<table>");
+            for m in installed {
+                let details: Vec<String> = [
+                    gib(m.size),
+                    m.parameter_size.clone(),
+                    m.quantization.clone(),
+                ]
+                .into_iter()
+                .filter(|d| !d.is_empty())
+                .collect();
+                let _ = write!(
+                    b,
+                    "<tr><th>{}</th><td>{}",
+                    escape(&m.name),
+                    escape(&details.join(" · "))
+                );
+                if let Some(l) = loaded.iter().find(|l| l.name == m.name) {
+                    let ram = l.size.saturating_sub(l.size_vram);
+                    let _ = write!(
+                        b,
+                        "<br><span class=\"ok\">chargé</span> : {} en VRAM, {} en mémoire vive",
+                        gib(l.size_vram),
+                        gib(ram)
+                    );
+                    if l.context_length > 0 {
+                        let _ = write!(b, ", contexte {} tokens", l.context_length);
+                    }
+                }
+                b.push_str("</td></tr>");
+            }
+            let _ = write!(
+                b,
+                "</table><p class=\"muted\">Ollama ne compte pas toujours les poids lus \
+                 directement depuis le disque. Relevé réel de la machine : {}</p>",
+                escape(&board.machine.summary())
+            );
+        }
+    }
+    b.push_str("</section>");
+}
+
+/// Options d'une liste de modèles, `current` présélectionné.
+fn model_options(b: &mut String, installed: &[InstalledModel], current: &str) {
+    for m in installed {
+        let selected = if m.name == current { " selected" } else { "" };
+        let _ = write!(
+            b,
+            "<option value=\"{0}\"{selected}>{0}</option>",
+            escape(&m.name)
+        );
+    }
+}
+
 fn update_tab(b: &mut String, board: &Board) {
     b.push_str("<h1>Mise à jour d'Orchestratix</h1><section>");
     let Some((progress, log)) = &board.update else {
@@ -1369,6 +1623,7 @@ mod tests {
             repository: None,
             runs: Vec::new(),
             update,
+            models: None,
         }
     }
 
@@ -1407,6 +1662,54 @@ mod tests {
         )
         .await;
         assert!(html.contains("Objectifs atteints") && html.contains("Échecs de la CI"));
+    }
+
+    #[test]
+    fn model_choice_becomes_a_command_line() {
+        let form = |modele: &str, role: &str, defaut: bool| ModelForm {
+            modele: modele.into(),
+            role: role.into(),
+            defaut: defaut.then(|| "1".into()),
+        };
+        assert_eq!(
+            model_line(&form("gemma4:26b", "", false)).unwrap(),
+            "modele choisir \"gemma4:26b\""
+        );
+        assert_eq!(
+            model_line(&form("gpt-oss:20b", "relecteur", false)).unwrap(),
+            "modele choisir \"gpt-oss:20b\" --role relecteur"
+        );
+        assert_eq!(
+            model_line(&form("", "qualite", true)).unwrap(),
+            "modele choisir --role qualite --defaut"
+        );
+        assert!(model_line(&form("x", "stagiaire", false)).is_err());
+        assert!(model_line(&form(" ", "", false)).is_err());
+        let html = render_tab(Tab::Models, &board(None));
+        assert!(html.contains("Non lu"));
+        let mut b = board(None);
+        b.models = Some(ModelsView {
+            ollama: Ok((
+                "0.40.21".into(),
+                vec![InstalledModel {
+                    name: "gemma4:26b".into(),
+                    size: 18 << 30,
+                    parameter_size: "26B".into(),
+                    quantization: "Q4_K_M".into(),
+                }],
+                Vec::new(),
+            )),
+            roles: vec![
+                ("Développeur", "gemma4:26b".into(), false),
+                ("Relecteur", "gpt-oss:20b".into(), true),
+            ],
+            main: "gemma4:26b".into(),
+            thinking: "4096".into(),
+        });
+        let html = render_tab(Tab::Models, &b);
+        assert!(html.contains("<option value=\"gemma4:26b\" selected>"));
+        assert!(html.contains("non installé") && html.contains("Comme les autres"));
+        assert!(html.contains("0.40.21"));
     }
 
     #[test]

@@ -91,6 +91,9 @@ pub struct LoadedModel {
     pub size: u64,
     /// Part de cette mémoire en VRAM, en octets.
     pub size_vram: u64,
+    /// Fenêtre de contexte du chargement, en tokens (0 si Ollama ne la
+    /// donne pas).
+    pub context_length: u64,
 }
 
 /// Client d'un serveur Ollama.
@@ -167,8 +170,15 @@ impl OllamaClient {
                 name: m.name,
                 size: m.size,
                 size_vram: m.size_vram,
+                context_length: m.context_length,
             })
             .collect())
+    }
+
+    /// Version du serveur Ollama.
+    pub async fn version(&self) -> Result<String, OllamaError> {
+        let v: wire::VersionResponse = self.get("/api/version").await?;
+        Ok(v.version)
     }
 
     async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, OllamaError> {
@@ -615,6 +625,14 @@ mod wire {
         pub size: u64,
         #[serde(default)]
         pub size_vram: u64,
+        #[serde(default)]
+        pub context_length: u64,
+    }
+
+    #[derive(Deserialize)]
+    pub struct VersionResponse {
+        #[serde(default)]
+        pub version: String,
     }
 }
 
