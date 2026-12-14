@@ -28,7 +28,10 @@ pub const COMMANDS: [(&str, &str); 19] = [
     ("audit", "Audit qualité du dépôt courant"),
     ("depot liste", "Dépôts Forgejo accessibles"),
     ("modeles", "Modèles installés et modèle de chaque rôle"),
-    ("modele choisir ", "Modèle des agents (--role pour un seul rôle)"),
+    (
+        "modele choisir ",
+        "Modèle des agents (--role pour un seul rôle)",
+    ),
 ];
 
 /// Découpe une ligne de commande en mots, comme un terminal : les
