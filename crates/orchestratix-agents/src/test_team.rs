@@ -533,6 +533,20 @@ pub async fn run_campaign<E: Engine>(
                 report
                     .anomalies
                     .push(open_anomaly(store, &global, &v, &reason, &commit)?);
+                // Échecs répétés : l'architecture est peut-être en cause.
+                let failures = anomalies_for(store, v.id)?.len();
+                if failures.is_multiple_of(crate::architect::REVISION_AFTER_FAILURES) {
+                    crate::architect::request_revision(
+                        store,
+                        global.id,
+                        &format!(
+                            "vérification {} « {} » en échec {failures} fois : {}",
+                            v.id,
+                            v.title,
+                            crate::manager::cut(&reason, 300)
+                        ),
+                    )?;
+                }
                 report.failed.push((v.id, reason));
             }
         }
