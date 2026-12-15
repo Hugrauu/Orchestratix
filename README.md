@@ -220,4 +220,6 @@ Les conventions, le flux de travail (TDD, petites PR, CI) et les vérifications 
 
 ## Licence
 
-Licence à venir.
+Orchestratix est distribué sous la licence [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). Vous pouvez l'utiliser, l'étudier, le modifier et le redistribuer. Si vous distribuez une version modifiée, ou si vous la faites utiliser à d'autres à travers le réseau (la page web du service par exemple), vous devez publier son code source sous la même licence.
+
+Les contributions sont acceptées sous l'accord de contribution décrit dans [CONTRIBUTING.md](CONTRIBUTING.md#accord-de-contribution).
