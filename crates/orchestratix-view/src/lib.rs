@@ -126,13 +126,13 @@ pub struct Snapshot {
     pub agents: Vec<AgentView>,
     /// Tâches.
     pub tickets: TicketCounts,
-    /// Questions des agents qui attendent la réponse d'Hugo.
+    /// Questions des agents qui attendent la réponse du chef d'orchestre.
     pub open_questions: usize,
     /// Exigences.
     pub requirements: RequirementCounts,
     /// Dernières entrées du journal, de la plus récente à la plus ancienne.
     pub feed: Vec<FeedItem>,
-    /// Ordres d'Hugo en attente ou en cours, du plus ancien au plus récent.
+    /// Ordres du chef d'orchestre en attente ou en cours, du plus ancien au plus récent.
     pub orders: Vec<Order>,
     /// Dernier état connu de la CI : branches principales puis PR ouvertes
     /// (relevé par `orchestratix equipe` toutes les 30 secondes).

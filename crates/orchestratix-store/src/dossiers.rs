@@ -1,5 +1,5 @@
 //! Dossiers à validation d'un objectif (architecture, …) : proposés par un
-//! agent, relus par le chef de projet, validés par Hugo.
+//! agent, relus par le chef de projet, validés par le chef d'orchestre.
 
 use orchestratix_core::TicketId;
 use rusqlite::{OptionalExtension, params};
@@ -38,9 +38,9 @@ pub enum DossierStatus {
     ToWrite,
     /// Proposé : le chef de projet doit le relire.
     Proposed,
-    /// Approuvé par le chef de projet : Hugo doit le valider.
-    AwaitingHugo,
-    /// Validé par Hugo : la suite peut commencer.
+    /// Approuvé par le chef de projet : le chef d'orchestre doit le valider.
+    AwaitingConductor,
+    /// Validé par le chef d'orchestre : la suite peut commencer.
     Approved,
 }
 
@@ -49,7 +49,7 @@ impl DossierStatus {
         match self {
             DossierStatus::ToWrite => "to_write",
             DossierStatus::Proposed => "proposed",
-            DossierStatus::AwaitingHugo => "awaiting_hugo",
+            DossierStatus::AwaitingConductor => "awaiting_conductor",
             DossierStatus::Approved => "approved",
         }
     }
@@ -58,7 +58,7 @@ impl DossierStatus {
         [
             DossierStatus::ToWrite,
             DossierStatus::Proposed,
-            DossierStatus::AwaitingHugo,
+            DossierStatus::AwaitingConductor,
             DossierStatus::Approved,
         ]
         .into_iter()
@@ -70,7 +70,7 @@ impl DossierStatus {
         match self {
             DossierStatus::ToWrite => "à réécrire",
             DossierStatus::Proposed => "à relire par le chef de projet",
-            DossierStatus::AwaitingHugo => "à valider par Hugo",
+            DossierStatus::AwaitingConductor => "à valider par le chef d'orchestre",
             DossierStatus::Approved => "validé",
         }
     }
@@ -91,11 +91,11 @@ pub struct Dossier {
     pub content: String,
     /// Pull request Forgejo de la proposition, s'il y en a une.
     pub pull_request: Option<u64>,
-    /// Refus du chef de projet depuis la dernière décision d'Hugo.
+    /// Refus du chef de projet depuis la dernière décision du chef d'orchestre.
     pub refusals: u32,
     /// Nombre de propositions écrites par l'auteur.
     pub proposals: u32,
-    /// Remarques à prendre en compte (chef de projet ou Hugo).
+    /// Remarques à prendre en compte (chef de projet ou le chef d'orchestre).
     pub note: String,
 }
 
@@ -188,7 +188,7 @@ impl Store {
 
     /// Change l'état d'un dossier. `note` remplace les remarques quand elle
     /// est donnée. Un refus du chef de projet (retour à « à réécrire » depuis
-    /// « proposé ») est compté ; une décision d'Hugo remet le compte à zéro.
+    /// « proposé ») est compté ; une décision du chef d'orchestre remet le compte à zéro.
     pub fn set_dossier_status(
         &mut self,
         kind: DossierKind,
@@ -204,7 +204,7 @@ impl Store {
         })?;
         let refusals = match (current.status, status) {
             (DossierStatus::Proposed, DossierStatus::ToWrite) => current.refusals + 1,
-            (DossierStatus::AwaitingHugo, _) | (_, DossierStatus::Approved) => 0,
+            (DossierStatus::AwaitingConductor, _) | (_, DossierStatus::Approved) => 0,
             _ => current.refusals,
         };
         self.conn.execute(
@@ -262,10 +262,10 @@ mod tests {
         assert_eq!((a.proposals, a.refusals), (2, 1));
         assert_eq!(a.content, "# Architecture v2");
         let a = store
-            .set_dossier_status(A, id, DossierStatus::AwaitingHugo, None)
+            .set_dossier_status(A, id, DossierStatus::AwaitingConductor, None)
             .unwrap();
         assert_eq!(a.note, "Manque les états");
-        // Hugo refuse : le compte des refus du chef de projet repart de zéro.
+        // Le chef d'orchestre refuse : le compte des refus du chef de projet repart de zéro.
         let a = store
             .set_dossier_status(A, id, DossierStatus::ToWrite, Some("Trop compliqué"))
             .unwrap();
@@ -274,7 +274,7 @@ mod tests {
             .propose_dossier(A, id, "hugo/cb", "# Architecture v3", None)
             .unwrap();
         store
-            .set_dossier_status(A, id, DossierStatus::AwaitingHugo, None)
+            .set_dossier_status(A, id, DossierStatus::AwaitingConductor, None)
             .unwrap();
         let a = store
             .set_dossier_status(A, id, DossierStatus::Approved, None)

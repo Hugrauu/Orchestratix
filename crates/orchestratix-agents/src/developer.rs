@@ -114,7 +114,7 @@ pub enum DeveloperError {
     /// La réponse du modèle reste invalide après tous les essais.
     #[error("réponse du modèle refusée : {0}")]
     Rejected(String),
-    /// L'agent a posé des questions à Hugo : le ticket attend ses réponses.
+    /// L'agent a posé des questions au chef d'orchestre : le ticket attend ses réponses.
     #[error("{}", crate::llm::question_message(.0))]
     Question(Vec<orchestratix_store::QuestionId>),
 }
@@ -202,7 +202,7 @@ pub async fn work_on_ticket<E: Engine>(
             )?;
             Ok(outcome)
         }
-        // Question posée à Hugo : le ticket attend sa réponse, sans blocage.
+        // Question posée au chef d'orchestre : le ticket attend sa réponse, sans blocage.
         Err(e @ DeveloperError::Question(_)) => Err(e),
         Err(e) => {
             warn!(ticket = id.0, error = %e, "ticket bloqué");

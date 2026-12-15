@@ -1,20 +1,20 @@
 //! Game designer : pour un jeu, écrit le document de game design avant que
 //! le chef de projet n'écrive les exigences.
 //!
-//! 1. Le chef de projet interroge Hugo sur l'objectif. Quand ses réponses
+//! 1. Le chef de projet interroge le chef d'orchestre sur l'objectif. Quand ses réponses
 //!    suffisent et que l'objectif est un jeu (dépôt Godot, ou objectif
 //!    déposé avec `--jeu`), il passe la main au game designer au lieu
 //!    d'écrire les exigences (cadrage « game design »).
-//! 2. Le game designer peut à son tour poser ses questions à Hugo, puis
+//! 2. Le game designer peut à son tour poser ses questions au chef d'orchestre, puis
 //!    écrit `docs/game-design.md` : concept, boucle de jeu, contrôles,
 //!    mécaniques, progression, un tableau d'équilibrage chiffré et le
 //!    ressenti à vérifier.
 //! 3. Le document suit le parcours commun des dossiers (voir
 //!    [`crate::dossier`]) : relecture du chef de projet, puis validation
-//!    d'Hugo (fusion de la PR).
+//!    du chef d'orchestre (fusion de la PR).
 //! 4. Une fois le document validé, le chef de projet écrit les exigences à
 //!    partir de lui : chaque valeur d'équilibrage devient un critère chiffré,
-//!    chaque point de ressenti une exigence qu'Hugo vérifie en jouant
+//!    chaque point de ressenti une exigence que le chef d'orchestre vérifie en jouant
 //!    (démonstration à la recette).
 
 use orchestratix_core::{ChatMessage, Engine, Role, Ticket, TicketId, project_kinds};
@@ -77,7 +77,7 @@ pub fn objectives_to_design(store: &Store) -> Result<Vec<TicketId>, StoreError> 
         {
             continue;
         }
-        // Questions sans réponse : le game designer attend Hugo.
+        // Questions sans réponse : le game designer attend le chef d'orchestre.
         if dossier::to_write(store, DossierKind::GameDesign, t.id)?
             && !dossier::has_open_questions(store, t.id)?
         {
@@ -98,7 +98,7 @@ pub fn approved_text(store: &Store, id: TicketId) -> Result<Option<String>, Stor
 }
 
 /// Besoin de l'objectif, en Markdown : sa description et le dialogue du
-/// cadrage avec Hugo.
+/// cadrage avec le chef d'orchestre.
 fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError> {
     let mut prompt = format!(
         "# Objectif {} : {}\n\n{}\n",
@@ -109,14 +109,14 @@ fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError>
     let questions = store.questions(Some(objective.id))?;
     if !questions.is_empty() {
         prompt.push_str(&format!(
-            "\n# Cadrage : questions et réponses d'Hugo\n\n{}",
+            "\n# Cadrage : questions et réponses du chef d'orchestre\n\n{}",
             crate::framing::transcript(&questions)
         ));
     }
     Ok(prompt)
 }
 
-/// Le game designer pose ses questions à Hugo s'il en a, sinon écrit (ou
+/// Le game designer pose ses questions au chef d'orchestre s'il en a, sinon écrit (ou
 /// réécrit) le document de game design et le propose en pull request.
 pub async fn design<E: Engine>(
     queue: &GpuQueue<E>,
@@ -244,7 +244,7 @@ pub fn parse_game_design(raw: &str) -> Result<String, String> {
         .count();
     if feelings == 0 {
         return Err(
-            "« Ressenti à vérifier » doit lister au moins un point (« - … ») qu'Hugo vérifiera \
+            "« Ressenti à vérifier » doit lister au moins un point (« - … ») que le chef d'orchestre vérifiera \
 en jouant"
                 .into(),
         );
@@ -255,10 +255,10 @@ en jouant"
 fn design_system_prompt() -> String {
     format!(
         "Tu es le game designer d'une équipe de développement de jeux autonome. Le chef de \
-projet a interrogé Hugo, le directeur, sur le jeu à faire ; tu écris le document de game design. \
+projet a interrogé le chef d'orchestre sur le jeu à faire ; tu écris le document de game design. \
 Le chef de projet en tirera les exigences du cahier des charges : chaque valeur de ton tableau \
 d'équilibrage deviendra un critère chiffré testé automatiquement, et chaque point de ressenti une \
-démonstration qu'Hugo jouera à la recette.
+démonstration que le chef d'orchestre jouera à la recette.
 
 Réponds uniquement avec un document Markdown en français, de 250 lignes au plus, qui commence \
 par « # Game design » et contient ces sections, dans cet ordre :
@@ -270,17 +270,17 @@ par « # Game design » et contient ces sections, dans cet ordre :
 - Progression : niveaux, difficulté qui monte, condition de victoire et de défaite.
 - Équilibrage : un tableau | Paramètre | Valeur | Unité | avec des valeurs chiffrées \
 (vitesses, tailles, vies, points, durées), au moins {MIN_TUNING_ROWS} lignes.
-- Ressenti à vérifier : une liste « - … » de ce qu'Hugo doit ressentir en jouant (par exemple \
+- Ressenti à vérifier : une liste « - … » de ce que le chef d'orchestre doit ressentir en jouant (par exemple \
 « la balle paraît rapide mais rattrapable »).
 
-Reste à ce qu'Hugo a demandé, sans inventer de fonctionnalité au-delà. Des valeurs réalistes, \
+Reste à ce que le chef d'orchestre a demandé, sans inventer de fonctionnalité au-delà. Des valeurs réalistes, \
 faciles à régler ensuite.",
         SECTIONS.join("\n")
     )
 }
 
 const INTERVIEW_SYSTEM_PROMPT: &str = "Tu es le game designer d'une équipe de développement de \
-jeux autonome. Avant d'écrire le document de game design, tu peux poser à Hugo, le directeur, \
+jeux autonome. Avant d'écrire le document de game design, tu peux poser au chef d'orchestre \
 toutes les questions dont tu as besoin : genre et inspiration, joueur visé, contrôles, durée \
 d'une partie, difficulté, ambiance. Le dialogue du cadrage avec le chef de projet est fourni.
 
@@ -293,18 +293,18 @@ le cadrage dit déjà.
 - Tout est écrit en français.";
 
 const REVIEW_SYSTEM_PROMPT: &str = "Tu es chef de projet. Le game designer te propose le \
-document de game design d'un jeu ; tu vérifies qu'il répond à ce qu'Hugo a demandé pendant le \
-cadrage, avant qu'Hugo ne le valide à son tour. Tu écriras ensuite les exigences à partir de \
+document de game design d'un jeu ; tu vérifies qu'il répond à ce que le chef d'orchestre a demandé pendant le \
+cadrage, avant que le chef d'orchestre ne le valide à son tour. Tu écriras ensuite les exigences à partir de \
 ce document.
 
 Vérifie : les mécaniques et les contrôles sont sans ambiguïté ; chaque valeur d'équilibrage est \
 chiffrée avec son unité et assez précise pour en faire un critère testable ; le ressenti décrit \
-ce qu'Hugo pourra juger en jouant ; rien n'est ajouté au-delà de la demande.";
+ce que le chef d'orchestre pourra juger en jouant ; rien n'est ajouté au-delà de la demande.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dossier::{HugoDecision, ReviewOutcome, import_decisions, review};
+    use crate::dossier::{ConductorDecision, ReviewOutcome, import_decisions, review};
     use crate::testing::with_queue;
     use orchestratix_core::Priority;
     use orchestratix_store::DossierStatus;
@@ -476,7 +476,7 @@ Trois niveaux, la balle accélère à chaque niveau.
     }
 
     #[tokio::test]
-    async fn project_manager_reviews_then_hugo_merges() {
+    async fn project_manager_reviews_then_conductor_merges() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v1/repos/hugo/cb/issues/5/comments"))
@@ -515,13 +515,16 @@ Trois niveaux, la balle accélère à chaque niveau.
         .unwrap();
         assert_eq!(out, ReviewOutcome::Approved);
         assert_eq!(
-            dossier::awaiting_hugo(&store, DossierKind::GameDesign).unwrap(),
+            dossier::awaiting_conductor(&store, DossierKind::GameDesign).unwrap(),
             [goal]
         );
         let got = import_decisions(&client, &mut store, "hugo/cb")
             .await
             .unwrap();
-        assert_eq!(got, [HugoDecision::Approved(DossierKind::GameDesign, goal)]);
+        assert_eq!(
+            got,
+            [ConductorDecision::Approved(DossierKind::GameDesign, goal)]
+        );
         assert_eq!(
             approved_text(&store, goal).unwrap().as_deref(),
             Some(DOCUMENT)

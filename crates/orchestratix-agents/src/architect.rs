@@ -2,8 +2,8 @@
 //! à partir des exigences et des versions écrites par le chef de projet.
 //!
 //! Son dossier suit le parcours commun des dossiers à validation (voir
-//! [`crate::dossier`]) : questions à Hugo, proposition en PR, relecture du
-//! chef de projet, validation d'Hugo.
+//! [`crate::dossier`]) : questions au chef d'orchestre, proposition en PR, relecture du
+//! chef de projet, validation du chef d'orchestre.
 //!
 //! 1. **Dossier** : quand le chef de projet a rangé les exigences validées en
 //!    tickets globaux, l'architecte écrit `docs/architecture.md` : vue
@@ -11,13 +11,13 @@
 //!    affiché par Forgejo), prévision de déploiement (mémoire, CPU, GPU,
 //!    disque), décisions et traçabilité exigences → composants.
 //! 2. Rien de l'objectif n'est découpé (tâches de dev, plan de vérification)
-//!    avant la validation d'Hugo ; le responsable dev et le chef testeur
+//!    avant la validation du chef d'orchestre ; le responsable dev et le chef testeur
 //!    écrivent ensuite leurs tickets à partir du dossier validé.
 //! 3. **Révision** : le dossier évolue avec le projet. Quand un ticket reste
 //!    bloqué malgré les relances et redécoupages (remise à plat), ou qu'une
 //!    vérification échoue [`REVISION_AFTER_FAILURES`] fois, le chef de projet
 //!    demande une révision ([`request_revision`]) : l'architecte reprend son
-//!    dossier avec le constat, qui repasse par le chef de projet et Hugo. Le
+//!    dossier avec le constat, qui repasse par le chef de projet et le chef d'orchestre. Le
 //!    travail déjà découpé continue ; les nouveaux découpages attendent.
 
 use orchestratix_core::{
@@ -175,7 +175,7 @@ pub fn objectives_to_design(store: &Store) -> Result<Vec<TicketId>, StoreError> 
         {
             continue;
         }
-        // Questions sans réponse : l'architecte attend Hugo.
+        // Questions sans réponse : l'architecte attend le chef d'orchestre.
         if dossier::to_write(store, DossierKind::Architecture, t.id)?
             && !dossier::has_open_questions(store, t.id)?
         {
@@ -185,14 +185,14 @@ pub fn objectives_to_design(store: &Store) -> Result<Vec<TicketId>, StoreError> 
     Ok(out)
 }
 
-/// Objectifs dont l'architecte attend les réponses d'Hugo à ses questions.
+/// Objectifs dont l'architecte attend les réponses du chef d'orchestre à ses questions.
 pub fn questions_waiting(store: &Store) -> Result<Vec<TicketId>, StoreError> {
     dossier::questions_waiting(store, Role::Architect)
 }
 
-/// Objectifs dont le dossier attend la validation d'Hugo.
-pub fn awaiting_hugo(store: &Store) -> Result<Vec<TicketId>, StoreError> {
-    dossier::awaiting_hugo(store, DossierKind::Architecture)
+/// Objectifs dont le dossier attend la validation du chef d'orchestre.
+pub fn awaiting_conductor(store: &Store) -> Result<Vec<TicketId>, StoreError> {
+    dossier::awaiting_conductor(store, DossierKind::Architecture)
 }
 
 /// Exigences validées d'un objectif.
@@ -210,7 +210,7 @@ fn baselined(store: &Store, objective: TicketId) -> Result<Vec<Requirement>, Sto
 /// Exigences et tickets globaux de l'objectif, en Markdown, pour le modèle.
 fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError> {
     let mut prompt = format!(
-        "# Objectif {} : {}\n\n{}\n\n# Exigences validées par Hugo\n\n",
+        "# Objectif {} : {}\n\n{}\n\n# Exigences validées par le chef d'orchestre\n\n",
         objective.reference(),
         objective.title,
         objective.description
@@ -242,14 +242,14 @@ fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError>
     }
     if let Some(design) = crate::game_designer::approved_text(store, objective.id)? {
         prompt.push_str(&format!(
-            "\n# Document de game design validé par Hugo\n\n{}\n",
+            "\n# Document de game design validé par le chef d'orchestre\n\n{}\n",
             crate::manager::cut(&design, 8_000)
         ));
     }
     Ok(prompt)
 }
 
-/// L'architecte pose ses questions à Hugo s'il en a, sinon écrit (ou
+/// L'architecte pose ses questions au chef d'orchestre s'il en a, sinon écrit (ou
 /// réécrit) le dossier d'un objectif et le propose en pull request.
 pub async fn design<E: Engine>(
     queue: &GpuQueue<E>,
@@ -332,7 +332,7 @@ pub async fn design<E: Engine>(
 }
 
 const INTERVIEW_SYSTEM_PROMPT: &str = "Tu es l'architecte logiciel d'une équipe de développement \
-autonome. Avant d'écrire le dossier d'architecture, tu peux poser à Hugo, le directeur, toutes \
+autonome. Avant d'écrire le dossier d'architecture, tu peux poser au chef d'orchestre toutes \
 les questions dont tu as besoin : contraintes techniques, plateforme et machine visées, \
 performances attendues, choix à trancher entre deux solutions. Les exigences et les réponses \
 déjà données sont fournies.
@@ -409,7 +409,7 @@ pub fn parse_architecture(raw: &str, requirements: &[RequirementId]) -> Result<S
 fn design_system_prompt() -> String {
     format!(
         "Tu es l'architecte logiciel d'une équipe de développement autonome. Le chef de projet te \
-donne les exigences validées par Hugo, le directeur, et les versions prévues. Tu proposes une \
+donne les exigences validées par le chef d'orchestre et les versions prévues. Tu proposes une \
 solution simple qui y répond : c'est à partir de ton dossier que le responsable dev écrira les \
 tâches des développeurs et que le chef testeur écrira le plan de vérification.
 
@@ -436,8 +436,8 @@ Syntaxe Mermaid simple et valide (pas de parenthèses ni d'accents dans les iden
 }
 
 const REVIEW_SYSTEM_PROMPT: &str = "Tu es chef de projet. L'architecte te propose le dossier \
-d'architecture d'un objectif ; tu vérifies qu'il répond aux exigences validées par Hugo avant \
-qu'Hugo ne le valide à son tour.
+d'architecture d'un objectif ; tu vérifies qu'il répond aux exigences validées par le chef d'orchestre avant \
+que le chef d'orchestre ne le valide à son tour.
 
 Vérifie : chaque exigence est servie par un composant ; la solution est assez simple pour les \
 versions prévues ; les diagrammes sont cohérents entre eux ; la prévision de déploiement est \
@@ -447,7 +447,7 @@ chiffrée et réaliste.";
 mod tests {
     use super::*;
     use crate::dossier::{
-        HugoDecision, MAX_REFUSALS, ReviewOutcome, approve, import_decisions, review,
+        ConductorDecision, MAX_REFUSALS, ReviewOutcome, approve, import_decisions, review,
     };
     use crate::testing::with_queue;
     use orchestratix_core::{Priority, TicketStatus};
@@ -544,7 +544,7 @@ stateDiagram-v2
     const READY: &str = r#"{"decision": "ready", "reason": "ok", "questions": []}"#;
 
     #[tokio::test]
-    async fn architect_asks_hugo_first_and_waits_for_answers() {
+    async fn architect_asks_conductor_first_and_waits_for_answers() {
         let server = forge().await;
         let client = ForgejoClient::new(&server.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
@@ -565,7 +565,7 @@ stateDiagram-v2
         };
         assert_eq!(asked.len(), 6);
         assert!(asked.iter().all(|q| q.asked_by == Role::Architect));
-        // Il attend les réponses d'Hugo.
+        // Il attend les réponses du chef d'orchestre.
         assert!(objectives_to_design(&store).unwrap().is_empty());
         assert_eq!(questions_waiting(&store).unwrap(), [goal]);
         for q in &asked {
@@ -612,7 +612,7 @@ stateDiagram-v2
     }
 
     #[test]
-    fn nothing_is_split_before_hugo_validates() {
+    fn nothing_is_split_before_conductor_validates() {
         use crate::manager::{Step, next_step};
         let mut store = Store::open_in_memory().unwrap();
         let (goal, global) = objective(&mut store);
@@ -634,13 +634,13 @@ stateDiagram-v2
             .set_dossier_status(
                 DossierKind::Architecture,
                 goal,
-                DossierStatus::AwaitingHugo,
+                DossierStatus::AwaitingConductor,
                 None,
             )
             .unwrap();
-        // Hugo n'a pas encore décidé : ni découpage, ni plan de vérification.
+        // Le chef d'orchestre n'a pas encore décidé : ni découpage, ni plan de vérification.
         assert_eq!(next(&store), None);
-        assert_eq!(awaiting_hugo(&store).unwrap(), [goal]);
+        assert_eq!(awaiting_conductor(&store).unwrap(), [goal]);
         store
             .set_dossier_status(
                 DossierKind::Architecture,
@@ -944,7 +944,7 @@ stateDiagram-v2
     }
 
     #[tokio::test]
-    async fn project_manager_reviews_then_forwards_to_hugo() {
+    async fn project_manager_reviews_then_forwards_to_conductor() {
         let server = pr_server("open", false, json!([])).await;
         let client = ForgejoClient::new(&server.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
@@ -975,7 +975,7 @@ stateDiagram-v2
             .unwrap();
         assert_eq!(a.status, DossierStatus::ToWrite);
         assert!(a.note.contains("Ajoute la balle"));
-        // Deux refus : la proposition suivante passe chez Hugo sans modèle.
+        // Deux refus : la proposition suivante passe chez le chef d'orchestre sans modèle.
         for _ in 0..MAX_REFUSALS - 1 {
             store
                 .propose_dossier(DossierKind::Architecture, goal, "hugo/cb", DOSSIER, Some(5))
@@ -1005,12 +1005,12 @@ stateDiagram-v2
         })
         .await
         .unwrap();
-        assert_eq!(out, ReviewOutcome::ForwardedToHugo);
-        assert_eq!(awaiting_hugo(&store).unwrap(), [goal]);
+        assert_eq!(out, ReviewOutcome::ForwardedToConductor);
+        assert_eq!(awaiting_conductor(&store).unwrap(), [goal]);
     }
 
     #[tokio::test]
-    async fn approval_by_the_project_manager_waits_for_hugo() {
+    async fn approval_by_the_project_manager_waits_for_conductor() {
         let server = pr_server("open", false, json!([])).await;
         let client = ForgejoClient::new(&server.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
@@ -1037,7 +1037,7 @@ stateDiagram-v2
     }
 
     #[tokio::test]
-    async fn hugo_merges_to_validate() {
+    async fn conductor_merges_to_validate() {
         let server = pr_server("closed", true, json!([])).await;
         let client = ForgejoClient::new(&server.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
@@ -1049,7 +1049,7 @@ stateDiagram-v2
             .set_dossier_status(
                 DossierKind::Architecture,
                 goal,
-                DossierStatus::AwaitingHugo,
+                DossierStatus::AwaitingConductor,
                 None,
             )
             .unwrap();
@@ -1058,13 +1058,13 @@ stateDiagram-v2
             .unwrap();
         assert_eq!(
             got,
-            [HugoDecision::Approved(DossierKind::Architecture, goal)]
+            [ConductorDecision::Approved(DossierKind::Architecture, goal)]
         );
         assert!(cleared(&store, global).unwrap());
     }
 
     #[tokio::test]
-    async fn hugo_closes_with_a_comment_to_reject() {
+    async fn conductor_closes_with_a_comment_to_reject() {
         let server = pr_server(
             "closed",
             false,
@@ -1084,7 +1084,7 @@ stateDiagram-v2
             .set_dossier_status(
                 DossierKind::Architecture,
                 goal,
-                DossierStatus::AwaitingHugo,
+                DossierStatus::AwaitingConductor,
                 None,
             )
             .unwrap();
@@ -1092,7 +1092,7 @@ stateDiagram-v2
             .await
             .unwrap();
         assert!(
-            matches!(&got[..], [HugoDecision::Rejected(_, g, r)] if *g == goal && r.contains("une seule scène"))
+            matches!(&got[..], [ConductorDecision::Rejected(_, g, r)] if *g == goal && r.contains("une seule scène"))
         );
         let a = store
             .dossier(DossierKind::Architecture, goal)
@@ -1103,7 +1103,7 @@ stateDiagram-v2
     }
 
     #[tokio::test]
-    async fn hugo_validates_from_the_command_line() {
+    async fn conductor_validates_from_the_command_line() {
         let server = pr_server("open", false, json!([])).await;
         Mock::given(method("POST"))
             .and(path("/api/v1/repos/hugo/cb/pulls/5/merge"))
@@ -1124,7 +1124,7 @@ stateDiagram-v2
             .set_dossier_status(
                 DossierKind::Architecture,
                 goal,
-                DossierStatus::AwaitingHugo,
+                DossierStatus::AwaitingConductor,
                 None,
             )
             .unwrap();

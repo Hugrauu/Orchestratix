@@ -28,7 +28,7 @@ pub struct Metrics {
     pub restarts: usize,
     /// Redécoupages faits par le chef de projet.
     pub splits: usize,
-    /// Questions posées à Hugo en cours de réalisation (dev et test) :
+    /// Questions posées au chef d'orchestre en cours de réalisation (dev et test) :
     /// signe de spécifications à améliorer.
     pub work_questions: usize,
 }

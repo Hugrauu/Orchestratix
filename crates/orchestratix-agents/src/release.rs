@@ -1,7 +1,7 @@
 //! Responsable release : recette et livraison d'une version.
 //!
 //! Sans modèle. Une version (`v0.1`) est prête pour la recette quand l'audit
-//! du responsable qualité ne trouve plus rien à redire. Hugo y joue les
+//! du responsable qualité ne trouve plus rien à redire. Le chef d'orchestre y joue les
 //! démonstrations (`verification resultat TST-… ok`), puis valide la recette
 //! en demandant la livraison : le journal des versions est mis à jour dans
 //! `docs/`, et la forge reçoit l'étiquette git et la release.
@@ -33,7 +33,7 @@ pub enum ReleaseError {
     /// L'audit trouve encore des points bloquants.
     #[error("la version n'est pas prête pour la recette : {}", blockers(.0))]
     NotReady(Box<Audit>),
-    /// Des démonstrations restent à jouer par Hugo.
+    /// Des démonstrations restent à jouer par le chef d'orchestre.
     #[error(
         "démonstration(s) à jouer d'abord : {} (orchestratix verification resultat TST-… ok)",
         list(.0)
@@ -125,14 +125,14 @@ pub struct Acceptance {
     pub version: String,
     /// Audit du responsable qualité limité à cette version.
     pub audit: Audit,
-    /// Démonstrations de la version, à jouer par Hugo.
+    /// Démonstrations de la version, à jouer par le chef d'orchestre.
     pub demonstrations: Vec<Verification>,
     /// Livraison, si elle a eu lieu.
     pub release: Option<Release>,
 }
 
 impl Acceptance {
-    /// Vrai si Hugo peut faire la recette (jouer les démonstrations puis
+    /// Vrai si le chef d'orchestre peut faire la recette (jouer les démonstrations puis
     /// livrer).
     pub fn ready(&self) -> bool {
         self.release.is_none() && self.audit.ready_for_acceptance()
@@ -255,7 +255,7 @@ pub fn notes(
         })
         .collect();
     if !demos.is_empty() {
-        out.push_str("\n### Recette (démonstrations jouées par Hugo)\n\n");
+        out.push_str("\n### Recette (démonstrations jouées par le chef d'orchestre)\n\n");
         for v in demos {
             out.push_str(&format!("- {} {}\n", v.id, v.title));
         }
@@ -296,7 +296,7 @@ modifier à la main, il serait écrasé._\n"
     Ok(out)
 }
 
-/// Livre une version validée par Hugo : documents et journal à jour sur la
+/// Livre une version validée par le chef d'orchestre : documents et journal à jour sur la
 /// branche principale, étiquette git et release dans la forge.
 pub async fn release(
     forge: &ForgejoClient,

@@ -1,6 +1,8 @@
 # Orchestratix
 
-Orchestratix fait travailler vos agents IA locaux comme les employés d'une entreprise de développement logiciel. Vous êtes le directeur : vous donnez un objectif, répondez aux questions du chef de projet, validez le cahier des charges et faites la recette. L'équipe d'agents fait le reste, seule : tickets, tests d'abord (TDD), code, relecture, intégration continue et livraison, sur une forge Forgejo locale, avec des modèles servis par Ollama. Rien ne part dans le cloud, sauf les recherches web en lecture seule des agents (voir plus bas).
+Orchestratix fait travailler vos agents IA locaux comme les employés d'une entreprise de développement logiciel. Vous êtes le chef d'orchestre : vous donnez un objectif, répondez aux questions du chef de projet, validez le cahier des charges et faites la recette. L'équipe d'agents fait le reste, seule : tickets, tests d'abord (TDD), code, relecture, intégration continue et livraison, sur une forge Forgejo locale, avec des modèles servis par Ollama. Rien ne part dans le cloud, sauf les recherches web en lecture seule des agents (voir plus bas).
+
+**Terrain de jeu : les jeux Godot.** Pour éprouver Orchestratix, l'équipe d'agents développe de petits jeux vidéo avec [Godot 4](https://godotengine.org/) en GDScript (un casse-briques, par exemple). Tout est prêt pour ce cas : l'installation crée un dépôt de jeu Godot avec ses tests GUT en CI, les agents ont des compétences dédiées à Godot, et un game designer écrit le document de game design avant les exigences. Rien n'empêche de viser d'autres projets, mais c'est sur les jeux Godot qu'Orchestratix est testé.
 
 ## Démarrage rapide
 

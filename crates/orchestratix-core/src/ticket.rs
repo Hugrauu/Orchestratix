@@ -51,7 +51,7 @@ impl fmt::Display for Priority {
 /// État d'un ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TicketStatus {
-    /// Créé par Hugo ou par un agent.
+    /// Créé par le chef d'orchestre ou par un agent.
     #[default]
     New,
     /// Un responsable est choisi ; attend ses dépendances ou des ressources libres.
@@ -148,7 +148,7 @@ impl std::error::Error for TransitionError {}
 pub struct Ticket {
     /// Identifiant unique, interne à Orchestratix.
     pub id: TicketId,
-    /// Numéro du ticket dans son projet, montré à Hugo : chaque projet
+    /// Numéro du ticket dans son projet, montré au chef d'orchestre : chaque projet
     /// compte ses tickets à partir de 1.
     pub number: u64,
     /// Titre court.
@@ -177,7 +177,7 @@ pub struct Ticket {
     pub tested_commit: Option<String>,
     /// Nombre de renvois en revue, pour l'escalade après trois retours.
     pub review_rejections: u32,
-    /// Objectif déposé par Hugo : le chef de projet le découpe en tickets, il
+    /// Objectif déposé par le chef d'orchestre : le chef de projet le découpe en tickets, il
     /// n'est jamais confié directement au développeur.
     pub goal: bool,
     /// Numéro du ticket miroir dans Forgejo.
@@ -220,7 +220,7 @@ impl Ticket {
         }
     }
 
-    /// Référence montrée à Hugo : `n° 3`, le numéro dans le projet. Pas de
+    /// Référence montrée au chef d'orchestre : `n° 3`, le numéro dans le projet. Pas de
     /// `#3` : Forgejo en ferait un lien vers son propre ticket n° 3, qui
     /// n'est pas celui-ci.
     pub fn reference(&self) -> String {

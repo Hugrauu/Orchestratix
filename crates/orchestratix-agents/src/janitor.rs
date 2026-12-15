@@ -26,7 +26,7 @@ use crate::sync::{MARKER, TESTS_MARKER};
 
 /// Préfixe des branches de tickets créées par l'agent développeur. Les
 /// autres branches `orchestratix/…` (comme celle qui ajoute le workflow de
-/// tests, à fusionner par Hugo) ne sont jamais touchées.
+/// tests, à fusionner par le chef d'orchestre) ne sont jamais touchées.
 pub const BRANCH_PREFIX: &str = "orchestratix/ticket-";
 
 /// Ce que le ménage a fait (ou ferait, en mode essai).
@@ -292,7 +292,7 @@ mod tests {
             json!([
                 {"number": 10, "state": "open", "body": "<!-- orchestratix ticket=1 -->"},
                 {"number": 11, "state": "open", "body": "<!-- orchestratix ticket=9 -->"},
-                {"number": 12, "state": "open", "body": "écrit par Hugo"}
+                {"number": 12, "state": "open", "body": "écrit par le chef d'orchestre"}
             ]),
         )
         .mount(&server)

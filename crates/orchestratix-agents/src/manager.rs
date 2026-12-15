@@ -1,7 +1,7 @@
-//! Agent chef de projet : découpe les objectifs d'Hugo en tickets, reprend
+//! Agent chef de projet : découpe les objectifs du chef d'orchestre en tickets, reprend
 //! les tickets bloqués et décide de l'ordre de travail.
 //!
-//! - **Objectif** : Hugo dépose un objectif en une phrase ou un paragraphe.
+//! - **Objectif** : le chef d'orchestre dépose un objectif en une phrase ou un paragraphe.
 //!   Le chef de projet lit le dépôt et le découpe en tickets courts, chacun
 //!   réalisable en une pull request, avec des critères d'acceptation
 //!   vérifiables. Les tickets sont planifiés dans l'ordre où ils doivent être
@@ -11,7 +11,7 @@
 //!   modèle. Sinon (trois renvois, réponse invalide du développeur…), le
 //!   modèle choisit entre relancer le ticket réécrit plus clairement et le
 //!   redécouper en tâches plus petites. Au-delà de deux relances, ou pour une
-//!   tâche déjà issue d'un redécoupage, le ticket attend Hugo.
+//!   tâche déjà issue d'un redécoupage, le ticket attend le chef d'orchestre.
 //! - **Ordre de travail** : priorité d'abord, puis ordre de découpage (les
 //!   tâches d'un ticket redécoupé prennent sa place dans la file).
 
@@ -32,17 +32,17 @@ use crate::{llm, skills};
 
 /// Début de la note laissée à chaque relance : sert à compter les relances.
 const RESTART_NOTE: &str = "Chef de projet : ticket relancé";
-/// Hugo relance un ticket : le compte des relances repart de zéro.
-const HUGO_RELAUNCH_NOTE: &str = "Hugo relance le ticket";
+/// Le chef d'orchestre relance un ticket : le compte des relances repart de zéro.
+const CONDUCTOR_RELAUNCH_NOTE: &str = "Le chef d'orchestre relance le ticket";
 /// Remise à plat automatique : le compte des relances repart de zéro.
 const FLATTEN_NOTE: &str =
     "Chef de projet : remise à plat, relances et redécoupages épuisés, le ticket repart de zéro";
 /// Notes après lesquelles les relances sont recomptées (l'ancienne attente
-/// d'Hugo comprise, pour reprendre les tickets qui l'attendaient).
-const RESET_NOTES: [&str; 3] = [HUGO_RELAUNCH_NOTE, FLATTEN_NOTE, NEEDS_HUGO_NOTE];
+/// du chef d'orchestre comprise, pour reprendre les tickets qui l'attendaient).
+const RESET_NOTES: [&str; 3] = [CONDUCTOR_RELAUNCH_NOTE, FLATTEN_NOTE, NEEDS_CONDUCTOR_NOTE];
 /// Note des anciennes versions, quand le chef de projet passait la main à
-/// Hugo : ces tickets sont repris comme les autres.
-const NEEDS_HUGO_NOTE: &str = "Chef de projet : à arbitrer par Hugo";
+/// Le chef d'orchestre : ces tickets sont repris comme les autres.
+const NEEDS_CONDUCTOR_NOTE: &str = "Chef de projet : à arbitrer par le chef d'orchestre";
 
 /// Réglages de l'agent chef de projet.
 #[derive(Debug, Clone)]
@@ -61,7 +61,7 @@ pub struct ManagerConfig {
     pub max_context_chars: usize,
     /// Nombre maximal de tickets par objectif.
     pub max_tickets: usize,
-    /// Nombre de relances d'un même ticket avant de passer la main à Hugo.
+    /// Nombre de relances d'un même ticket avant de passer la main au chef d'orchestre.
     pub max_restarts: usize,
     /// Nombre maximal d'exigences écrites d'un coup.
     pub max_requirements: usize,
@@ -148,7 +148,7 @@ pub enum ManagerError {
     /// La réponse du modèle reste invalide après tous les essais.
     #[error("réponse du modèle refusée : {0}")]
     Rejected(String),
-    /// L'agent a posé des questions à Hugo : le ticket attend ses réponses.
+    /// L'agent a posé des questions au chef d'orchestre : le ticket attend ses réponses.
     #[error("{}", crate::llm::question_message(.0))]
     Question(Vec<orchestratix_store::QuestionId>),
 }
@@ -164,7 +164,7 @@ impl From<llm::AskError> for ManagerError {
     }
 }
 
-/// Enregistre un objectif d'Hugo, prêt à être découpé.
+/// Enregistre un objectif du chef d'orchestre, prêt à être découpé.
 pub fn create_goal(
     store: &mut Store,
     text: &str,
@@ -413,7 +413,7 @@ pub async fn resolve_blocked<E: Engine>(
     let mut events = store.events(id)?;
     let repo = repo_of(&ticket)?;
     // Plus rien à tenter (relances et redécoupages épuisés) : remise à plat,
-    // le compte des relances repart de zéro. Aucun ticket n'attend Hugo.
+    // le compte des relances repart de zéro. Aucun ticket n'attend le chef d'orchestre.
     let restarts_since = |events: &[orchestratix_store::TicketEvent]| {
         let from = events
             .iter()
@@ -428,7 +428,7 @@ pub async fn resolve_blocked<E: Engine>(
     if restarts_since(&events) >= config.max_restarts && !can_split {
         store.add_note(id, FLATTEN_NOTE)?;
         // Un ticket qui résiste à tout met souvent l'architecture en cause :
-        // le chef de projet en demande la révision (chef de projet et Hugo
+        // le chef de projet en demande la révision (chef de projet et le chef d'orchestre
         // la revalident), pendant que le ticket repart de zéro.
         let facts: Vec<String> = events
             .iter()
@@ -683,7 +683,7 @@ pub fn close_finished_goals(store: &mut Store) -> Result<Vec<TicketId>, StoreErr
 }
 
 /// Tickets d'un autre projet que le projet en cours (`proprietaire/nom`) :
-/// l'équipe les laisse de côté tant qu'Hugo n'y revient pas. Sans projet en
+/// l'équipe les laisse de côté tant que le chef d'orchestre n'y revient pas. Sans projet en
 /// cours (le projet a été archivé ou supprimé), elle n'en prend aucun. Un
 /// ticket sans dépôt reste dans tous les projets.
 pub fn outside_project(
@@ -763,20 +763,20 @@ pub enum Step {
     Tidy(String),
     /// Reprendre un ticket bloqué (chef de projet, avec le modèle).
     Unblock(TicketId),
-    /// Cadrer un objectif : questions à Hugo, exigences, versions (chef de
+    /// Cadrer un objectif : questions au chef d'orchestre, exigences, versions (chef de
     /// projet ; le contrôle de forme se fait sans modèle).
     Frame(TicketId),
     /// Relire les exigences d'un objectif : forme puis SMART (responsable
     /// qualité, avec le modèle).
     Qualify(TicketId),
     /// Écrire ou réécrire un dossier d'un objectif, ou poser d'abord ses
-    /// questions à Hugo (son auteur, avec le modèle) : document de game
+    /// questions au chef d'orchestre (son auteur, avec le modèle) : document de game
     /// design d'un jeu dont le cadrage est fini (game designer), dossier
     /// d'architecture d'un objectif dont les versions sont planifiées
     /// (architecte).
     Design(DossierKind, TicketId),
     /// Relire un dossier proposé (chef de projet, avec le modèle) avant
-    /// qu'il parte chez Hugo.
+    /// qu'il parte chez le chef d'orchestre.
     ReviewDossier(DossierKind, TicketId),
     /// Découper un objectif en tickets (chef de projet, avec le modèle).
     Plan(TicketId),
@@ -848,7 +848,7 @@ impl Step {
 }
 
 impl Step {
-    /// Phrase montrée à Hugo ; le ticket y est désigné par son numéro dans
+    /// Phrase montrée au chef d'orchestre ; le ticket y est désigné par son numéro dans
     /// le projet (`n° 3`), lu en base.
     pub fn describe(&self, store: &Store) -> String {
         let id = match self.ticket() {
@@ -948,7 +948,7 @@ pub fn goals_to_plan(store: &Store) -> Result<Vec<TicketId>, StoreError> {
 
 /// Décide de l'action suivante : ménage d'abord s'il reste des branches ou
 /// des PR à ranger, puis tickets bloqués, cadrage des objectifs (sauf ce qui
-/// attend Hugo), dossier d'architecture, objectifs à découper (une fois
+/// attend le chef d'orchestre), dossier d'architecture, objectifs à découper (une fois
 /// l'architecture validée), et enfin
 /// l'étape suivante du ticket le plus prioritaire (un ticket à la fois,
 /// jusqu'à sa fusion). `skip` écarte les tickets mis de côté pour la séance.
@@ -969,7 +969,7 @@ pub fn pending_steps(
     untidy: &BTreeSet<String>,
 ) -> Result<Vec<Step>, StoreError> {
     let mut steps: Vec<Step> = untidy.iter().cloned().map(Step::Tidy).collect();
-    // Un ticket dont un agent attend la réponse d'Hugo à une question est
+    // Un ticket dont un agent attend la réponse du chef d'orchestre à une question est
     // laissé de côté ; l'équipe continue le reste.
     let waiting: HashSet<TicketId> = store
         .questions(None)?
@@ -984,13 +984,15 @@ pub fn pending_steps(
             .filter(keep)
             .map(Step::Unblock),
     );
-    // Cadrage : seulement ce que le chef de projet peut faire sans Hugo ;
-    // l'équipe continue les autres tickets pendant qu'Hugo répond.
+    // Cadrage : seulement ce que le chef de projet peut faire sans le chef d'orchestre ;
+    // l'équipe continue les autres tickets pendant que le chef d'orchestre répond.
     steps.extend(
         crate::framing::framed_goals(store)?
             .into_iter()
             .filter(|(id, phase)| {
-                keep(id) && !phase.waits_for_hugo() && *phase != crate::framing::Phase::GameDesign
+                keep(id)
+                    && !phase.waits_for_conductor()
+                    && *phase != crate::framing::Phase::GameDesign
             })
             .map(|(id, phase)| {
                 if matches!(phase, crate::framing::Phase::Check(_)) {
@@ -1001,7 +1003,7 @@ pub fn pending_steps(
             }),
     );
     // Game design d'un jeu : les exigences attendent que le chef de projet
-    // puis Hugo aient validé le document.
+    // puis le chef d'orchestre aient validé le document.
     steps.extend(
         crate::game_designer::objectives_to_design(store)?
             .into_iter()
@@ -1009,7 +1011,7 @@ pub fn pending_steps(
             .map(|id| Step::Design(DossierKind::GameDesign, id)),
     );
     // Architecture : rien de l'objectif n'est découpé avant que le chef de
-    // projet puis Hugo aient validé le dossier.
+    // projet puis le chef d'orchestre aient validé le dossier.
     steps.extend(
         crate::architect::objectives_to_design(store)?
             .into_iter()
@@ -1055,7 +1057,7 @@ pub fn pending_steps(
     Ok(steps)
 }
 
-/// Étape à faire pour un ordre du directeur, d'après l'état actuel du ticket.
+/// Étape à faire pour un ordre du chef d'orchestre, d'après l'état actuel du ticket.
 /// `None` si l'ordre n'a plus d'objet (ticket fini, rien à faire).
 pub fn order_step(store: &Store, order: &Order) -> Result<Option<Step>, StoreError> {
     let ticket = match order.ticket {
@@ -1084,7 +1086,7 @@ pub fn order_step(store: &Store, order: &Order) -> Result<Option<Step>, StoreErr
 }
 
 /// Tickets bloqués que le chef de projet peut encore reprendre (ceux qui
-/// attendent déjà Hugo sont exclus).
+/// attendent déjà le chef d'orchestre sont exclus).
 pub fn blocked_tickets(store: &Store) -> Result<Vec<TicketId>, StoreError> {
     let mut out = Vec::new();
     for t in store.tickets()? {
@@ -1115,9 +1117,9 @@ fn split_depth(store: &Store, ticket: &Ticket) -> Result<usize, StoreError> {
     Ok(depth)
 }
 
-/// Décision d'Hugo sur un ticket bloqué : il repart de zéro depuis la
+/// Décision du chef d'orchestre sur un ticket bloqué : il repart de zéro depuis la
 /// branche principale (PR fermée), avec de nouveau deux relances possibles.
-pub async fn relaunch_by_hugo(
+pub async fn relaunch_by_conductor(
     forge: &ForgejoClient,
     store: &mut Store,
     id: TicketId,
@@ -1130,8 +1132,16 @@ pub async fn relaunch_by_hugo(
         )));
     }
     let repo = repo_of(&ticket)?;
-    let r = restart(forge, store, &mut ticket, &repo, "décision d'Hugo", None).await?;
-    store.add_note(id, HUGO_RELAUNCH_NOTE)?;
+    let r = restart(
+        forge,
+        store,
+        &mut ticket,
+        &repo,
+        "décision du chef d'orchestre",
+        None,
+    )
+    .await?;
+    store.add_note(id, CONDUCTOR_RELAUNCH_NOTE)?;
     Ok(r)
 }
 
@@ -1401,7 +1411,7 @@ déjà pour chaque ticket. Pas d'action manuelle dans un éditeur : tout se fait
 fn plan_system_prompt(max: usize) -> String {
     format!(
         "Tu es chef de projet dans une équipe logicielle autonome composée d'un développeur, d'un \
-relecteur et d'un testeur. Hugo te donne un objectif ; tu le découpes en tickets.
+relecteur et d'un testeur. Le chef d'orchestre te donne un objectif ; tu le découpes en tickets.
 
 Règles :
 - Réponds uniquement avec un objet JSON de la forme \
@@ -1495,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn director_orders_become_steps_of_the_current_ticket_state() {
+    fn conductor_orders_become_steps_of_the_current_ticket_state() {
         let mut store = Store::open_in_memory().unwrap();
         let t = store
             .create_ticket(NewTicket {
@@ -1528,7 +1538,7 @@ mod tests {
         // Ticket abandonné entre-temps : l'ordre n'a plus d'objet.
         let mut t = store.ticket(t.id).unwrap();
         store
-            .transition(&mut t, TicketStatus::Abandoned, "Hugo")
+            .transition(&mut t, TicketStatus::Abandoned, "Le chef d'orchestre")
             .unwrap();
         assert_eq!(order_step(&store, &test).unwrap(), None);
     }
@@ -2101,13 +2111,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_waiting_for_hugo_tickets_are_taken_back() {
+    async fn old_waiting_for_conductor_tickets_are_taken_back() {
         let forge = forge_mock().await;
         let client = ForgejoClient::new(&forge.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
         let id = exhausted_task(&mut store, 2);
         store
-            .add_note(id, &format!("{NEEDS_HUGO_NOTE} (ancienne version)"))
+            .add_note(id, &format!("{NEEDS_CONDUCTOR_NOTE} (ancienne version)"))
             .unwrap();
         assert_eq!(blocked_tickets(&store).unwrap(), [id]);
         let retry =

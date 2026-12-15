@@ -113,7 +113,7 @@ pub enum ReviewerError {
     /// La réponse du modèle reste invalide après tous les essais.
     #[error("réponse du modèle refusée : {0}")]
     Rejected(String),
-    /// L'agent a posé des questions à Hugo : le ticket attend ses réponses.
+    /// L'agent a posé des questions au chef d'orchestre : le ticket attend ses réponses.
     #[error("{}", crate::llm::question_message(.0))]
     Question(Vec<orchestratix_store::QuestionId>),
 }

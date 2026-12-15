@@ -117,7 +117,7 @@ pub enum RequirementStatus {
     Draft,
     /// Jugée SMART par le responsable qualité.
     Reviewed,
-    /// Validée par Hugo : fait partie de la référence du cahier des charges.
+    /// Validée par le chef d'orchestre : fait partie de la référence du cahier des charges.
     Baselined,
     /// Refusée par le responsable qualité : à réécrire (voir la note).
     Rejected,
@@ -156,7 +156,7 @@ impl RequirementStatus {
         match self {
             RequirementStatus::Draft => "brouillon",
             RequirementStatus::Reviewed => "relue (SMART)",
-            RequirementStatus::Baselined => "validée par Hugo",
+            RequirementStatus::Baselined => "validée par le chef d'orchestre",
             RequirementStatus::Rejected => "à reprendre",
             RequirementStatus::Withdrawn => "retirée",
         }
@@ -201,7 +201,7 @@ pub struct Requirement {
     pub priority: Moscow,
     /// Version du logiciel qui doit la satisfaire (par exemple `v0.1`).
     pub version: Option<String>,
-    /// D'où vient l'exigence (réponse d'Hugo, objectif…).
+    /// D'où vient l'exigence (réponse du chef d'orchestre, objectif…).
     pub origin: String,
     /// État.
     pub status: RequirementStatus,
@@ -216,7 +216,7 @@ pub enum VerificationMethod {
     Inspection,
     /// Analyse : mesure outillée (qualimétrie, complexité, calcul).
     Analysis,
-    /// Démonstration : scénario joué par Hugo, résultat observé.
+    /// Démonstration : scénario joué par le chef d'orchestre, résultat observé.
     Demonstration,
     /// Test : test automatique (GUT) exécuté par la CI.
     Test,
@@ -316,7 +316,7 @@ pub struct VerificationResult {
     pub passed: bool,
     /// Commit vérifié, s'il est connu.
     pub commit: Option<String>,
-    /// Explication (log résumé, remarque d'Hugo…).
+    /// Explication (log résumé, remarque du chef d'orchestre…).
     pub note: String,
     /// Date (UTC, ISO 8601).
     pub at: String,

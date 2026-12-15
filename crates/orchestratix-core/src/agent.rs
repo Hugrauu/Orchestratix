@@ -15,7 +15,7 @@ impl fmt::Display for AgentId {
 /// Équipe de l'organigramme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Team {
-    /// Direction : le chef de projet, qui rend compte à Hugo (le directeur).
+    /// Direction : le chef de projet, qui rend compte au chef d'orchestre.
     Direction,
     /// Équipe de game design (projets de jeu).
     GameDesign,
@@ -55,12 +55,12 @@ impl fmt::Display for Team {
     }
 }
 
-/// Poste occupé par un agent. Hugo, le directeur, n'est pas un agent : il
+/// Poste occupé par un agent. Le chef d'orchestre n'est pas un agent : il
 /// répond aux questions du chef de projet et valide le cahier des charges et
 /// la recette de chaque version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
-    /// Interroge Hugo, tient le cahier des charges, découpe le besoin en
+    /// Interroge le chef d'orchestre, tient le cahier des charges, découpe le besoin en
     /// versions et tickets globaux, décide de l'action suivante.
     ProjectManager,
     /// Propose la solution technique à partir des exigences du chef de
@@ -151,7 +151,7 @@ impl Role {
     pub fn summary(self) -> &'static str {
         match self {
             Role::ProjectManager => {
-                "Interroge Hugo, tient le cahier des charges (exigences SMART), découpe en versions et tickets globaux, décide de la suite"
+                "Interroge le chef d'orchestre, tient le cahier des charges (exigences SMART), découpe en versions et tickets globaux, décide de la suite"
             }
             Role::Architect => {
                 "Propose la solution : diagrammes de classes, de séquence et d'état, prévision de déploiement (mémoire, CPU, GPU, disque)"
@@ -208,7 +208,7 @@ pub struct AgentProfile {
     pub role: Role,
     /// Modèle utilisé, tel que le connaît le moteur (par exemple `qwen3.6:35b-a3b`).
     pub model: String,
-    /// Responsable direct dans l'organigramme ; `None` si l'agent rend compte à Hugo.
+    /// Responsable direct dans l'organigramme ; `None` si l'agent rend compte au chef d'orchestre.
     pub manager: Option<AgentId>,
 }
 

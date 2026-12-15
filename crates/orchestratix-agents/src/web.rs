@@ -1,5 +1,5 @@
 //! Recherche web en lecture seule, ouverte à tous les postes pour qu'ils se
-//! documentent. Hugo peut couper un outil pour un poste (ou pour tous) dans
+//! documentent. Le chef d'orchestre peut couper un outil pour un poste (ou pour tous) dans
 //! ~/.config/orchestratix/outils-desactives.txt, relu à chaque appel :
 //! l'équipe lancée suit les changements.
 

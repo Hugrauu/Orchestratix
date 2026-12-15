@@ -17,7 +17,7 @@
 //!    quelqu'un a poussé entre-temps ;
 //! 5. le ticket passe « Terminé ».
 //!
-//! Une PR déjà fusionnée à la main par Hugo clôt aussi le ticket.
+//! Une PR déjà fusionnée à la main par le chef d'orchestre clôt aussi le ticket.
 
 use std::time::Duration;
 
