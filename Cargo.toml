@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.89"
 authors = ["Hugo"]
 publish = false
-license = "AGPL-3.0-only"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 orchestratix-core = { path = "crates/orchestratix-core" }
