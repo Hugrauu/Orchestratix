@@ -141,6 +141,8 @@ Tout est visible aussi dans Forgejo : chaque agent y a son compte, les tickets y
 
 ### L'équipe
 
+Le déroulé complet, avec les échanges entre les agents et le chef d'orchestre et les livrables de chaque poste, est dans [docs/flux-de-l-equipe.md](docs/flux-de-l-equipe.md).
+
 | Équipe | Postes |
 |---|---|
 | Direction | chef de projet (orchestre chaque étape, cadre les objectifs, reprend les tickets bloqués), architecte logiciel (dossier d'architecture et prévision de déploiement) |
