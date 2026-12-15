@@ -9,7 +9,7 @@ Orchestratix fait travailler vos agents IA locaux comme les employés d'une entr
 ### Ce qu'il faut
 
 - **Ubuntu 26.04** (d'autres versions récentes d'Ubuntu peuvent marcher, sans garantie) et un compte avec `sudo` ;
-- **32 Go de mémoire vive** et une carte graphique pour le modèle par défaut (un modèle plus petit se contente de moins, voir « Le modèle ») ;
+- **de la mémoire vive et une carte graphique** à la mesure du modèle choisi (voir « Le modèle ») ;
 - **environ 50 Go libres** sur le disque (modèle, Docker, Rust, Godot) ;
 - une connexion Internet pendant l'installation.
 
@@ -171,7 +171,7 @@ Consignes en Markdown…
 
 ## Le modèle
 
-Par défaut, tous les agents utilisent **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`), un mélange d'experts : Ollama met les couches communes sur la carte graphique et les experts en mémoire vive. Il faut 32 Go de RAM et environ 28 Go libres sur le disque. Avec moins de mémoire, choisissez un modèle plus petit (par exemple `./installer.sh --modele qwen3:8b`). Le modèle réfléchit avant de répondre (`modeles.reflexion`, 0 pour répondre directement) : plus lent, plus sûr.
+Les agents utilisent le modèle Ollama de `modeles.defaut` dans les réglages (voir « Réglages »). Choisissez-le selon votre machine : un mélange d'experts de 20 à 35 milliards de paramètres demande environ 32 Go de mémoire vive et 15 à 25 Go de disque (Ollama met les couches communes sur la carte graphique et les experts en mémoire vive) ; avec moins de mémoire, prenez un modèle plus petit. Le modèle réfléchit avant de répondre (`modeles.reflexion`, 0 pour répondre directement) : plus lent, plus sûr.
 
 Pour changer de modèle : onglet « Modèles » de la page web, liste « Modèle » de la fenêtre, `orchestratix modele choisir NOM [--role ROLE]`, ou `./installer.sh --modele NOM` pour en télécharger un autre. Chaque rôle peut avoir le sien (`relecteur`, `testeur`, `chef`, `architecte`, `game-designer`, `responsable-dev`, `qualite`) ; sans choix, il prend celui du rôle dont il dépend. Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
 
