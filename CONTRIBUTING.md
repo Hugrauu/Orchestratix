@@ -60,6 +60,18 @@ Toute l'installation doit rester **100 % automatisée** dans `installer.sh`, pou
 
 Les compétences de base sont de courts fichiers Markdown dans [`skills/`](skills/), avec un en-tête (`nom`, `description`, `roles`, et facultativement `projet`, `mots`, `etapes`). Une nouvelle compétence doit rester courte et concrète : elle est ajoutée au prompt du modèle local, dont le contexte est limité.
 
+## Accord de contribution
+
+Orchestratix appartient à son auteur, Hugrauu, et il est distribué sous la licence [AGPL v3](LICENSE). Pour que l'auteur reste seul maître du projet, y compris pour en changer la licence plus tard, chaque contribution est acceptée aux conditions suivantes. En ouvrant une pull request, vous déclarez les accepter pour tout ce que vous y proposez :
+
+1. **Droits.** Vous êtes l'auteur de votre contribution, ou vous avez le droit de la proposer (votre employeur l'autorise si elle a été écrite dans le cadre de votre travail). Elle ne contient pas de code tiers sous une licence incompatible avec l'AGPL v3.
+2. **Licence accordée à l'auteur.** Vous accordez à Hugrauu, pour toute la durée des droits d'auteur et dans le monde entier, une licence gratuite, irrévocable et non exclusive pour reproduire, modifier, adapter, publier, distribuer et sous-licencier votre contribution, sous n'importe quelle licence, y compris une licence autre que l'AGPL v3 ou une licence non libre.
+3. **Brevets.** Si votre contribution est couverte par un brevet que vous détenez, vous accordez à Hugrauu et aux utilisateurs d'Orchestratix une licence gratuite et irrévocable sur ce brevet, pour l'utiliser avec Orchestratix.
+4. **Ce que vous gardez.** Vous restez auteur de votre contribution : vous pouvez la réutiliser comme vous le voulez ailleurs. Votre nom reste dans l'historique Git.
+5. **Sans garantie.** Votre contribution est fournie « en l'état », sans garantie.
+
+Si vous ne pouvez pas accepter ces conditions, ouvrez plutôt un ticket qui décrit le changement souhaité.
+
 ## Sécurité
 
 Ne publiez jamais de jeton, de mot de passe, de clé WireGuard ni d'adresse de votre réseau dans un ticket, une PR ou un commit. Pour signaler une faille, contactez le mainteneur en privé (par un avis de sécurité GitHub) plutôt que dans un ticket public.
