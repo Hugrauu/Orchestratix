@@ -49,15 +49,15 @@ C'est tout. La suite de ce document détaille l'installation, le travail au quot
 
 ## Installation en détail
 
-`installer.sh` fait toute l'installation, et peut être relancé à tout moment sans rien casser : il saute ce qui est déjà fait et garde les réglages (y compris les lignes ajoutées à la main dans `~/.config/orchestratix/env`, le modèle et le dépôt courant choisis depuis).
+`installer.sh` fait toute l'installation, et peut être relancé à tout moment sans rien casser : il saute ce qui est déjà fait et garde les réglages (`~/.config/orchestratix/config.toml`, les lignes ajoutées à la main dans `~/.config/orchestratix/env` et le dépôt courant).
 
 1. **Paquets** : outils de compilation, git, Docker et `docker compose` (vous êtes ajouté au groupe `docker`), bibliothèques OpenGL pour la fenêtre.
 2. **Orchestratix** : Rust (rustup) si besoin, puis compilation et installation dans `~/.local/bin` de la commande `orchestratix`, du service `orchestratixd` et de la fenêtre `orchestratix-bureau`, avec son entrée « Orchestratix » dans le menu des applications.
-3. **Godot 4.7.2** (version officielle, la même que la CI des agents) avec la commande `godot` : pour le banc d'essai des modèles et pour lancer le jeu.
-4. **Ollama** : installé ou mis à jour (0.30 au moins), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement du modèle des agents (environ 24 Go).
-5. **Forgejo** : la forge (version 15 LTS) et son exécuteur de CI, dans Docker, sur http://127.0.0.1:3000 seulement ; votre compte administrateur et un compte par agent, chacun avec son jeton ; un dépôt de jeu privé (projet Godot 4 vide et tests GUT en CI) prêt pour l'équipe.
-6. **Recherche web** : SearXNG, un métamoteur, dans Docker sur http://127.0.0.1:8888 seulement, pour que les agents se documentent (voir « Recherche web des agents »).
-7. **Réglages** : `~/.config/orchestratix/env` (adresses, jetons, modèle, dépôt courant), chargé par `~/.bashrc` et lu par la fenêtre et le service.
+3. **Godot** (version officielle, `godot.version` des réglages, la même que la CI des agents) avec la commande `godot` : pour le banc d'essai des modèles et pour lancer le jeu.
+4. **Ollama** : installé ou mis à jour (0.30 au moins), réglé pour ne garder qu'un modèle en mémoire, puis téléchargement du modèle des agents (`modeles.defaut` des réglages, souvent 15 à 25 Go).
+5. **Forgejo** : la forge (version 15 LTS) et son exécuteur de CI, dans Docker, sur la machine seulement (http://127.0.0.1:3000 par défaut, `forgejo.url`) ; votre compte administrateur et un compte par agent, chacun avec son jeton ; un dépôt de jeu privé (projet Godot 4 vide et tests GUT en CI) prêt pour l'équipe.
+6. **Recherche web** : SearXNG, un métamoteur, dans Docker, sur la machine seulement (http://127.0.0.1:8888 par défaut, `recherche_web.url`), pour que les agents se documentent (voir « Recherche web des agents »).
+7. **Réglages** : `~/.config/orchestratix/config.toml` (modèles, adresses, versions, limites : voir « Réglages » plus bas) et `~/.config/orchestratix/env` (jetons et dépôt courant, lisible par vous seul), chargé par `~/.bashrc` et lu par la fenêtre et le service.
 8. **Service** : `orchestratixd`, service systemd de l'utilisateur, démarré avec la machine même sans session ouverte ; il sert la page web de pilotage.
 9. **VPN du téléphone** (facultatif, avec `--hote`, retenu pour les fois suivantes) : WireGuard entre le PC et le téléphone, et deux QR codes à scanner.
 
@@ -107,7 +107,7 @@ orchestratix outils --poste tous --activer recherche_web
 orchestratix outils --essai "casse-briques game design"     # recherche d'essai
 ```
 
-Les outils coupés sont dans `~/.config/orchestratix/outils-desactives.txt`, relu à chaque appel : une équipe lancée suit le changement. `ORCHESTRATIX_RECHERCHE_WEB=non` coupe tout.
+Les outils coupés sont dans `~/.config/orchestratix/outils-desactives.txt`, relu à chaque appel : une équipe lancée suit le changement. `orchestratix config modifier recherche_web.active non` coupe tout.
 
 ## Au quotidien
 
@@ -169,9 +169,31 @@ Consignes en Markdown…
 
 ## Le modèle
 
-Par défaut, tous les agents utilisent **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`), un mélange d'experts : Ollama met les couches communes sur la carte graphique et les experts en mémoire vive. Il faut 32 Go de RAM et environ 28 Go libres sur le disque. Avec moins de mémoire, choisissez un modèle plus petit (par exemple `./installer.sh --modele qwen3:8b`). Le modèle réfléchit avant de répondre (`ORCHESTRATIX_REFLEXION`, 0 pour répondre directement) : plus lent, plus sûr.
+Par défaut, tous les agents utilisent **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`), un mélange d'experts : Ollama met les couches communes sur la carte graphique et les experts en mémoire vive. Il faut 32 Go de RAM et environ 28 Go libres sur le disque. Avec moins de mémoire, choisissez un modèle plus petit (par exemple `./installer.sh --modele qwen3:8b`). Le modèle réfléchit avant de répondre (`modeles.reflexion`, 0 pour répondre directement) : plus lent, plus sûr.
 
-Pour changer de modèle : `./installer.sh --modele NOM`, ou `ORCHESTRATIX_MODELE` dans `~/.config/orchestratix/env` ; `ORCHESTRATIX_MODELE_RELECTEUR`, `_TESTEUR`, `_CHEF`, `_ARCHITECTE`, `_GAME_DESIGNER`, `_RESPONSABLE_DEV` et `_QUALITE` changent celui d'un seul rôle. Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
+Pour changer de modèle : onglet « Modèles » de la page web, liste « Modèle » de la fenêtre, `orchestratix modele choisir NOM [--role ROLE]`, ou `./installer.sh --modele NOM` pour en télécharger un autre. Chaque rôle peut avoir le sien (`relecteur`, `testeur`, `chef`, `architecte`, `game-designer`, `responsable-dev`, `qualite`) ; sans choix, il prend celui du rôle dont il dépend. Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
+
+## Réglages
+
+Tout ce qui peut changer d'une machine à l'autre est dans `~/.config/orchestratix/config.toml`, créé par `installer.sh` à partir de [`crates/orchestratix-config/config.toml`](crates/orchestratix-config/config.toml), qui explique chaque clé. Une clé absente prend sa valeur par défaut. `ORCHESTRATIX_CONFIG=/autre/fichier.toml` en désigne un autre.
+
+| Section | Contenu |
+|---|---|
+| `[modeles]` | modèle par défaut, modèle de chaque rôle, réflexion, fenêtre de contexte |
+| `[ollama]`, `[forgejo]` | adresses d'Ollama et de Forgejo |
+| `[recherche_web]` | recherche web des agents (active ou non) et adresse du SearXNG |
+| `[page_web]` | adresse d'écoute de la page web (`non` : pas de page) |
+| `[godot]` | versions de Godot et de GUT (installation et CI des nouveaux projets) |
+| `[ci]` | attentes de la CI et durée maximale des tests |
+| `[equipe]` | actions au plus par ticket et par séance, échecs de suite avant l'arrêt |
+
+```sh
+orchestratix config                                   # valeurs en vigueur et écarts au défaut
+orchestratix config modifier modeles.reflexion 0
+orchestratix config remettre modeles.reflexion
+```
+
+La page web les montre dans l'onglet « Réglages ». Les jetons (secrets) restent dans `~/.config/orchestratix/env`. Une option de la ligne de commande (`--modele`, `--ollama`, `--forgejo`, `--reflexion`…) l'emporte, pour cette commande seulement.
 
 ## Où sont les données
 

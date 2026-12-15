@@ -9,7 +9,7 @@ use std::sync::Arc;
 use orchestratix_core::{Role, ToolSpec, edit_disabled, parse_disabled};
 use orchestratix_web::Tool;
 
-pub use orchestratix_web::{DEFAULT_SEARXNG_URL, Outcome, Tool as WebTool, WebClient};
+pub use orchestratix_web::{Outcome, Tool as WebTool, WebClient};
 
 /// Fichier du dossier de réglages qui coupe des outils : une ligne
 /// « poste outil » (« tous outil » pour tous les postes).

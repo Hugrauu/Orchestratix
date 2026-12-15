@@ -20,9 +20,6 @@ use serde::Deserialize;
 
 pub use text::html_to_text;
 
-/// Adresse par défaut du SearXNG local (deploy/searxng/compose.yml).
-pub const DEFAULT_SEARXNG_URL: &str = "http://127.0.0.1:8888";
-
 /// Erreur d'un outil web, rendue au modèle sous forme de texte.
 #[derive(Debug, thiserror::Error)]
 pub enum WebError {

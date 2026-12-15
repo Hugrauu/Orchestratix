@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Commandes proposées à côté du champ, avec ce qu'elles font.
-pub const COMMANDS: [(&str, &str); 21] = [
+pub const COMMANDS: [(&str, &str); 22] = [
     ("travailler ", "Développeur sur un ticket"),
     ("relire ", "Relecteur sur la PR d'un ticket"),
     ("tester ", "Testeur dev : tests d'abord ou verdict de la CI"),
@@ -37,6 +37,7 @@ pub const COMMANDS: [(&str, &str); 21] = [
         "modele choisir ",
         "Modèle des agents (--role pour un seul rôle)",
     ),
+    ("config", "Réglages : modèles, adresses, versions, limites"),
 ];
 
 /// Découpe une ligne de commande en mots, comme un terminal : les
@@ -135,9 +136,8 @@ impl Launcher {
         }
         cmd.args(words);
         for (key, value) in &self.settings {
-            // Le dépôt et les modèles sont ceux du fichier : `depot choisir`
-            // et `modele choisir` les y écrivent. Une valeur vide efface
-            // celle de l'environnement (modèle d'un rôle remis par défaut).
+            // Le dépôt est celui du fichier : `depot choisir` l'y écrit.
+            // Une valeur vide efface celle de l'environnement.
             if file_wins(key) {
                 if value.is_empty() {
                     cmd.env_remove(key);
@@ -164,14 +164,8 @@ impl Launcher {
         self.setting(REPOSITORY_KEY)
     }
 
-    /// Modèle principal choisi (celui du développeur et, sauf réglage
-    /// propre, des autres rôles).
-    pub fn current_model(&self) -> Option<String> {
-        self.setting(MODEL_KEY)
-    }
-
     /// Valeur d'un réglage telle que la verront les commandes lancées :
-    /// celle du fichier pour le dépôt et les modèles, sinon celle de
+    /// celle du fichier pour le dépôt, sinon celle de
     /// l'environnement d'abord. Vide = absente.
     pub fn setting(&self, key: &str) -> Option<String> {
         let file = || {
@@ -334,82 +328,10 @@ pub fn interrupt(pid: u32) -> Result<(), String> {
 /// Variable du dépôt courant.
 pub const REPOSITORY_KEY: &str = "ORCHESTRATIX_DEPOT";
 
-/// Variable du modèle principal.
-pub const MODEL_KEY: &str = "ORCHESTRATIX_MODELE";
-
-/// Rôles dont le modèle peut être choisi à part : (nom donné à
-/// `modele choisir --role`, libellé, variable, rôle dont il hérite sinon).
-pub const ROLE_MODELS: [(&str, &str, &str, &str); 8] = [
-    ("developpeur", "Développeur", MODEL_KEY, ""),
-    (
-        "relecteur",
-        "Relecteur",
-        "ORCHESTRATIX_MODELE_RELECTEUR",
-        "developpeur",
-    ),
-    (
-        "testeur",
-        "Testeur (et équipe test)",
-        "ORCHESTRATIX_MODELE_TESTEUR",
-        "developpeur",
-    ),
-    (
-        "chef",
-        "Chef de projet",
-        "ORCHESTRATIX_MODELE_CHEF",
-        "developpeur",
-    ),
-    (
-        "architecte",
-        "Architecte logiciel",
-        "ORCHESTRATIX_MODELE_ARCHITECTE",
-        "chef",
-    ),
-    (
-        "game-designer",
-        "Game designer",
-        "ORCHESTRATIX_MODELE_GAME_DESIGNER",
-        "chef",
-    ),
-    (
-        "responsable-dev",
-        "Responsable dev",
-        "ORCHESTRATIX_MODELE_RESPONSABLE_DEV",
-        "chef",
-    ),
-    (
-        "qualite",
-        "Responsable qualité",
-        "ORCHESTRATIX_MODELE_QUALITE",
-        "relecteur",
-    ),
-];
-
-/// Réglages dont la valeur du fichier l'emporte sur l'environnement.
+/// Le dépôt courant est celui du fichier (`depot choisir` l'y écrit),
+/// même si un terminal ouvert avant garde l'ancien dans son environnement.
 fn file_wins(key: &str) -> bool {
-    key == REPOSITORY_KEY || ROLE_MODELS.iter().any(|(_, _, k, _)| *k == key)
-}
-
-impl Launcher {
-    /// Modèle de chaque rôle tel que l'équipe le prendra à son prochain
-    /// lancement : (libellé, modèle, réglé exprès pour ce rôle).
-    pub fn role_models(&self) -> Vec<(&'static str, String, bool)> {
-        let mut resolved: Vec<(&str, String)> = Vec::new();
-        let mut out = Vec::new();
-        for (name, label, key, parent) in ROLE_MODELS {
-            let own = self.setting(key);
-            let model = own.clone().unwrap_or_else(|| {
-                resolved
-                    .iter()
-                    .find(|(n, _)| *n == parent)
-                    .map(|(_, m)| m.clone())
-                    .unwrap_or_else(|| orchestratix_core::DEFAULT_MODEL.to_string())
-            });
-            resolved.push((name, model.clone()));
-            out.push((label, model, own.is_some() && key != MODEL_KEY));
-        }
-        out
-    }
+    key == REPOSITORY_KEY
 }
 
 /// Réglages du fichier d'environnement, s'il existe.
@@ -421,19 +343,17 @@ pub fn load_settings() -> Vec<(String, String)> {
 }
 
 /// Fichier d'environnement écrit par `installer.sh`
-/// (`~/.config/orchestratix/env`). Lancée depuis le menu d'Ubuntu, la
-/// fenêtre ne passe pas par `~/.bashrc` : elle le lit elle-même.
+/// (`~/.config/orchestratix/env`) : les jetons et le dépôt courant. Lancée
+/// depuis le menu d'Ubuntu, la fenêtre ne passe pas par `~/.bashrc` : elle
+/// le lit elle-même. Le reste des réglages est dans `config.toml`
+/// (`orchestratix_config`).
 pub fn settings_file() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(config.join("orchestratix").join("env"))
+    orchestratix_config::config_dir().map(|d| d.join("env"))
 }
 
 /// Dossier des compétences personnelles (`~/.config/orchestratix/skills`).
 pub fn skills_dir() -> Option<PathBuf> {
-    settings_file().map(|f| f.with_file_name("skills"))
+    orchestratix_config::config_dir().map(|d| d.join("skills"))
 }
 
 /// Lit les lignes `export NOM=valeur` (ou `NOM=valeur`) d'un fichier

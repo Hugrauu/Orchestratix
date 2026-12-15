@@ -16,9 +16,10 @@
 # Changer de machine : deploy/sauvegarde/sauvegarder.sh sur l'ancienne,
 # puis ./installer.sh --restaurer ARCHIVE sur la nouvelle.
 #
-# Relancer le script ne perd aucun réglage : les lignes ajoutées à la main
-# dans ~/.config/orchestratix/env sont gardées, ainsi que le modèle et le
-# dépôt courant choisis depuis.
+# Relancer le script ne perd aucun réglage : ~/.config/orchestratix/config.toml
+# (modèles, adresses, versions de Godot et GUT, limites) est créé une fois
+# puis gardé ; dans ~/.config/orchestratix/env (jetons), les lignes ajoutées
+# à la main sont gardées, ainsi que le dépôt courant.
 
 # Lancé avec « sh installer.sh » (dash sous Ubuntu) : on se relance sous bash.
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -29,12 +30,14 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/orchestratix
 ENV_FILE=$CONFIG_DIR/env
+# Réglages (modèles, adresses, versions) : le fichier de l'utilisateur, ou
+# celui par défaut livré avec les sources (« orchestratix config »).
+CONFIG_FILE=${ORCHESTRATIX_CONFIG:-$CONFIG_DIR/config.toml}
+CONFIG_DEFAUT=$ROOT/crates/orchestratix-config/config.toml
 PASSWORD_FILE=$CONFIG_DIR/forgejo-mots-de-passe
-FORGEJO_URL=http://127.0.0.1:3000
 COMPOSE_FILE=$ROOT/deploy/forgejo/compose.yml
 RUNNER_DIR=$ROOT/deploy/forgejo/runner
 SEARXNG_COMPOSE=$ROOT/deploy/searxng/compose.yml
-SEARXNG_URL=http://127.0.0.1:8888
 SEARXNG_SECRET_FILE=$CONFIG_DIR/searxng-secret
 BIN_DIR=$HOME/.local/bin
 ORCH=$BIN_DIR/orchestratix
@@ -46,9 +49,9 @@ AGENTS=(developpeur:DEVELOPPEUR relecteur:RELECTEUR testeur:TESTEUR integrateur:
     chef-de-projet:CHEF game-designer:GAME_DESIGNER architecte:ARCHITECTE
     responsable-dev:RESPONSABLE_DEV menage:MENAGE)
 DEPOT=jeu
-# Qwen3.6 35B-A3B (mélange d'experts, ~24 Go) : Ollama met les couches
-# communes sur la carte et les experts en mémoire vive.
-MODELE=qwen3.6:35b-a3b
+# Modèle des agents : celui de config.toml (lu après la compilation), sauf
+# --modele.
+MODELE=""
 # Ollama place les experts en mémoire vive depuis la 0.30.
 OLLAMA_MINI=0.30.0
 AVEC_OLLAMA=1
@@ -60,8 +63,7 @@ AVEC_GODOT=1
 # fait (oui à la première installation).
 AVEC_RECHERCHE=""
 # Godot local, pour le banc d'essai des modèles (benchmark/) et pour lancer
-# le jeu : même version que la CI des agents (tests-godot.yml).
-GODOT_VERSION=4.7.2
+# le jeu : même version que la CI des agents (godot.version de config.toml).
 GODOT_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/godot
 # Adresse publique de la box pour le VPN du téléphone (retenue ensuite).
 HOTE=""
@@ -72,6 +74,36 @@ MODELE_DONNE=0
 DEPOT_DONNE=0
 UTILISATEUR_DONNE=0
 
+# Valeur « section.cle » de config.toml, sinon du fichier par défaut.
+# (Lecture simple : une clé par ligne, comme dans le fichier livré.)
+config_lire() {
+    local section=${1%%.*} cle=${1#*.} fichier valeur
+    for fichier in "$CONFIG_FILE" "$CONFIG_DEFAUT"; do
+        [ -f "$fichier" ] || continue
+        if valeur=$(awk -v s="[$section]" -v k="$cle" '
+            /^[[:space:]]*\[/ { dans = ($1 == s); next }
+            dans && $1 == k && $2 == "=" {
+                sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]+#.*$/, "")
+                gsub(/^"|"$/, ""); print; trouve = 1; exit
+            }
+            END { exit !trouve }' "$fichier"); then
+            printf '%s\n' "$valeur"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Port d'une adresse http://hote:port/…
+port_de() {
+    local reste=${1#*://}
+    reste=${reste%%/*}
+    case "$reste" in
+        *:*) printf '%s\n' "${reste##*:}" ;;
+        *) printf '80\n' ;;
+    esac
+}
+
 aide() {
     cat <<EOF
 Usage : ./installer.sh [options]
@@ -79,13 +111,13 @@ Usage : ./installer.sh [options]
   --utilisateur NOM   compte Forgejo administrateur (défaut : $UTILISATEUR)
   --depot NOM         dépôt de jeu à créer pour les agents (défaut : $DEPOT)
   --modele NOM        modèle Ollama à télécharger et à donner aux agents (sans
-                      cette option : celui déjà choisi ; $MODELE n'est téléchargé
+                      cette option : celui de config.toml ; il n'est téléchargé
                       que si aucun modèle n'est installé)
   --sans-ollama       ne pas installer ni configurer Ollama
   --sans-modele       ne pas télécharger le modèle
   --sans-forgejo      ne pas déployer Forgejo ni l'exécuteur de CI
   --sans-interface    ne pas installer la fenêtre orchestratix-bureau
-  --sans-godot        ne pas installer Godot $GODOT_VERSION dans ~/.local/bin/godot
+  --sans-godot        ne pas installer Godot $(config_lire godot.version) dans ~/.local/bin/godot
   --sans-recherche-web couper la recherche web des agents (SearXNG) ; retenu
                       jusqu'à --recherche-web
   --recherche-web     rouvrir la recherche web des agents
@@ -208,20 +240,19 @@ chmod 700 "$CONFIG_DIR"
 mkdir -p "$CONFIG_DIR/skills"
 JETON=""
 WEB_JETON=""
-WEB_ADRESSE=127.0.0.1:7878
 DEPOT_COMPLET=""
 declare -A JETONS=()
+# Première installation : ni config.toml, ni ancien réglage de la recherche
+# web dans le fichier env (d'avant config.toml).
+PREMIERE_INSTALLATION=1
+[ ! -f "$CONFIG_FILE" ] || PREMIERE_INSTALLATION=0
 if [ -f "$ENV_FILE" ]; then
     . "$ENV_FILE"
     JETON=${ORCHESTRATIX_FORGEJO_TOKEN:-}
     WEB_JETON=${ORCHESTRATIX_WEB_JETON:-}
-    WEB_ADRESSE=${ORCHESTRATIX_WEB_ADRESSE:-$WEB_ADRESSE}
-    [ "$MODELE_DONNE" = 1 ] || MODELE=${ORCHESTRATIX_MODELE:-$MODELE}
     [ "$DEPOT_DONNE" = 1 ] || DEPOT_COMPLET=${ORCHESTRATIX_DEPOT:-}
     [ -n "$HOTE" ] || HOTE=${ORCHESTRATIX_VPN_HOTE:-}
-    if [ -z "$AVEC_RECHERCHE" ] && [ "${ORCHESTRATIX_RECHERCHE_WEB:-}" = non ]; then
-        AVEC_RECHERCHE=0
-    fi
+    [ -z "${ORCHESTRATIX_RECHERCHE_WEB+x}" ] || PREMIERE_INSTALLATION=0
     for agent in "${AGENTS[@]}"; do
         variable=ORCHESTRATIX_FORGEJO_TOKEN_${agent#*:}
         JETONS[${agent#*:}]=${!variable:-}
@@ -272,6 +303,32 @@ case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) export PATH="$BIN_DIR:$PATH" ;;
 esac
+
+# ---------------------------------------------------------------- Réglages
+etape "Réglages"
+# Créé une seule fois (en reprenant les réglages de l'ancien fichier env),
+# puis gardé tel quel.
+"$ORCH" config creer | sed 's/^/    /'
+[ "$MODELE_DONNE" = 1 ] || MODELE=$(config_lire modeles.defaut)
+GODOT_VERSION=$(config_lire godot.version)
+OLLAMA_URL=$(config_lire ollama.url)
+FORGEJO_URL=$(config_lire forgejo.url)
+FORGEJO_URL=${FORGEJO_URL%/}
+SEARXNG_URL=$(config_lire recherche_web.url)
+SEARXNG_URL=${SEARXNG_URL%/}
+WEB_ADRESSE=$(config_lire page_web.adresse)
+# Ports de Forgejo et de SearXNG dans Docker (deploy/*/compose.yml).
+FORGEJO_PORT=$(port_de "$FORGEJO_URL")
+SEARXNG_PORT=$(port_de "$SEARXNG_URL")
+export FORGEJO_PORT SEARXNG_PORT
+if [ -z "$AVEC_RECHERCHE" ]; then
+    if [ "$PREMIERE_INSTALLATION" = 1 ] || [ "$(config_lire recherche_web.active)" = true ]; then
+        AVEC_RECHERCHE=1
+    else
+        AVEC_RECHERCHE=0
+    fi
+fi
+info "$CONFIG_FILE (orchestratix config pour tout voir)"
 
 # ---------------------------------------------------------------- Godot
 if [ "$AVEC_GODOT" = 1 ]; then
@@ -325,8 +382,8 @@ if [ "$AVEC_OLLAMA" = 1 ]; then
         sudo systemctl restart ollama
         info "Réglage : un seul modèle chargé à la fois."
     fi
-    attendre http://127.0.0.1:11434/api/version 60 || echec "Ollama ne répond pas (journalctl -u ollama)."
-    info "Ollama $(curl -fsS http://127.0.0.1:11434/api/version | champ version)"
+    attendre "$OLLAMA_URL/api/version" 60 || echec "Ollama ne répond pas sur $OLLAMA_URL (journalctl -u ollama)."
+    info "Ollama $(curl -fsS "$OLLAMA_URL/api/version" | champ version)"
     if [ "$AVEC_MODELE" = 1 ]; then
         installes=$(ollama list | awk 'NR > 1 {print $1}')
         if printf '%s\n' "$installes" | grep -x "$MODELE" >/dev/null; then
@@ -343,13 +400,13 @@ if [ "$AVEC_OLLAMA" = 1 ]; then
             [ -d "$dossier" ] || dossier=$HOME
             libre=$(df -Pk "$dossier" | awk 'NR == 2 {print int($4 / 1048576)}')
             info "Espace libre pour les modèles : $libre Go."
-            [ "$libre" -ge 28 ] || attention "il faut environ 28 Go libres pour $MODELE (24 Go plus une marge) ; libérez de la place (ollama list, ollama rm …) si le téléchargement échoue."
-            info "Téléchargement de $MODELE (environ 24 Go)…"
+            [ "$libre" -ge 28 ] || attention "un modèle de 20 à 35 milliards de paramètres pèse 15 à 25 Go ; libérez de la place (ollama list, ollama rm …) si le téléchargement de $MODELE échoue."
+            info "Téléchargement de $MODELE…"
             ollama pull "$MODELE"
         fi
         memoire=$(awk '/^MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
-        [ "$memoire" -ge 28 ] || [ "$MODELE" != qwen3.6:35b-a3b ] \
-            || attention "$MODELE garde ses experts en mémoire vive : prévoir 32 Go (ici $memoire Go)."
+        [ "$memoire" -ge 28 ] \
+            || attention "les gros modèles (mélanges d'experts) gardent leurs experts en mémoire vive : prévoir 32 Go (ici $memoire Go)."
         autres=$(ollama list | awk 'NR > 1 {print $1}' | grep -vx "$MODELE" || true)
         if [ -n "$autres" ]; then
             info "Modèle des agents : $MODELE. Autres modèles installés (au choix dans l'onglet « Modèles » ; ollama rm NOM pour en supprimer un) :"
@@ -440,7 +497,8 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
             \"default_branch\": \"main\", \"description\": \"Projet de l'équipe d'agents Orchestratix\"}")
         [ "$code" = 201 ] || echec "création du dépôt : $code $(cat "$REPONSE")"
         # Projet Godot 4 minimal : le développeur et le testeur s'y repèrent.
-        projet=$(printf '; Projet Godot créé par Orchestratix.\nconfig_version=5\n\n[application]\n\nconfig/name="%s"\nconfig/features=PackedStringArray("4.7")\n' "$DEPOT" | base64 -w0)
+        projet=$(printf '; Projet Godot créé par Orchestratix.\nconfig_version=5\n\n[application]\n\nconfig/name="%s"\nconfig/features=PackedStringArray("%s")\n' \
+            "$DEPOT" "$(printf '%s' "$GODOT_VERSION" | cut -d. -f1-2)" | base64 -w0)
         code=$(api POST "/repos/$DEPOT_COMPLET/contents/project.godot" \
             "{\"content\": \"$projet\", \"branch\": \"main\", \"message\": \"Projet Godot 4 vide\"}")
         [ "$code" = 201 ] || echec "ajout de project.godot : $code $(cat "$REPONSE")"
@@ -489,7 +547,7 @@ server:
       uuid: $uuid
       token: $secret
 container:
-  # Les conteneurs des tests joignent Forgejo sur 127.0.0.1:3000.
+  # Les conteneurs des tests joignent Forgejo à la même adresse ($FORGEJO_URL).
   network: host
   # Ne pas donner le Docker de la machine aux tests.
   docker_host: "-"
@@ -509,7 +567,6 @@ fi
 # ---------------------------------------------------------------- Recherche web
 # Les agents se documentent sur le web (lecture seule) par un SearXNG
 # local : seules leurs requêtes sortent, et c'est noté dans le ticket.
-[ -n "$AVEC_RECHERCHE" ] || AVEC_RECHERCHE=1
 RECHERCHE_WEB=non
 if [ "$AVEC_RECHERCHE" = 1 ]; then
     etape "Recherche web (SearXNG)"
@@ -538,39 +595,41 @@ else
 fi
 
 # ---------------------------------------------------------------- Environnement
-etape "Variables d'environnement"
+etape "Réglages et jetons"
+# Ce que l'installation a décidé va dans config.toml ; le reste du fichier
+# (modèles par rôle, réflexion, limites…) n'est pas touché.
+"$ORCH" config modifier modeles.defaut "$MODELE" >/dev/null
+if [ "$AVEC_RECHERCHE" = 1 ]; then
+    "$ORCH" config modifier recherche_web.active oui >/dev/null
+else
+    "$ORCH" config modifier recherche_web.active non >/dev/null
+fi
+info "$CONFIG_FILE : modèle $MODELE, recherche web $([ "$AVEC_RECHERCHE" = 1 ] && echo active || echo coupée)."
 if [ -z "$WEB_JETON" ]; then
     WEB_JETON=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 fi
 [ -n "$DEPOT_COMPLET" ] || DEPOT_COMPLET=$UTILISATEUR/$DEPOT
-# Les réglages ajoutés à la main (modèle d'un rôle, journal…) sont gardés.
-GERES='^export ORCHESTRATIX_(OLLAMA_URL|FORGEJO_URL|FORGEJO_TOKEN(_[A-Z_]+)?|MODELE|REFLEXION|DEPOT|WEB_ADRESSE|WEB_JETON|SOURCES|VPN_HOTE|RECHERCHE_WEB)='
+# Les réglages ajoutés à la main (journal…) sont gardés. Les anciens
+# réglages passés dans config.toml (modèles, adresses, réflexion) sont
+# retirés : « orchestratix config creer » les y a repris.
+GERES='^export ORCHESTRATIX_(OLLAMA_URL|FORGEJO_URL|FORGEJO_TOKEN(_[A-Z_]+)?|MODELE(_[A-Z_]+)?|REFLEXION|DEPOT|WEB_ADRESSE|WEB_JETON|SOURCES|VPN_HOTE|RECHERCHE_WEB)='
 AJOUTS=""
 if [ -f "$ENV_FILE" ]; then
     AJOUTS=$(grep -E '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | grep -Ev "$GERES" || true)
 fi
 umask 077
 cat >"$ENV_FILE" <<EOF
-# Réglages d'Orchestratix (écrit par installer.sh, qui garde les lignes
-# ajoutées à la main en fin de fichier).
-export ORCHESTRATIX_OLLAMA_URL=http://127.0.0.1:11434
-export ORCHESTRATIX_FORGEJO_URL=$FORGEJO_URL
+# Jetons et projet en cours d'Orchestratix (écrit par installer.sh, qui
+# garde les lignes ajoutées à la main en fin de fichier). Les autres
+# réglages sont dans $CONFIG_FILE (orchestratix config).
 export ORCHESTRATIX_FORGEJO_TOKEN=$JETON
-export ORCHESTRATIX_MODELE=$MODELE
-# Tokens de réflexion avant chaque réponse (0 : réponse directe, plus rapide).
-export ORCHESTRATIX_REFLEXION=${ORCHESTRATIX_REFLEXION:-4096}
 export ORCHESTRATIX_DEPOT=$DEPOT_COMPLET
-# Page web du service orchestratixd (deploy/acces-distant/wireguard.sh
-# la met sur l'adresse du VPN).
-export ORCHESTRATIX_WEB_ADRESSE=$WEB_ADRESSE
+# Jeton d'entrée de la page web du service orchestratixd.
 export ORCHESTRATIX_WEB_JETON=$WEB_JETON
 # Sources d'Orchestratix (bouton « Mettre à jour » de la page web).
 export ORCHESTRATIX_SOURCES=$ROOT
 # Adresse publique de la box, pour le VPN du téléphone (--hote).
 export ORCHESTRATIX_VPN_HOTE=$HOTE
-# Recherche web des agents, en lecture seule (« non » : coupée). Outils
-# coupés par poste : « orchestratix outils ».
-export ORCHESTRATIX_RECHERCHE_WEB=$RECHERCHE_WEB
 EOF
 for agent in "${AGENTS[@]}"; do
     suffixe=${agent#*:}
@@ -651,8 +710,9 @@ cat <<EOF
     Dépôt        $FORGEJO_URL/$DEPOT_COMPLET
     Commande     $ORCH
     Interface    menu des applications › Orchestratix (ou orchestratix-bureau)
-    Page web     http://${ORCHESTRATIX_WEB_ADRESSE:-$WEB_ADRESSE}
+    Page web     http://$(config_lire page_web.adresse)
     Recherche    $RECHERCHE_WEB  (recherche web des agents : orchestratix outils)
+    Réglages     $CONFIG_FILE  (orchestratix config)
     Sauvegarde   deploy/sauvegarde/sauvegarder.sh  (avant un changement de machine)
 
     Ouvrez un nouveau terminal, puis par exemple :

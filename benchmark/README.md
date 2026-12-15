@@ -31,7 +31,7 @@ La **qualité** est la moyenne des épreuves passées, sans la vitesse. Le table
 
 Une variante est un nom de modèle Ollama, suivi si besoin de `@réglage=valeur,…` :
 
-- `reflexion=N` : tokens de réflexion (0 pour une réponse directe ; par défaut `ORCHESTRATIX_REFLEXION` ou 4096) ;
+- `reflexion=N` : tokens de réflexion (0 pour une réponse directe ; par défaut `modeles.reflexion` de `~/.config/orchestratix/config.toml`) ;
 - `ctx=N` : fenêtre de contexte de base, 16 384 par défaut ;
 - toute autre option d'Ollama est passée telle quelle, par exemple `draft_num_predict=0` ou `num_batch=1024`.
 

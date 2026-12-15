@@ -14,9 +14,6 @@ use orchestratix_core::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Adresse par défaut du serveur Ollama.
-pub const DEFAULT_URL: &str = "http://127.0.0.1:11434";
-
 /// Erreur renvoyée par l'adaptateur.
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
@@ -111,7 +108,7 @@ pub struct OllamaClient {
 }
 
 impl OllamaClient {
-    /// Client vers `base_url` (par exemple [`DEFAULT_URL`]).
+    /// Client vers `base_url`.
     ///
     /// Un modèle reste chargé 10 minutes après son dernier appel, sauf si le
     /// planificateur le décharge avant.

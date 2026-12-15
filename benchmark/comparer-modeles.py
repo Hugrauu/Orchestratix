@@ -787,7 +787,28 @@ def tableau(resultats: list[dict]) -> str:
     return "\n".join(lignes)
 
 
+def lire_config() -> dict:
+    """Réglages d'Orchestratix (~/.config/orchestratix/config.toml), sinon
+    ceux par défaut livrés avec les sources."""
+    import tomllib
+
+    dossier = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    defaut = Path(__file__).resolve().parent.parent / "crates/orchestratix-config/config.toml"
+    utilisateur = Path(os.environ.get("ORCHESTRATIX_CONFIG") or dossier / "orchestratix/config.toml")
+    resultat: dict = {}
+    for f in (defaut, utilisateur):
+        try:
+            with open(f, "rb") as fh:
+                for section, valeurs in tomllib.load(fh).items():
+                    if isinstance(valeurs, dict):
+                        resultat.setdefault(section, {}).update(valeurs)
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    return resultat
+
+
 def main() -> int:
+    config = lire_config()
     p = argparse.ArgumentParser(description="Compare des modèles Ollama sur des épreuves proches d'Orchestratix.")
     p.add_argument(
         "modeles",
@@ -799,11 +820,15 @@ def main() -> int:
     p.add_argument(
         "--reflexion",
         type=int,
-        default=int(os.environ.get("ORCHESTRATIX_REFLEXION", "4096")),
-        help="tokens de réflexion, comme Orchestratix (défaut : ORCHESTRATIX_REFLEXION ou 4096)",
+        default=int(config.get("modeles", {}).get("reflexion", 4096)),
+        help="tokens de réflexion, comme Orchestratix (défaut : modeles.reflexion de config.toml, %(default)s)",
     )
     p.add_argument("--garder", action="store_true", help="ne pas supprimer les modèles téléchargés pour le banc")
-    p.add_argument("--ollama", default=os.environ.get("ORCHESTRATIX_OLLAMA_URL", "http://127.0.0.1:11434"))
+    p.add_argument(
+        "--ollama",
+        default=config.get("ollama", {}).get("url", "http://127.0.0.1:11434"),
+        help="adresse d'Ollama (défaut : ollama.url de config.toml, %(default)s)",
+    )
     p.add_argument(
         "--sortie",
         type=Path,

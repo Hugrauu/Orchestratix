@@ -19,6 +19,7 @@ use orchestratix_agents::web::{
 use orchestratix_agents::{
     DeveloperConfig, ManagerConfig, Resolution, ReviewerConfig, TestVerdict, TesterConfig, Verdict,
 };
+use orchestratix_config::Config as Settings;
 use orchestratix_core::{
     ChatMessage, ChatRequest, Priority, Role, SkillSet, Team, Ticket, TicketId, TicketStatus,
 };
@@ -35,25 +36,16 @@ use orchestratix_store::{NewTicket, Store};
     about
 )]
 struct Cli {
-    /// Adresse du serveur Ollama.
-    #[arg(
-        long,
-        global = true,
-        env = "ORCHESTRATIX_OLLAMA_URL",
-        default_value = orchestratix_ollama::DEFAULT_URL
-    )]
-    ollama: String,
+    /// Adresse du serveur Ollama (par défaut ollama.url de config.toml).
+    #[arg(long, global = true)]
+    ollama: Option<String>,
 
     /// Tokens de réflexion accordés au modèle avant chaque réponse
-    /// (0 : réponse directe, plus rapide mais moins sûre). Ignoré par les
-    /// modèles qui ne savent pas réfléchir.
-    #[arg(
-        long,
-        global = true,
-        env = "ORCHESTRATIX_REFLEXION",
-        default_value_t = DEFAULT_THINKING
-    )]
-    reflexion: u32,
+    /// (0 : réponse directe, plus rapide mais moins sûre ; par défaut
+    /// modeles.reflexion de config.toml). Ignoré par les modèles qui ne
+    /// savent pas réfléchir.
+    #[arg(long, global = true)]
+    reflexion: Option<u32>,
 
     /// Fichier de la base de données
     /// (par défaut ~/.local/share/orchestratix/orchestratix.db).
@@ -110,12 +102,19 @@ enum Command {
         /// Fait une recherche d'essai, comme un agent (vérifie SearXNG).
         #[arg(long, conflicts_with_all = ["activer", "desactiver"])]
         essai: Option<String>,
-        /// Adresse du SearXNG local (vide ou « non » : web coupé).
-        #[arg(long, env = "ORCHESTRATIX_RECHERCHE_WEB")]
+        /// Adresse du SearXNG local, à la place de celle de config.toml
+        /// (« non » : web coupé).
+        #[arg(long)]
         recherche_web: Option<String>,
     },
     /// Liste les modèles installés dans Ollama et ceux chargés en mémoire.
     Modeles,
+    /// Réglages de ~/.config/orchestratix/config.toml (modèles, adresses,
+    /// versions, limites). Sans sous-commande : les valeurs en vigueur.
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCommand>,
+    },
     /// Pose une question à un modèle, en passant par la file d'attente GPU.
     Demander {
         /// Modèle à utiliser (par exemple qwen3.6:35b-a3b).
@@ -381,7 +380,7 @@ enum ModelCommand {
     /// Liste les modèles installés dans Ollama, un nom par ligne.
     Liste,
     /// Choisit le modèle des agents : il est écrit dans
-    /// ~/.config/orchestratix/env (ORCHESTRATIX_MODELE, ou celui du rôle).
+    /// ~/.config/orchestratix/config.toml (section [modeles]).
     Choisir {
         /// Modèle installé dans Ollama (voir `orchestratix modeles`).
         #[arg(required_unless_present = "defaut")]
@@ -394,6 +393,30 @@ enum ModelCommand {
         /// Remet le rôle donné par --role sur le modèle dont il hérite.
         #[arg(long, requires = "role", conflicts_with = "nom")]
         defaut: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Change une valeur (exemple : config modifier modeles.reflexion 0).
+    Modifier {
+        /// Clé, sous la forme section.cle (voir `orchestratix config`).
+        cle: String,
+        /// Nouvelle valeur (vide : "").
+        valeur: String,
+    },
+    /// Remet la valeur par défaut d'une clé.
+    Remettre {
+        /// Clé, sous la forme section.cle.
+        cle: String,
+    },
+    /// Crée le fichier s'il n'existe pas, en reprenant les anciens
+    /// réglages du fichier env (lancé par installer.sh).
+    Creer,
+    /// Affiche une seule valeur, brute (pour les scripts).
+    Lire {
+        /// Clé, sous la forme section.cle.
+        cle: String,
     },
 }
 
@@ -556,41 +579,16 @@ impl From<Priorite> for Priority {
 
 #[derive(Debug, clap::Args)]
 struct TeamArgs {
-    /// Modèle du développeur.
-    #[arg(
-        short,
-        long,
-        env = "ORCHESTRATIX_MODELE",
-        default_value = orchestratix_core::DEFAULT_MODEL
-    )]
-    modele: String,
-    /// Modèle du relecteur (par défaut celui du développeur).
-    #[arg(long, env = "ORCHESTRATIX_MODELE_RELECTEUR")]
-    modele_relecteur: Option<String>,
-    /// Modèle du testeur (par défaut celui du développeur).
-    #[arg(long, env = "ORCHESTRATIX_MODELE_TESTEUR")]
-    modele_testeur: Option<String>,
-    /// Modèle du chef de projet (par défaut celui du développeur).
-    #[arg(long, env = "ORCHESTRATIX_MODELE_CHEF")]
-    modele_chef: Option<String>,
-    /// Modèle de l'architecte (par défaut celui du chef de projet).
-    #[arg(long, env = "ORCHESTRATIX_MODELE_ARCHITECTE")]
-    modele_architecte: Option<String>,
-    /// Modèle du game designer (par défaut celui du chef de projet).
-    #[arg(long, env = "ORCHESTRATIX_MODELE_GAME_DESIGNER")]
-    modele_game_designer: Option<String>,
-    /// Modèle du responsable dev (par défaut celui du chef de projet).
-    #[arg(long, env = "ORCHESTRATIX_MODELE_RESPONSABLE_DEV")]
-    modele_responsable_dev: Option<String>,
-    /// Modèle du responsable qualité (par défaut celui du relecteur).
-    #[arg(long, env = "ORCHESTRATIX_MODELE_QUALITE")]
-    modele_qualite: Option<String>,
-    /// Fenêtre de contexte, en tokens.
-    #[arg(long, default_value_t = 16_384)]
-    contexte: u32,
-    /// Adresse du SearXNG local pour la recherche web des agents (lecture
-    /// seule) ; vide ou « non » : web coupé.
-    #[arg(long, env = "ORCHESTRATIX_RECHERCHE_WEB")]
+    /// Modèle à la place de modeles.defaut de config.toml, pour cette
+    /// commande seulement (les modèles choisis par rôle restent).
+    #[arg(short, long)]
+    modele: Option<String>,
+    /// Fenêtre de contexte, en tokens (par défaut modeles.contexte).
+    #[arg(long)]
+    contexte: Option<u32>,
+    /// Adresse du SearXNG local à la place de celle de config.toml
+    /// (« non » : web coupé).
+    #[arg(long)]
     recherche_web: Option<String>,
 }
 
@@ -599,10 +597,27 @@ impl TeamArgs {
         web_access(self.recherche_web.as_deref())
     }
 
+    /// Réglages, avec le modèle de --modele.
+    fn settings(&self) -> Settings {
+        let mut s = settings().clone();
+        if let Some(m) = &self.modele {
+            s.override_main_model(m);
+        }
+        s
+    }
+
+    fn model(&self, role: &str) -> String {
+        self.settings().model(role)
+    }
+
+    fn context(&self) -> u32 {
+        self.contexte.unwrap_or_else(|| settings().context_tokens())
+    }
+
     fn developer(&self) -> DeveloperConfig {
         DeveloperConfig {
-            model: self.modele.clone(),
-            context_tokens: self.contexte,
+            model: self.model("developpeur"),
+            context_tokens: self.context(),
             skills: skill_set(),
             web: self.web(),
             ..Default::default()
@@ -610,12 +625,23 @@ impl TeamArgs {
     }
 
     fn tester(&self) -> TesterConfig {
+        let s = settings();
         TesterConfig {
-            model: self
-                .modele_testeur
-                .clone()
-                .unwrap_or_else(|| self.modele.clone()),
-            context_tokens: self.contexte,
+            model: self.model("testeur"),
+            context_tokens: self.context(),
+            skills: skill_set(),
+            web: self.web(),
+            ci_start_timeout: s.ci_start_timeout(),
+            ci_timeout: s.ci_timeout(),
+            ..Default::default()
+        }
+    }
+
+    /// Réglages communs des rôles qui écrivent des documents ou décident.
+    fn planner(&self, role: &str) -> ManagerConfig {
+        ManagerConfig {
+            model: self.model(role),
+            context_tokens: self.context(),
             skills: skill_set(),
             web: self.web(),
             ..Default::default()
@@ -623,76 +649,40 @@ impl TeamArgs {
     }
 
     fn manager(&self) -> ManagerConfig {
-        ManagerConfig {
-            model: self
-                .modele_chef
-                .clone()
-                .unwrap_or_else(|| self.modele.clone()),
-            context_tokens: self.contexte,
-            skills: skill_set(),
-            web: self.web(),
-            ..Default::default()
-        }
+        self.planner("chef")
     }
 
-    /// Architecte : le modèle du chef de projet, sauf choix contraire, et de
-    /// quoi écrire un dossier complet (diagrammes compris).
+    /// Architecte : de quoi écrire un dossier complet (diagrammes compris).
     fn architect(&self) -> ManagerConfig {
-        let mut config = self.manager();
-        if let Some(m) = &self.modele_architecte {
-            config.model = m.clone();
-        }
+        let mut config = self.planner("architecte");
         config.max_answer_tokens = config.max_answer_tokens.max(8_192);
         config
     }
 
-    /// Game designer : le modèle du chef de projet, sauf choix contraire,
-    /// et de quoi écrire un document complet.
+    /// Game designer : de quoi écrire un document complet.
     fn game_designer(&self) -> ManagerConfig {
-        let mut config = self.manager();
-        if let Some(m) = &self.modele_game_designer {
-            config.model = m.clone();
-        }
+        let mut config = self.planner("game-designer");
         config.max_answer_tokens = config.max_answer_tokens.max(8_192);
         config
     }
 
     fn dev_lead(&self) -> ManagerConfig {
-        let mut config = self.manager();
-        if let Some(m) = &self.modele_responsable_dev {
-            config.model = m.clone();
-        }
-        config
+        self.planner("responsable-dev")
     }
 
-    /// Responsable qualité : le modèle du relecteur, sauf choix contraire.
     fn quality(&self) -> ManagerConfig {
-        let mut config = self.manager();
-        config.model = self
-            .modele_qualite
-            .clone()
-            .or_else(|| self.modele_relecteur.clone())
-            .unwrap_or_else(|| self.modele.clone());
-        config
+        self.planner("qualite")
     }
 
     /// Équipe de test (chef testeur et testeur) : le modèle du testeur.
     fn test_team(&self) -> ManagerConfig {
-        let mut config = self.manager();
-        config.model = self
-            .modele_testeur
-            .clone()
-            .unwrap_or_else(|| self.modele.clone());
-        config
+        self.planner("testeur")
     }
 
     fn reviewer(&self) -> ReviewerConfig {
         ReviewerConfig {
-            model: self
-                .modele_relecteur
-                .clone()
-                .unwrap_or_else(|| self.modele.clone()),
-            context_tokens: self.contexte,
+            model: self.model("relecteur"),
+            context_tokens: self.context(),
             skills: skill_set(),
             web: self.web(),
             ..Default::default()
@@ -702,9 +692,9 @@ impl TeamArgs {
 
 #[derive(Debug, clap::Args)]
 struct ForgeArgs {
-    /// Adresse de Forgejo.
-    #[arg(long, env = "ORCHESTRATIX_FORGEJO_URL", default_value = orchestratix_forgejo::DEFAULT_URL)]
-    forgejo: String,
+    /// Adresse de Forgejo (par défaut forgejo.url de config.toml).
+    #[arg(long)]
+    forgejo: Option<String>,
     /// Jeton d'accès Forgejo (Paramètres › Applications).
     #[arg(long, env = "ORCHESTRATIX_FORGEJO_TOKEN", hide_env_values = true)]
     jeton: Option<String>,
@@ -821,8 +811,14 @@ impl ForgeArgs {
         }
     }
 
+    fn url(&self) -> String {
+        self.forgejo
+            .clone()
+            .unwrap_or_else(|| settings().forgejo_url())
+    }
+
     fn client(&self) -> Result<ForgejoClient> {
-        Ok(ForgejoClient::new(&self.forgejo, self.token()?))
+        Ok(ForgejoClient::new(&self.url(), self.token()?))
     }
 
     /// Client du compte d'un agent, ou du compte principal sans jeton à part.
@@ -831,7 +827,7 @@ impl ForgeArgs {
             Some(t) if !t.is_empty() => t.to_string(),
             _ => self.token()?,
         };
-        Ok(ForgejoClient::new(&self.forgejo, token))
+        Ok(ForgejoClient::new(&self.url(), token))
     }
 
     /// Dit quels agents ont leur propre compte Forgejo, et prévient pour
@@ -892,12 +888,16 @@ Ouvrez un nouveau terminal après ./installer.sh, ou « source ~/.config/orchest
     }
 }
 
-/// Budget de réflexion par défaut : de quoi raisonner sur un ticket sans
-/// y passer la nuit.
-const DEFAULT_THINKING: u32 = 4096;
-
-/// Budget de réflexion choisi en ligne de commande.
+/// Budget de réflexion : --reflexion, sinon config.toml.
 static THINKING: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Réglages de config.toml, lus au démarrage.
+static SETTINGS: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
+
+/// Réglages lus au démarrage (valeurs par défaut avant).
+fn settings() -> &'static Settings {
+    SETTINGS.get_or_init(Settings::default)
+}
 
 /// Projet choisi par `--projet` pour lire les numéros de tickets.
 static PROJECT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -920,12 +920,35 @@ fn ticket_in(store: &Store, project: &str, number: u64) -> Result<TicketId> {
 
 /// Client Ollama avec les réglages de la ligne de commande.
 fn ollama_client(url: &str) -> OllamaClient {
-    OllamaClient::new(url).with_thinking(*THINKING.get().unwrap_or(&DEFAULT_THINKING))
+    OllamaClient::new(url).with_thinking(
+        THINKING
+            .get()
+            .copied()
+            .unwrap_or_else(|| settings().thinking()),
+    )
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let _ = THINKING.set(cli.reflexion);
+    // Fichier absent (installation mise à jour) : créé tout de suite avec les
+    // réglages de l'ancien fichier env ; `config` s'en occupe lui-même.
+    let loaded = if matches!(cli.command, Command::Config { .. }) {
+        Settings::load()
+    } else {
+        Settings::load_or_create(&orchestratix_view::command::load_settings())
+    };
+    match loaded {
+        Ok(s) => {
+            let _ = SETTINGS.set(s);
+        }
+        // `config creer` doit pouvoir tourner quel que soit l'état du fichier.
+        Err(e) if !matches!(cli.command, Command::Config { .. }) => {
+            eprintln!("erreur : {e}\nCorrigez le fichier, ou voyez « orchestratix config ».");
+            return ExitCode::FAILURE;
+        }
+        Err(_) => {}
+    }
+    let _ = THINKING.set(cli.reflexion.unwrap_or_else(|| settings().thinking()));
     let _ = PROJECT.set(cli.projet.clone());
     // Journal sur la sortie d'erreur : ce que font les agents et le modèle,
     // pour ne jamais rester devant un écran figé. ORCHESTRATIX_LOG=debug
@@ -1059,6 +1082,7 @@ fn conductor_order(cli: &Cli) -> Result<bool> {
 }
 
 fn dispatch(cli: Cli) -> Result {
+    let ollama = cli.ollama.unwrap_or_else(|| settings().ollama_url());
     match cli.command {
         Command::Postes { minimal } => {
             postes(minimal);
@@ -1087,7 +1111,8 @@ fn dispatch(cli: Cli) -> Result {
             (_, _, Some(query)) => runtime().block_on(try_search(recherche_web.as_deref(), &query)),
             _ => outils(recherche_web.as_deref(), poste.as_deref()),
         },
-        Command::Modeles => runtime().block_on(modeles(&cli.ollama)),
+        Command::Modeles => runtime().block_on(modeles(&ollama)),
+        Command::Config { action } => config_command(action),
         Command::Demander {
             modele,
             systeme,
@@ -1101,7 +1126,7 @@ fn dispatch(cli: Cli) -> Result {
             messages.push(ChatMessage::user(question));
             let mut request = ChatRequest::new(modele, messages);
             request.temperature = temperature;
-            runtime().block_on(demander(&cli.ollama, request))
+            runtime().block_on(demander(&ollama, request))
         }
         Command::Ticket(cmd) => open_store(cli.base).and_then(|mut store| ticket(&mut store, cmd)),
         Command::Exigence(cmd) => {
@@ -1140,7 +1165,7 @@ fn dispatch(cli: Cli) -> Result {
             forge,
         } => agents(
             cli.base,
-            &cli.ollama,
+            &ollama,
             &forge,
             &equipe,
             ticket,
@@ -1150,12 +1175,12 @@ fn dispatch(cli: Cli) -> Result {
             ticket,
             equipe,
             forge,
-        } => agents(cli.base, &cli.ollama, &forge, &equipe, ticket, Mode::Review),
+        } => agents(cli.base, &ollama, &forge, &equipe, ticket, Mode::Review),
         Command::Tester {
             ticket,
             equipe,
             forge,
-        } => agents(cli.base, &cli.ollama, &forge, &equipe, ticket, Mode::Test),
+        } => agents(cli.base, &ollama, &forge, &equipe, ticket, Mode::Test),
         Command::Cycle {
             ticket,
             sans_fusion,
@@ -1163,7 +1188,7 @@ fn dispatch(cli: Cli) -> Result {
             forge,
         } => agents(
             cli.base,
-            &cli.ollama,
+            &ollama,
             &forge,
             &equipe,
             ticket,
@@ -1205,7 +1230,7 @@ fn dispatch(cli: Cli) -> Result {
                             Mode::Frame
                         };
                         runtime().block_on(run_agents(
-                            &cli.ollama,
+                            &ollama,
                             &forge,
                             &equipe,
                             &mut store,
@@ -1237,7 +1262,7 @@ fn dispatch(cli: Cli) -> Result {
             ..
         } => agents(
             cli.base,
-            &cli.ollama,
+            &ollama,
             &forge,
             &equipe,
             ticket,
@@ -1250,7 +1275,7 @@ fn dispatch(cli: Cli) -> Result {
             forge,
         } => agents(
             cli.base,
-            &cli.ollama,
+            &ollama,
             &forge,
             &equipe,
             0,
@@ -1344,14 +1369,14 @@ fn dispatch(cli: Cli) -> Result {
             forge,
         }) => runtime().block_on(delete_project(cli.base.clone(), &depot, &confirmer, &forge)),
         Command::Modele(ModelCommand::Liste) => runtime().block_on(async {
-            for m in OllamaClient::new(&cli.ollama).installed_models().await? {
+            for m in OllamaClient::new(&ollama).installed_models().await? {
                 println!("{}", m.name);
             }
             Ok(())
         }),
         Command::Modele(ModelCommand::Choisir { nom, role, defaut }) => {
             runtime().block_on(choose_model(
-                &cli.ollama,
+                &ollama,
                 nom.as_deref().unwrap_or_default(),
                 role.as_deref(),
                 defaut,
@@ -1408,13 +1433,21 @@ fn postes(minimal: bool) {
     }
 }
 
-/// Recherche web des agents : le SearXNG de `url`, ou rien si l'adresse
-/// est vide ou « non ».
-fn web_access(url: Option<&str>) -> WebAccess {
-    let url = url.map(str::trim).unwrap_or_default();
-    if url.is_empty() || url.eq_ignore_ascii_case("non") {
+/// Adresse du SearXNG des agents : celle de --recherche-web (« non » :
+/// coupée), sinon celle de config.toml si la recherche y est active.
+fn search_url(flag: Option<&str>) -> Option<String> {
+    let url = match flag {
+        Some(f) => f.trim().to_string(),
+        None => settings().web_search_url()?,
+    };
+    (!url.is_empty() && !url.eq_ignore_ascii_case("non")).then_some(url)
+}
+
+/// Recherche web des agents (voir [`search_url`]), ou rien.
+fn web_access(flag: Option<&str>) -> WebAccess {
+    let Some(url) = search_url(flag) else {
         return WebAccess::default();
-    }
+    };
     let file = settings_file()
         .ok()
         .map(|f| f.with_file_name(TOOLS_DISABLED_FILE));
@@ -1443,13 +1476,13 @@ fn outils(url: Option<&str>, poste: Option<&str>) -> Result {
     };
     if !web.is_configured() {
         println!(
-            "Recherche web coupée : ORCHESTRATIX_RECHERCHE_WEB est vide (installer.sh y met l'adresse du SearXNG local)."
+            "Recherche web coupée : recherche_web.active vaut non dans config.toml (installer.sh l'active quand SearXNG répond)."
         );
         return Ok(());
     }
     println!(
         "Recherche web en lecture seule par {} :",
-        url.unwrap_or_default().trim()
+        search_url(url).unwrap_or_default()
     );
     for role in roles {
         let tools: Vec<&str> = web.tools_for(role).iter().map(|t| t.name()).collect();
@@ -1498,16 +1531,14 @@ fn toggle_tool(poste: &str, name: &str, disable: bool) -> Result {
 }
 
 /// Recherche d'essai, pour vérifier SearXNG.
-async fn try_search(url: Option<&str>, query: &str) -> Result {
-    let url = url.map(str::trim).unwrap_or_default();
-    if url.is_empty() || url.eq_ignore_ascii_case("non") {
-        return Err("recherche web coupée : ORCHESTRATIX_RECHERCHE_WEB est vide".into());
-    }
+async fn try_search(flag: Option<&str>, query: &str) -> Result {
+    let url = search_url(flag)
+        .ok_or("recherche web coupée : recherche_web.active vaut non dans config.toml")?;
     let call = orchestratix_core::ToolCall {
         name: Tool::Search.name().into(),
         arguments: serde_json::json!({ "requete": query }).to_string(),
     };
-    let outcome = WebClient::new(url).run(&call).await;
+    let outcome = WebClient::new(&url).run(&call).await;
     println!("{}\n\n{}", outcome.note, outcome.for_model);
     Ok(())
 }
@@ -1660,7 +1691,7 @@ async fn modeles(url: &str) -> Result {
     if installed.is_empty() {
         println!(
             "Aucun modèle installé. Exemple : ollama pull {}",
-            orchestratix_core::DEFAULT_MODEL
+            settings().model("developpeur")
         );
     }
     for m in &installed {
@@ -1699,10 +1730,10 @@ fn current_project() -> Option<String> {
 
 /// Modèle de chaque rôle au prochain lancement de l'équipe, réflexion.
 fn print_model_settings(installed: &[orchestratix_ollama::InstalledModel]) {
-    use orchestratix_view::command::{Launcher, load_settings};
-    let launcher = Launcher::new("orchestratix".into(), None).with_settings(load_settings());
+    let config = settings();
     println!("\nModèle par rôle (au prochain lancement de l'équipe) :");
-    for (label, model, own) in launcher.role_models() {
+    for orchestratix_config::RoleModel { role, model, own } in config.role_models() {
+        let label = role.label;
         let mut notes = Vec::new();
         if own {
             notes.push("choisi pour ce rôle");
@@ -1717,11 +1748,14 @@ fn print_model_settings(installed: &[orchestratix_ollama::InstalledModel]) {
         };
         println!("  {label:<26} {model}{notes}");
     }
-    let thinking = launcher
-        .setting("ORCHESTRATIX_REFLEXION")
-        .unwrap_or_else(|| DEFAULT_THINKING.to_string());
-    println!("Réflexion : {thinking} tokens (modèles qui savent réfléchir)");
-    println!("Changer : orchestratix modele choisir NOM [--role ROLE]");
+    println!(
+        "Réflexion : {} tokens (modèles qui savent réfléchir) ; contexte : {} tokens",
+        config.thinking(),
+        config.context_tokens()
+    );
+    println!(
+        "Changer : orchestratix modele choisir NOM [--role ROLE] ; tout : orchestratix config"
+    );
 }
 
 async fn demander(url: &str, request: ChatRequest) -> Result {
@@ -2544,11 +2578,11 @@ async fn team_session<E: orchestratix_core::Engine>(
 ) -> Result {
     use orchestratix_agents::manager::{self, Step};
     // Un ticket qui demande trop d'actions pendant une même séance est mis de
-    // côté, pour ne jamais tourner en rond.
-    const MAX_ACTIONS_PER_TICKET: usize = 16;
-    // Au-delà, une panne (Ollama, Forgejo) est plus probable qu'un ticket
-    // difficile : l'équipe s'arrête.
-    const MAX_FAILURES_IN_A_ROW: usize = 3;
+    // côté, pour ne jamais tourner en rond. Au-delà d'un certain nombre
+    // d'échecs de suite, une panne (Ollama, Forgejo) est plus probable qu'un
+    // ticket difficile : l'équipe s'arrête. Les deux sont dans config.toml.
+    let max_actions_per_ticket = settings().actions_per_ticket();
+    let max_failures_in_a_row = settings().failures_in_a_row();
     let mut failures = 0;
     let mut actions: HashMap<TicketId, usize> = HashMap::new();
     let mut skip: HashSet<TicketId> = HashSet::new();
@@ -2662,7 +2696,7 @@ async fn team_session<E: orchestratix_core::Engine>(
             }
             let n = actions.entry(id).or_default();
             *n += 1;
-            if *n > MAX_ACTIONS_PER_TICKET {
+            if *n > max_actions_per_ticket {
                 store.add_note(
                     id,
                     "Chef de projet : ticket mis de côté pour cette séance (trop d'actions)",
@@ -2778,7 +2812,7 @@ async fn team_session<E: orchestratix_core::Engine>(
                 // Une erreur sur un ticket ne doit pas arrêter l'équipe : il
                 // est mis de côté pour cette séance et l'équipe continue.
                 failures += 1;
-                if failures >= MAX_FAILURES_IN_A_ROW {
+                if failures >= max_failures_in_a_row {
                     return Err(e);
                 }
                 eprintln!(
@@ -3193,13 +3227,8 @@ async fn integrate(forge: &ForgejoClient, store: &mut Store, id: TicketId) -> Re
         "L'intégrateur vérifie le ticket {id}…",
         id = store.reference(id)
     );
-    let outcome = orchestratix_agents::integrate_ticket(
-        forge,
-        store,
-        id,
-        &orchestratix_agents::IntegratorConfig::default(),
-    )
-    .await?;
+    let outcome =
+        orchestratix_agents::integrate_ticket(forge, store, id, &integrator_config()).await?;
     use orchestratix_agents::IntegrationOutcome::*;
     Ok(match outcome {
         Merged {
@@ -3256,14 +3285,30 @@ const AGENT_ACCOUNTS: [&str; 9] = [
     "menage",
 ];
 
-/// Fichier des réglages d'Orchestratix, écrit par installer.sh.
+/// Versions de Godot et de GUT des projets (config.toml).
+fn godot_setup() -> orchestratix_agents::godot_ci::GodotSetup {
+    let s = settings();
+    orchestratix_agents::godot_ci::GodotSetup {
+        godot: s.godot_version(),
+        gut: s.gut_version(),
+        run_minutes: s.ci_run_minutes(),
+    }
+}
+
+/// Intégrateur, avec les attentes de la CI de config.toml.
+fn integrator_config() -> orchestratix_agents::IntegratorConfig {
+    let mut config = orchestratix_agents::IntegratorConfig::default();
+    config.ci.start_timeout = settings().ci_start_timeout();
+    config.ci.timeout = settings().ci_timeout();
+    config
+}
+
+/// Fichier d'environnement d'Orchestratix (jetons et dépôt courant),
+/// écrit par installer.sh.
 fn settings_file() -> Result<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .ok_or("dossier de configuration introuvable (HOME)")?;
-    Ok(config.join("orchestratix").join("env"))
+    Ok(orchestratix_config::config_dir()
+        .ok_or("dossier de configuration introuvable (HOME)")?
+        .join("env"))
 }
 
 /// Remplace (ou ajoute) la ligne `export NOM=valeur` d'un fichier de réglages.
@@ -3287,23 +3332,6 @@ fn set_setting(text: &str, key: &str, value: &str) -> String {
         out.push(line);
     }
     out.join("\n") + "\n"
-}
-
-/// Retire la ligne `export NOM=…` d'un fichier de réglages.
-fn remove_setting(text: &str, key: &str) -> String {
-    let kept: Vec<&str> = text
-        .lines()
-        .filter(|l| {
-            let t = l.trim_start();
-            let t = t.strip_prefix("export ").unwrap_or(t).trim_start();
-            !t.strip_prefix(key).is_some_and(|r| r.starts_with('='))
-        })
-        .collect();
-    if kept.is_empty() {
-        String::new()
-    } else {
-        kept.join("\n") + "\n"
-    }
 }
 
 /// Écrit le dépôt courant dans le fichier des réglages.
@@ -3337,38 +3365,60 @@ const CURRENT_REPOSITORY_NOTE: &str = "Pris en compte par la fenêtre, la page w
 déjà lancée (à son action suivante) et les nouveaux terminaux ; dans un terminal déjà ouvert : \
 source ~/.config/orchestratix/env.";
 
-/// Nouveau contenu du fichier des réglages après un `modele choisir`.
-fn model_settings(text: &str, model: Option<&str>, role: Option<&str>) -> Result<String> {
-    use orchestratix_view::command::{MODEL_KEY, ROLE_MODELS};
-    match role {
-        None => {
-            let model = model.ok_or("modèle manquant")?;
-            let mut text = set_setting(text, MODEL_KEY, model);
-            for (_, _, key, _) in ROLE_MODELS {
-                if key != MODEL_KEY {
-                    text = remove_setting(&text, key);
-                }
+/// `orchestratix config` et ses sous-commandes.
+fn config_command(action: Option<ConfigCommand>) -> Result {
+    let path =
+        orchestratix_config::default_path().ok_or("dossier de configuration introuvable (HOME)")?;
+    match action {
+        None => print!("{}", Settings::load_from(&path)?.report()),
+        Some(ConfigCommand::Creer) => {
+            let legacy = orchestratix_view::command::load_settings();
+            match Settings::create(&path, &legacy)? {
+                None => println!("{} : déjà présent, laissé tel quel.", path.display()),
+                Some(imported) if imported.is_empty() => println!("{} créé.", path.display()),
+                Some(imported) => println!(
+                    "{} créé ; repris de l'ancien fichier env : {}.",
+                    path.display(),
+                    imported.join(", ")
+                ),
             }
-            Ok(text)
         }
-        Some(role) => {
-            let (_, _, key, _) = ROLE_MODELS
-                .iter()
-                .find(|(name, ..)| *name == role)
-                .ok_or_else(|| {
-                    let names: Vec<&str> = ROLE_MODELS.iter().map(|(n, ..)| *n).collect();
-                    format!("rôle « {role} » inconnu : {}", names.join(", "))
-                })?;
-            Ok(match model {
-                Some(m) => set_setting(text, key, m),
-                None if *key == MODEL_KEY => {
-                    return Err("le développeur n'hérite d'aucun rôle : donnez un modèle".into());
-                }
-                None => remove_setting(text, key),
-            })
+        Some(ConfigCommand::Lire { cle }) => {
+            let config = Settings::load_from(&path)?;
+            let entry = config
+                .entries()
+                .into_iter()
+                .find(|e| e.key == cle)
+                .ok_or_else(|| orchestratix_config::ConfigError::UnknownKey(cle.clone()))?;
+            println!("{}", entry.value);
+        }
+        Some(ConfigCommand::Modifier { cle, valeur }) => {
+            let mut config = Settings::load_from(&path)?;
+            config.set(&cle, &valeur)?;
+            config.save()?;
+            let value = config
+                .entries()
+                .into_iter()
+                .find(|e| e.key == cle)
+                .map(|e| e.value)
+                .unwrap_or_default();
+            println!("{cle} = {value}  ({})", path.display());
+            println!("{CONFIG_NOTE}");
+        }
+        Some(ConfigCommand::Remettre { cle }) => {
+            let mut config = Settings::load_from(&path)?;
+            config.reset(&cle)?;
+            config.save()?;
+            println!("{cle} remis à sa valeur par défaut.");
+            println!("{CONFIG_NOTE}");
         }
     }
+    Ok(())
 }
+
+const CONFIG_NOTE: &str = "Pris en compte par les prochaines commandes, la fenêtre et la page \
+web. Une équipe déjà lancée garde ses réglages jusqu'à son redémarrage ; l'adresse de la page \
+web compte au redémarrage du service (systemctl --user restart orchestratixd).";
 
 async fn choose_model(url: &str, name: &str, role: Option<&str>, default: bool) -> Result {
     let model = if default {
@@ -3394,11 +3444,9 @@ async fn choose_model(url: &str, name: &str, role: Option<&str>, default: bool) 
         };
         Some(found.to_string())
     };
-    // Vérifie le rôle avant d'écrire quoi que ce soit.
-    model_settings("", model.as_deref(), role)?;
-    edit_settings(|text| {
-        model_settings(text, model.as_deref(), role).unwrap_or_else(|_| text.to_string())
-    })?;
+    let mut config = Settings::load()?;
+    config.choose_model(model.as_deref(), role)?;
+    config.save()?;
     match (role, &model) {
         (None, Some(m)) => println!("Modèle de tous les agents : {m}"),
         (Some(r), Some(m)) => println!("Modèle du rôle {r} : {m}"),
@@ -3409,9 +3457,9 @@ async fn choose_model(url: &str, name: &str, role: Option<&str>, default: bool) 
     Ok(())
 }
 
-const CURRENT_MODEL_NOTE: &str = "Pris en compte par la fenêtre, la page web et les nouveaux \
-terminaux ; dans un terminal déjà ouvert : source ~/.config/orchestratix/env. Une équipe déjà \
-lancée garde l'ancien modèle jusqu'à son redémarrage.";
+const CURRENT_MODEL_NOTE: &str = "Écrit dans ~/.config/orchestratix/config.toml : pris en \
+compte par la fenêtre, la page web et les prochaines commandes. Une équipe déjà lancée garde \
+l'ancien modèle jusqu'à son redémarrage.";
 
 async fn choose_repository(depot: &str, forge: &ForgeArgs) -> Result {
     let repo = RepoRef::parse(depot)
@@ -3461,7 +3509,7 @@ async fn create_repository(
                 branch: info.default_branch.clone(),
                 new_branch: None,
                 message: "Projet Godot 4 vide et tests GUT en CI".into(),
-                changes: orchestratix_agents::godot_ci::starter_files(name),
+                changes: orchestratix_agents::godot_ci::starter_files(name, &godot_setup()),
             },
         )
         .await?;
@@ -3608,7 +3656,7 @@ async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
         .ok_or_else(|| format!("dépôt « {depot} » invalide : attendu proprietaire/nom"))?;
     let client = forge.client()?;
     use orchestratix_agents::godot_ci::{Prepared, prepare_repository};
-    match prepare_repository(&client, &repo).await? {
+    match prepare_repository(&client, &repo, &godot_setup()).await? {
         Prepared::Opened(pr) => println!(
             "Pull request n° {} ouverte : {}\nFusionnez-la pour que le testeur puisse s'appuyer sur la CI.",
             pr.number, pr.html_url
@@ -4117,30 +4165,9 @@ fn gib(bytes: u64) -> String {
 #[cfg(test)]
 mod settings_tests {
     use super::{
-        Store, TicketStatus, abandon_project_tickets, model_settings, project_description,
-        project_list, remove_setting, set_setting,
+        Store, TicketStatus, abandon_project_tickets, project_description, project_list,
+        set_setting,
     };
-
-    #[test]
-    fn choosing_a_model_for_everyone_clears_role_choices() {
-        let text = "export ORCHESTRATIX_MODELE=qwen3.6:35b-a3b\n\
-export ORCHESTRATIX_MODELE_RELECTEUR=gpt-oss:20b\nexport ORCHESTRATIX_DEPOT=hugo/b\n";
-        assert_eq!(
-            model_settings(text, Some("gemma4:26b"), None).unwrap(),
-            "export ORCHESTRATIX_MODELE=gemma4:26b\nexport ORCHESTRATIX_DEPOT=hugo/b\n"
-        );
-        assert_eq!(
-            model_settings(text, Some("gemma4:26b"), Some("chef")).unwrap(),
-            format!("{text}export ORCHESTRATIX_MODELE_CHEF=gemma4:26b\n")
-        );
-        assert_eq!(
-            model_settings(text, None, Some("relecteur")).unwrap(),
-            "export ORCHESTRATIX_MODELE=qwen3.6:35b-a3b\nexport ORCHESTRATIX_DEPOT=hugo/b\n"
-        );
-        assert!(model_settings(text, Some("x"), Some("stagiaire")).is_err());
-        assert!(model_settings(text, None, Some("developpeur")).is_err());
-        assert_eq!(remove_setting("export A=1\n", "A"), "");
-    }
 
     #[test]
     fn a_new_project_is_described_by_the_first_line_of_its_indications() {

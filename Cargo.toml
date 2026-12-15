@@ -12,6 +12,7 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 orchestratix-core = { path = "crates/orchestratix-core" }
+orchestratix-config = { path = "crates/orchestratix-config" }
 clap = { version = "4", features = ["derive", "env"] }
 orchestratix-ollama = { path = "crates/orchestratix-ollama" }
 orchestratix-scheduler = { path = "crates/orchestratix-scheduler" }
@@ -36,6 +37,8 @@ rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "query"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
+# Fichier de réglages : lu et modifié sans perdre ses commentaires.
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 
 [workspace.lints.rust]

@@ -5,9 +5,9 @@
 //! VPN WireGuard (voir [`web`]). Il s'arrête proprement sur Ctrl+C ou
 //! SIGTERM (comportement attendu par systemd).
 //!
-//! Réglages (environnement, sinon `~/.config/orchestratix/env`) :
-//! - `ORCHESTRATIX_WEB_ADRESSE` : adresse d'écoute de la page
-//!   (défaut `127.0.0.1:7878`, `non` pour ne pas la servir) ;
+//! Réglages : l'adresse d'écoute de la page est `page_web.adresse` dans
+//! `config.toml` (`non` pour ne pas la servir) ; le reste vient de
+//! l'environnement, sinon de `~/.config/orchestratix/env` :
 //! - `ORCHESTRATIX_WEB_JETON` : jeton d'entrée (sans jeton, pas de page) ;
 //! - `ORCHESTRATIX_DB` : base d'Orchestratix ;
 //! - `ORCHESTRATIX_SOURCES` : dossier des sources, pour le bouton « Mettre à
@@ -24,9 +24,6 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-/// Adresse par défaut : la machine seule.
-const DEFAULT_ADDRESS: &str = "127.0.0.1:7878";
-
 /// Le programme `orchestratix` installé à côté de celui-ci, sinon celui du
 /// PATH.
 fn default_program() -> PathBuf {
@@ -38,7 +35,10 @@ fn default_program() -> PathBuf {
 }
 
 /// Réglages de la page web, ou la raison pour laquelle elle n'est pas servie.
-fn web_config(settings: &[(String, String)]) -> Result<web::Config, String> {
+fn web_config(
+    config: &orchestratix_config::Config,
+    settings: &[(String, String)],
+) -> Result<web::Config, String> {
     let get = |key: &str| {
         std::env::var(key)
             .ok()
@@ -52,10 +52,9 @@ fn web_config(settings: &[(String, String)]) -> Result<web::Config, String> {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    let address = get("ORCHESTRATIX_WEB_ADRESSE").unwrap_or_else(|| DEFAULT_ADDRESS.into());
-    if address == "non" {
-        return Err("désactivée (ORCHESTRATIX_WEB_ADRESSE=non)".into());
-    }
+    let address = config
+        .web_address()
+        .ok_or("désactivée (page_web.adresse = \"non\" dans config.toml)")?;
     let address: SocketAddr = address
         .parse()
         .map_err(|_| format!("adresse invalide : {address} (exemple : 10.66.0.1:7878)"))?;
@@ -94,7 +93,14 @@ async fn main() -> std::io::Result<()> {
 
     info!(version = env!("CARGO_PKG_VERSION"), "orchestratixd démarré");
 
-    match web_config(&load_settings()) {
+    let config = match orchestratix_config::Config::load_or_create(&load_settings()) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("réglages illisibles, valeurs par défaut : {e}");
+            orchestratix_config::Config::default()
+        }
+    };
+    match web_config(&config, &load_settings()) {
         Ok(config) => {
             tokio::spawn(web::serve(config));
         }
