@@ -2,7 +2,7 @@
 //! de développement, chacune reliée aux exigences qu'elle sert.
 //!
 //! - **Architecture** : le découpage part du dossier écrit par l'architecte
-//!   et validé par le chef de projet et Hugo (voir [`crate::architect`]) ;
+//!   et validé par le chef de projet et le chef d'orchestre (voir [`crate::architect`]) ;
 //!   le développeur le lit ensuite dans `docs/architecture.md` avec le reste
 //!   du dépôt.
 //! - **Découpage** : chaque tâche cite les exigences (`EXG-…`) du ticket
@@ -95,7 +95,7 @@ pub async fn split_global<E: Engine>(
                 completion_tokens,
             })
         }
-        // Question posée à Hugo : le ticket global attend sa réponse.
+        // Question posée au chef d'orchestre : le ticket global attend sa réponse.
         Err(e @ ManagerError::Question(_)) => Err(e),
         Err(e) => {
             warn!(global = id.0, error = %e, "découpage impossible");
@@ -156,7 +156,7 @@ async fn split<E: Engine>(
     }
     if let Some(a) = &architecture {
         prompt.push_str(&format!(
-            "\n# Architecture validée par Hugo\n\n{}\n",
+            "\n# Architecture validée par le chef d'orchestre\n\n{}\n",
             cut(a, 12_000)
         ));
     }

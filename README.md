@@ -1,18 +1,53 @@
 # Orchestratix
 
-Orchestratix fait travailler les agents IA locaux d'Hugo comme les employés d'une entreprise de développement logiciel. Hugo est le directeur : il donne un objectif, répond aux questions du chef de projet, valide le cahier des charges et fait la recette. L'équipe d'agents fait le reste, seule : tickets, tests d'abord (TDD), code, relecture, intégration continue et livraison, sur une forge Forgejo locale, avec des modèles servis par Ollama. Rien ne part dans le cloud, sauf les recherches web en lecture seule des agents (voir plus bas).
+Orchestratix fait travailler vos agents IA locaux comme les employés d'une entreprise de développement logiciel. Vous êtes le chef d'orchestre : vous donnez un objectif, répondez aux questions du chef de projet, validez le cahier des charges et faites la recette. L'équipe d'agents fait le reste, seule : tickets, tests d'abord (TDD), code, relecture, intégration continue et livraison, sur une forge Forgejo locale, avec des modèles servis par Ollama. Rien ne part dans le cloud, sauf les recherches web en lecture seule des agents (voir plus bas).
 
-> Projet privé. Aucune licence n'est accordée.
+**Terrain de jeu : les jeux Godot.** Pour éprouver Orchestratix, l'équipe d'agents développe de petits jeux vidéo avec [Godot 4](https://godotengine.org/) en GDScript (un casse-briques, par exemple). Tout est prêt pour ce cas : l'installation crée un dépôt de jeu Godot avec ses tests GUT en CI, les agents ont des compétences dédiées à Godot, et un game designer écrit le document de game design avant les exigences. Rien n'empêche de viser d'autres projets, mais c'est sur les jeux Godot qu'Orchestratix est testé.
 
-## Installation
+## Démarrage rapide
 
-Sur Ubuntu 26.04, avec votre compte (pas en root) :
+### Ce qu'il faut
+
+- **Ubuntu 26.04** (d'autres versions récentes d'Ubuntu peuvent marcher, sans garantie) et un compte avec `sudo` ;
+- **32 Go de mémoire vive** et une carte graphique pour le modèle par défaut (un modèle plus petit se contente de moins, voir « Le modèle ») ;
+- **environ 50 Go libres** sur le disque (modèle, Docker, Rust, Godot) ;
+- une connexion Internet pendant l'installation.
+
+### 1. Récupérer Orchestratix
 
 ```sh
-git clone https://github.com/Hugrauu/Orchestratix ~/Depots/Orchestratix
-cd ~/Depots/Orchestratix
-./installer.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX     # --hote est facultatif
+git clone https://github.com/Hugrauu/Orchestratix ~/Orchestratix
+cd ~/Orchestratix
 ```
+
+### 2. Tout installer
+
+```sh
+./installer.sh
+```
+
+Lancez-le avec votre compte, **sans** `sudo` : il demandera votre mot de passe quand il en a besoin. Le plus long est le téléchargement du modèle (24 Go). Le script peut être relancé à tout moment sans rien casser.
+
+### 3. Faire ce que le script ne peut pas faire
+
+À la fin, le script affiche une courte liste d'étapes à faire à la main. La plus courante : **se déconnecter puis se reconnecter** à votre session, pour utiliser Docker sans `sudo`.
+
+### 4. Ouvrir Forgejo
+
+Ouvrez http://127.0.0.1:3000 et connectez-vous avec votre nom d'utilisateur Linux. Le mot de passe est dans `~/.config/orchestratix/forgejo-mots-de-passe`. C'est là que vous suivrez les tickets, répondrez aux questions des agents et validerez leurs pull requests.
+
+### 5. Lancer un premier projet
+
+```sh
+orchestratix depot creer casse-briques --objectif "Un casse-briques avec 3 vies et un score"
+orchestratix equipe
+```
+
+Le chef de projet commence par vous poser ses questions : elles arrivent comme des tickets Forgejo avec l'étiquette `question`, qui vous sont assignés. Répondez-y en commentaire, l'équipe enchaîne seule. Pour suivre l'équipe, ouvrez **Orchestratix** dans le menu des applications (l'open space vu de dessus).
+
+C'est tout. La suite de ce document détaille l'installation, le travail au quotidien et l'accès depuis le téléphone.
+
+## Installation en détail
 
 `installer.sh` fait toute l'installation, et peut être relancé à tout moment sans rien casser : il saute ce qui est déjà fait et garde les réglages (y compris les lignes ajoutées à la main dans `~/.config/orchestratix/env`, le modèle et le dépôt courant choisis depuis).
 
@@ -24,13 +59,18 @@ cd ~/Depots/Orchestratix
 6. **Recherche web** : SearXNG, un métamoteur, dans Docker sur http://127.0.0.1:8888 seulement, pour que les agents se documentent (voir « Recherche web des agents »).
 7. **Réglages** : `~/.config/orchestratix/env` (adresses, jetons, modèle, dépôt courant), chargé par `~/.bashrc` et lu par la fenêtre et le service.
 8. **Service** : `orchestratixd`, service systemd de l'utilisateur, démarré avec la machine même sans session ouverte ; il sert la page web de pilotage.
-9. **VPN du téléphone** (avec `--hote`, retenu pour les fois suivantes) : WireGuard entre le PC et le téléphone, et deux QR codes à scanner.
+9. **VPN du téléphone** (facultatif, avec `--hote`, retenu pour les fois suivantes) : WireGuard entre le PC et le téléphone, et deux QR codes à scanner.
 
-À la fin, le script liste ce qu'il ne peut pas faire lui-même, par exemple :
+### Piloter depuis le téléphone (facultatif)
+
+```sh
+./installer.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX
+```
+
+`ADRESSE_PUBLIQUE_DE_LA_BOX` est l'adresse IPv4 fixe de votre box internet, ou le nom de domaine qu'elle fournit (chez Free, par exemple, un nom en `xxx.freeboxos.fr`). Le script affiche ensuite, en plus :
 
 - scanner les QR codes avec l'application WireGuard du téléphone ;
-- rediriger le port UDP 51820 de la box vers le PC (Freebox : Paramètres de la Freebox › Gestion des ports) et lui donner un bail DHCP statique ;
-- se déconnecter et se reconnecter une fois, pour utiliser Docker sans sudo.
+- rediriger le port UDP 51820 de la box vers le PC et lui donner un bail DHCP statique (dans l'interface d'administration de votre box).
 
 Options utiles (`./installer.sh --aide`) : `--modele NOM`, `--depot NOM`, `--sans-modele`, `--sans-interface`, `--sans-forgejo`, `--sans-ollama`, `--sans-godot`, `--sans-recherche-web` (retenu jusqu'à `--recherche-web`).
 
@@ -49,8 +89,8 @@ L'archive contient la base d'Orchestratix, Forgejo en entier (dépôts, tickets,
 Sur la nouvelle :
 
 ```sh
-git clone https://github.com/Hugrauu/Orchestratix ~/Depots/Orchestratix
-cd ~/Depots/Orchestratix
+git clone https://github.com/Hugrauu/Orchestratix ~/Orchestratix
+cd ~/Orchestratix
 ./installer.sh --restaurer /media/cle-usb/orchestratix-sauvegarde-AAAAMMJJ-HHMM.tar.gz
 ```
 
@@ -129,7 +169,7 @@ Consignes en Markdown…
 
 ## Le modèle
 
-Par défaut, tous les agents utilisent **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`), un mélange d'experts : Ollama met les couches communes sur la carte graphique et les experts en mémoire vive. Il faut 32 Go de RAM et environ 28 Go libres sur le disque. Le modèle réfléchit avant de répondre (`ORCHESTRATIX_REFLEXION`, 0 pour répondre directement) : plus lent, plus sûr.
+Par défaut, tous les agents utilisent **Qwen3.6 35B-A3B** (`qwen3.6:35b-a3b`), un mélange d'experts : Ollama met les couches communes sur la carte graphique et les experts en mémoire vive. Il faut 32 Go de RAM et environ 28 Go libres sur le disque. Avec moins de mémoire, choisissez un modèle plus petit (par exemple `./installer.sh --modele qwen3:8b`). Le modèle réfléchit avant de répondre (`ORCHESTRATIX_REFLEXION`, 0 pour répondre directement) : plus lent, plus sûr.
 
 Pour changer de modèle : `./installer.sh --modele NOM`, ou `ORCHESTRATIX_MODELE` dans `~/.config/orchestratix/env` ; `ORCHESTRATIX_MODELE_RELECTEUR`, `_TESTEUR`, `_CHEF`, `_ARCHITECTE`, `_GAME_DESIGNER`, `_RESPONSABLE_DEV` et `_QUALITE` changent celui d'un seul rôle. Le banc d'essai du dossier [`benchmark/`](benchmark/README.md) compare des modèles et des réglages sur des épreuves proches du travail des agents.
 
@@ -176,7 +216,12 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-## Documents de référence
+## Contribuer
 
-- Cahier des charges : https://claude.ai/artifact/Q2jHMPgjooDRWzvT5FtVBA
-- Comparatif des outils existants : https://claude.ai/artifact/LP7i1WEyXBqwf5DbpD9LQw
+Les conventions, le flux de travail (TDD, petites PR, CI) et les vérifications à lancer avant une pull request sont dans [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licence
+
+Orchestratix est distribué sous la licence [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). Vous pouvez l'utiliser, l'étudier, le modifier et le redistribuer. Si vous distribuez une version modifiée, ou si vous la faites utiliser à d'autres à travers le réseau (la page web du service par exemple), vous devez publier son code source sous la même licence.
+
+Les contributions sont acceptées sous l'accord de contribution décrit dans [CONTRIBUTING.md](CONTRIBUTING.md#accord-de-contribution).

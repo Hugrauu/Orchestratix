@@ -13,7 +13,7 @@
 //! d'accès), puis un cookie le garde un an. Le cookie est `SameSite=Lax` :
 //! `Strict` n'était pas envoyé quand la page avait été ouverte depuis une
 //! autre application (lecteur de QR code), même au rechargement. Un autre
-//! site ne peut toujours pas envoyer d'ordre à la place d'Hugo : `Lax` ne
+//! site ne peut toujours pas envoyer d'ordre à la place du chef d'orchestre : `Lax` ne
 //! part pas avec un POST venu d'ailleurs, et l'en-tête `Origin` est vérifié.
 //! Pas de JavaScript, pas de ressource externe.
 
@@ -313,7 +313,7 @@ async fn portal(State(state): State<AppState>) -> Response {
             .count();
         let mut dossiers = 0;
         for kind in DossierKind::ALL {
-            dossiers += orchestratix_agents::dossier::awaiting_hugo(&store, kind)
+            dossiers += orchestratix_agents::dossier::awaiting_conductor(&store, kind)
                 .ok()?
                 .len();
         }
@@ -510,7 +510,7 @@ struct Board {
     snapshot: Snapshot,
     /// Questions sans réponse, avec le titre et le dépôt du ticket.
     questions: Vec<(Question, String, Option<String>)>,
-    /// Dossiers (architecture, …) qui attendent Hugo, avec le titre de
+    /// Dossiers (architecture, …) qui attendent le chef d'orchestre, avec le titre de
     /// l'objectif.
     dossiers: Vec<(Dossier, Ticket)>,
     tickets: Vec<Ticket>,
@@ -631,8 +631,8 @@ fn load_board(state: &Shared) -> Result<Board, String> {
     }
     let mut dossiers = Vec::new();
     for kind in DossierKind::ALL {
-        for id in
-            orchestratix_agents::dossier::awaiting_hugo(&store, kind).map_err(|e| e.to_string())?
+        for id in orchestratix_agents::dossier::awaiting_conductor(&store, kind)
+            .map_err(|e| e.to_string())?
         {
             if let Some(d) = store.dossier(kind, id).map_err(|e| e.to_string())? {
                 let goal = store.ticket(id).map_err(|e| e.to_string())?;
@@ -800,7 +800,7 @@ struct DossierForm {
     motif: String,
 }
 
-/// Ligne de commande de la décision d'Hugo sur un dossier (architecture, …).
+/// Ligne de commande de la décision du chef d'orchestre sur un dossier (architecture, …).
 fn dossier_line(form: &DossierForm) -> Result<String, String> {
     let spec = DossierKind::ALL
         .into_iter()
@@ -908,7 +908,7 @@ struct NewProjectForm {
 }
 
 /// Ligne de commande d'un nouveau projet. Les indications deviennent
-/// l'objectif de départ, que le chef de projet cadre avec Hugo.
+/// l'objectif de départ, que le chef de projet cadre avec le chef d'orchestre.
 fn new_project_line(form: &NewProjectForm) -> Result<String, String> {
     let name = form.nom.trim();
     if name.is_empty() {
@@ -1417,7 +1417,7 @@ fn home_tab(b: &mut String, board: &Board) {
         s.orders.len()
     );
 
-    // Les questions : c'est ce qui attend Hugo.
+    // Les questions : c'est ce qui attend le chef d'orchestre.
     if board.questions.is_empty() {
         b.push_str("<h2>Questions des agents</h2><section><p class=\"muted\">Aucune question en attente.</p></section>");
     } else {
@@ -1456,7 +1456,7 @@ fn home_tab(b: &mut String, board: &Board) {
     }
 
     // Les dossiers (architecture, …) approuvés par le chef de projet
-    // attendent aussi Hugo : la suite de l'objectif attend sa décision.
+    // attendent aussi le chef d'orchestre : la suite de l'objectif attend sa décision.
     for (a, goal) in &board.dossiers {
         let spec = orchestratix_agents::dossier::spec(a.kind);
         let pr = a
@@ -2165,7 +2165,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn architecture_waiting_for_hugo_is_shown_with_its_buttons() {
+    async fn architecture_waiting_for_conductor_is_shown_with_its_buttons() {
         let dir = temp_dir();
         let st = state(&dir);
         {
@@ -2190,7 +2190,7 @@ mod tests {
                 .set_dossier_status(
                     DossierKind::Architecture,
                     goal.id,
-                    orchestratix_store::DossierStatus::AwaitingHugo,
+                    orchestratix_store::DossierStatus::AwaitingConductor,
                     None,
                 )
                 .unwrap();
@@ -2618,7 +2618,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-        // Un autre site ne peut rien envoyer à Forgejo à la place d'Hugo.
+        // Un autre site ne peut rien envoyer à Forgejo à la place du chef d'orchestre.
         let mut pirate = request("POST", "/user/login", true, "user_name=hugo");
         pirate.headers_mut().insert(
             header::ORIGIN,

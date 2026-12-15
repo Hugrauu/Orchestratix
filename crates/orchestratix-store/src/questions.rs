@@ -1,7 +1,7 @@
-//! Questions des agents au directeur (Hugo) et leurs réponses.
+//! Questions des agents au chef d'orchestre (le chef d'orchestre) et leurs réponses.
 //!
 //! Chaque question est publiée comme ticket Forgejo (étiquette `question`,
-//! assigné à Hugo) : Hugo y répond en commentaire, ce qui garde une trace.
+//! assigné au chef d'orchestre) : le chef d'orchestre y répond en commentaire, ce qui garde une trace.
 //! La base garde la question et sa réponse pour les agents.
 
 use std::fmt;
@@ -12,7 +12,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::activity::{parse_role, role_code};
 use crate::{NOW, Result, Store, StoreError};
 
-/// Identifiant interne d'une question. Pour Hugo, une question se désigne
+/// Identifiant interne d'une question. Pour le chef d'orchestre, une question se désigne
 /// par le numéro de son ticket Forgejo ([`Question::issue`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QuestionId(pub u64);
@@ -23,7 +23,7 @@ impl fmt::Display for QuestionId {
     }
 }
 
-/// Une question posée à Hugo.
+/// Une question posée au chef d'orchestre.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     /// Identifiant.
@@ -36,14 +36,14 @@ pub struct Question {
     pub round: u32,
     /// La question.
     pub text: String,
-    /// La réponse d'Hugo, une fois donnée.
+    /// La réponse du chef d'orchestre, une fois donnée.
     pub answer: Option<String>,
     /// Numéro du ticket Forgejo de la question, une fois publiée.
     pub issue: Option<u64>,
 }
 
 impl Question {
-    /// Comment Hugo désigne la question : le numéro Forgejo (`#12`), ou
+    /// Comment le chef d'orchestre désigne la question : le numéro Forgejo (`#12`), ou
     /// « question à publier » avant la synchronisation.
     pub fn reference(&self) -> String {
         match self.issue {
@@ -59,7 +59,7 @@ pub enum Framing {
     /// Pas de cadrage : l'objectif est découpé directement en tâches.
     #[default]
     Off,
-    /// Le chef de projet interroge Hugo.
+    /// Le chef de projet interroge le chef d'orchestre.
     Interview,
     /// Pour un jeu : les questions sont finies, le chef de projet attend le
     /// document de game design validé pour écrire les exigences.
@@ -197,7 +197,7 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Enregistre (ou remplace) la réponse d'Hugo.
+    /// Enregistre (ou remplace) la réponse du chef d'orchestre.
     pub fn answer_question(&mut self, id: QuestionId, answer: &str) -> Result<Question> {
         let answer = answer.trim();
         if answer.is_empty() {

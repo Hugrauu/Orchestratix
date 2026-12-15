@@ -333,7 +333,7 @@ if [ "$AVEC_OLLAMA" = 1 ]; then
             info "Modèle $MODELE déjà présent."
         elif [ "$MODELE_DONNE" = 0 ] && [ -n "$installes" ]; then
             # Des modèles sont déjà là : on ne télécharge pas le modèle par
-            # défaut dans le dos d'Hugo, on garde le premier installé.
+            # défaut dans le dos du chef d'orchestre, on garde le premier installé.
             ancien=$MODELE
             MODELE=$(printf '%s\n' "$installes" | head -n 1)
             attention "$ancien n'est pas installé : les agents prennent $MODELE. Pour en changer : onglet « Modèles » de la page web, liste « Modèle » de la fenêtre, ou orchestratix modele choisir NOM. Pour télécharger un autre modèle : ./installer.sh --modele NOM."
@@ -454,14 +454,14 @@ if [ "$AVEC_FORGEJO" = 1 ]; then
     done
     info "Comptes des agents : droit d'écriture sur le dépôt."
     # Les questions des agents deviennent des tickets « question » assignés au
-    # compte d'Hugo ($UTILISATEUR, propriétaire du dépôt) : il y répond en
+    # compte du chef d'orchestre ($UTILISATEUR, propriétaire du dépôt) : il y répond en
     # commentaire. Orchestratix crée aussi l'étiquette à la synchronisation.
     if [ "$(api GET "/repos/$DEPOT_COMPLET/labels?limit=100")" = 200 ] \
         && grep -q '"name":"question"' "$REPONSE"; then
         info "Étiquette question : déjà présente."
     else
         code=$(api POST "/repos/$DEPOT_COMPLET/labels" '{"name": "question", "color": "#d876e3",
-            "description": "Question d'"'"'un agent à Hugo : répondre en commentaire, la réponse est transmise à l'"'"'agent"}')
+            "description": "Question d'"'"'un agent au chef d'"'"'orchestre : répondre en commentaire, la réponse est transmise à l'"'"'agent"}')
         [ "$code" = 201 ] || attention "étiquette question non créée ($code) : la synchronisation réessaiera."
         [ "$code" != 201 ] || info "Étiquette question créée : les questions des agents seront assignées à $UTILISATEUR."
     fi
@@ -635,13 +635,13 @@ if [ -n "$HOTE" ]; then
     if "$ROOT/deploy/acces-distant/wireguard.sh" --hote "$HOTE" "${options[@]}"; then
         . "$ENV_FILE"
         [ "$TELEPHONE_NEUF" = 0 ] || A_LA_MAIN+=("Téléphone : scannez les deux QR codes affichés plus haut (application WireGuard).")
-        A_LA_MAIN+=("Box (si ce n'est pas déjà fait pour cette machine) : redirigez le port UDP 51820 vers ${IP_LOCALE:-ce PC} et donnez-lui un bail DHCP statique (Freebox OS : Paramètres de la Freebox › Gestion des ports, et › DHCP › Baux statiques).")
+        A_LA_MAIN+=("Box (si ce n'est pas déjà fait pour cette machine) : redirigez le port UDP 51820 vers ${IP_LOCALE:-ce PC} et donnez-lui un bail DHCP statique (dans l'interface d'administration de la box ; Freebox OS par exemple : Paramètres de la Freebox › Gestion des ports, et › DHCP › Baux statiques).")
     else
         attention "le VPN n'a pas pu être configuré (voir plus haut)."
         A_LA_MAIN+=("VPN : relancez ./installer.sh après avoir corrigé l'erreur affichée plus haut.")
     fi
 else
-    A_LA_MAIN+=("Téléphone (facultatif) : relancez ./installer.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX (Freebox : Paramètres › Nom de domaine, xxx.freeboxos.fr).")
+    A_LA_MAIN+=("Téléphone (facultatif) : relancez ./installer.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX (IPv4 fixe ou nom de domaine fourni par la box, par exemple xxx.freeboxos.fr chez Free).")
 fi
 
 # ---------------------------------------------------------------- Fin

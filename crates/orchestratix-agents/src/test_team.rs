@@ -1,7 +1,7 @@
 //! Équipe de test : vérifie que le logiciel respecte les exigences, en
 //! dehors du flux de développement.
 //!
-//! - **Chef testeur** : dès que des exigences sont validées par Hugo, il écrit
+//! - **Chef testeur** : dès que des exigences sont validées par le chef d'orchestre, il écrit
 //!   le plan de vérification : pour chaque exigence, au moins une
 //!   vérification avec sa méthode (I inspection, A analyse, D démonstration,
 //!   T test), une procédure et un critère de réussite. Une vérification peut
@@ -12,11 +12,11 @@
 //!     exigence est citée (`# EXG-…`) dans un test de `test/` (le testeur dev
 //!     place ces commentaires) ;
 //!   - I et A : le modèle lit le code et rend un verdict argumenté ;
-//!   - D : jouée par Hugo à la recette, jamais par un agent.
+//!   - D : jouée par le chef d'orchestre à la recette, jamais par un agent.
 //!
 //!   Chaque échec ouvre une anomalie (ticket prioritaire relié aux exigences)
 //!   pour le responsable dev ; après trois anomalies sur la même
-//!   vérification, la décision revient à Hugo. Les résultats alimentent la
+//!   vérification, la décision revient au chef d'orchestre. Les résultats alimentent la
 //!   matrice de conformité.
 
 use std::collections::BTreeSet;
@@ -324,11 +324,11 @@ Réponds uniquement avec un objet JSON de la forme \
 - method : T (test automatique GUT, pour toute logique vérifiable par du code : valeurs, règles, \
 calculs), A (analyse du code ou d'une mesure : taille, nombre, structure), I (inspection d'un \
 fichier selon une liste de points : présence, nommage, configuration), D (démonstration jouée par \
-Hugo, seulement pour ce qu'il faut voir ou ressentir à l'écran). Préfère T dès que c'est possible.
+Le chef d'orchestre, seulement pour ce qu'il faut voir ou ressentir à l'écran). Préfère T dès que c'est possible.
 - requirements : les exigences couvertes ; une vérification peut en couvrir plusieurs, et chaque \
 exigence est couverte au moins une fois.
 - procedure : pour T, le fichier de test (test/test_….gd) et ce qu'il vérifie ; pour A et I, \
-les fichiers à lire et les points à contrôler ; pour D, les étapes que Hugo suit.
+les fichiers à lire et les points à contrôler ; pour D, les étapes que le chef d'orchestre suit.
 - success_criterion : le résultat attendu, précis et mesurable.
 - Appuie-toi sur l'architecture validée quand elle est donnée : composants et fichiers à tester, \
 scénarios des diagrammes de séquence, transitions des diagrammes d'état, seuils de la prévision \
@@ -436,7 +436,7 @@ pub struct Campaign {
     pub failed: Vec<(VerificationId, String)>,
     /// Anomalies ouvertes.
     pub anomalies: Vec<TicketId>,
-    /// Démonstrations à jouer par Hugo à la recette.
+    /// Démonstrations à jouer par le chef d'orchestre à la recette.
     pub demonstrations: Vec<VerificationId>,
     /// Vrai si la CI de la branche principale n'a pas encore de verdict :
     /// les tests (T) seront vérifiés plus tard.
@@ -782,7 +782,7 @@ mod tests {
         ] {
             store.transition(&mut g, s, "").unwrap();
         }
-        // Architecture validée par le chef de projet et Hugo.
+        // Architecture validée par le chef de projet et le chef d'orchestre.
         store
             .propose_dossier(
                 orchestratix_store::DossierKind::Architecture,
@@ -1010,7 +1010,7 @@ mod tests {
         assert_eq!(report.passed, [a]);
         assert!(globals_to_check(&store).unwrap().is_empty());
         let rows = store.conformity("hugo/cb").unwrap();
-        // EXG-001 attend encore la démonstration d'Hugo.
+        // EXG-001 attend encore la démonstration du chef d'orchestre.
         assert_eq!(
             rows[0].conformity,
             orchestratix_core::Conformity::NotVerified

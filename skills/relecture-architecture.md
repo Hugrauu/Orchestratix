@@ -1,6 +1,6 @@
 ---
 nom: relecture-architecture
-description: Relire le dossier d'architecture avant qu'il parte chez Hugo
+description: Relire le dossier d'architecture avant qu'il parte chez le chef d'orchestre
 roles: chef-de-projet
 etapes: revue-architecture
 ---
