@@ -103,7 +103,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -456,7 +456,7 @@ impl Store {
         }
         if version < 19 {
             // Chaque question devient un ticket Forgejo (étiquette question,
-            // assigné à Hugo) : son numéro est celui de Forgejo.
+            // assigné au chef d'orchestre) : son numéro est celui de Forgejo.
             conn.execute_batch(
                 "BEGIN;
                 ALTER TABLE questions ADD COLUMN issue INTEGER;
@@ -476,6 +476,23 @@ impl Store {
                 );
                 CREATE UNIQUE INDEX tickets_number ON tickets(repository, number);
                 PRAGMA user_version = 20;
+                COMMIT;",
+            )?;
+        }
+        if version < 21 {
+            // Le directeur s'appelle désormais « le chef d'orchestre » : on
+            // renomme l'état des dossiers et les notes que le chef de projet
+            // relit pour compter les relances.
+            conn.execute_batch(
+                "BEGIN;
+                UPDATE dossiers SET status = 'awaiting_conductor' WHERE status = 'awaiting_hugo';
+                UPDATE ticket_events
+                    SET note = 'Le chef d''orchestre relance le ticket' || substr(note, 23)
+                    WHERE note LIKE 'Hugo relance le ticket%';
+                UPDATE ticket_events
+                    SET note = 'Chef de projet : à arbitrer par le chef d''orchestre' || substr(note, 37)
+                    WHERE note LIKE 'Chef de projet : à arbitrer par Hugo%';
+                PRAGMA user_version = 21;
                 COMMIT;",
             )?;
         }
@@ -542,7 +559,7 @@ impl Store {
             })
     }
 
-    /// Référence d'un ticket montrée à Hugo (`n° 3`, son numéro dans le
+    /// Référence d'un ticket montrée au chef d'orchestre (`n° 3`, son numéro dans le
     /// projet), pour les messages qui n'ont que son identifiant.
     pub fn reference(&self, id: TicketId) -> String {
         self.conn
@@ -1030,6 +1047,50 @@ mod tests {
             store.ticket_by_number("hugo/cb", 2),
             Err(StoreError::NumberNotFound { number: 2, .. })
         ));
+    }
+
+    #[test]
+    fn upgrading_renames_the_director_to_the_conductor() {
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = store
+            .create_ticket(NewTicket {
+                title: "objectif".into(),
+                repository: Some("moi/jeu".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO dossiers (kind, objective_id, repository, status)
+                    VALUES ('architecture', {id}, 'moi/jeu', 'awaiting_hugo');
+                 INSERT INTO ticket_events (ticket_id, note) VALUES
+                    ({id}, 'Hugo relance le ticket'),
+                    ({id}, 'Chef de projet : à arbitrer par Hugo (ancienne version)');
+                 PRAGMA user_version = 20;",
+                id = goal.id.0
+            ))
+            .unwrap();
+        let store = Store::init(store.conn).unwrap();
+        let status: String = store
+            .conn
+            .query_row("SELECT status FROM dossiers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "awaiting_conductor");
+        let notes: Vec<String> = store
+            .events(goal.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.note)
+            .filter(|n| n.contains("orchestre"))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "Le chef d'orchestre relance le ticket",
+                "Chef de projet : à arbitrer par le chef d'orchestre (ancienne version)"
+            ]
+        );
     }
 
     #[test]

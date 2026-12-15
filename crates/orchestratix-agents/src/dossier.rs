@@ -1,14 +1,14 @@
 //! Dossiers à validation : un agent auteur écrit un document pour un
 //! objectif (l'architecte son dossier d'architecture, …), le propose en pull
-//! request, le chef de projet le relit, puis Hugo le valide.
+//! request, le chef de projet le relit, puis le chef d'orchestre le valide.
 //!
-//! 1. **Questions** : avant d'écrire, l'auteur peut poser à Hugo autant de
+//! 1. **Questions** : avant d'écrire, l'auteur peut poser au chef d'orchestre autant de
 //!    questions qu'il veut ; il attend les réponses.
 //! 2. **Proposition** : le document part sur une branche de l'auteur, en PR
 //!    (ou directement sur la branche principale d'un dépôt vide).
 //! 3. **Relecture** : le chef de projet approuve ou demande des corrections ;
-//!    après [`MAX_REFUSALS`] refus, la proposition suivante passe chez Hugo.
-//! 4. **Validation d'Hugo** : il fusionne la PR pour valider, ou la ferme
+//!    après [`MAX_REFUSALS`] refus, la proposition suivante passe chez le chef d'orchestre.
+//! 4. **Validation du chef d'orchestre** : il fusionne la PR pour valider, ou la ferme
 //!    avec un commentaire pour refuser (ou par la ligne de commande). C'est
 //!    une attente voulue : la suite de l'objectif attend sa décision.
 //!
@@ -27,7 +27,7 @@ use crate::manager::{ManagerConfig, ManagerError, repo_of};
 use crate::{llm, skills};
 
 /// Refus du chef de projet après lesquels la proposition suivante passe
-/// directement chez Hugo : rien ne tourne en rond.
+/// directement chez le chef d'orchestre : rien ne tourne en rond.
 pub const MAX_REFUSALS: u32 = 2;
 
 /// Ce qui distingue une sorte de dossier.
@@ -47,18 +47,18 @@ pub struct DossierSpec {
     /// sans « / » : Forgejo lit mal les arborescences de ces branches).
     pub branch_prefix: &'static str,
     /// Marque des commentaires d'Orchestratix sur la PR : les autres sont
-    /// ceux d'Hugo.
+    /// ceux du chef d'orchestre.
     pub marker: &'static str,
     /// Nom du document, par exemple « dossier d'architecture ».
     pub document: &'static str,
-    /// Ce que valide Hugo, par exemple « l'architecture ».
+    /// Ce que valide le chef d'orchestre, par exemple « l'architecture ».
     pub subject: &'static str,
     /// Début du titre de la PR, par exemple « Architecture ».
     pub title: &'static str,
     /// Commande d'Orchestratix qui valide ou refuse le dossier, par exemple
     /// « architecture » (`orchestratix architecture valider N`).
     pub command: &'static str,
-    /// Ce qui commence quand Hugo valide.
+    /// Ce qui commence quand le chef d'orchestre valide.
     pub next: &'static str,
     /// Étape des compétences pour les questions de l'auteur.
     pub questions_step: &'static str,
@@ -76,7 +76,7 @@ pub struct DossierSpec {
 /// Ce qu'a fait l'auteur d'un dossier.
 #[derive(Debug, Clone)]
 pub enum DesignOutcome {
-    /// Questions posées à Hugo : le dossier attend ses réponses.
+    /// Questions posées au chef d'orchestre : le dossier attend ses réponses.
     Asked(Vec<Question>),
     /// Dossier proposé.
     Proposed(Dossier),
@@ -104,7 +104,7 @@ pub fn objective_of(store: &Store, id: TicketId) -> Result<Ticket, StoreError> {
     Ok(t)
 }
 
-/// Vrai si le dossier de l'objectif est validé par Hugo.
+/// Vrai si le dossier de l'objectif est validé par le chef d'orchestre.
 pub fn approved(store: &Store, kind: DossierKind, objective: TicketId) -> Result<bool, StoreError> {
     Ok(store
         .dossier(kind, objective)?
@@ -140,7 +140,7 @@ pub fn has_open_questions(store: &Store, objective: TicketId) -> Result<bool, St
         .any(|q| q.answer.is_none()))
 }
 
-/// Objectifs dont un auteur attend les réponses d'Hugo à ses questions.
+/// Objectifs dont un auteur attend les réponses du chef d'orchestre à ses questions.
 pub fn questions_waiting(store: &Store, author: Role) -> Result<Vec<TicketId>, StoreError> {
     let mut out = Vec::new();
     for q in store.questions(None)? {
@@ -156,9 +156,9 @@ pub fn to_review(store: &Store, kind: DossierKind) -> Result<Vec<TicketId>, Stor
     with_status(store, kind, DossierStatus::Proposed)
 }
 
-/// Objectifs dont le dossier attend la validation d'Hugo.
-pub fn awaiting_hugo(store: &Store, kind: DossierKind) -> Result<Vec<TicketId>, StoreError> {
-    with_status(store, kind, DossierStatus::AwaitingHugo)
+/// Objectifs dont le dossier attend la validation du chef d'orchestre.
+pub fn awaiting_conductor(store: &Store, kind: DossierKind) -> Result<Vec<TicketId>, StoreError> {
+    with_status(store, kind, DossierStatus::AwaitingConductor)
 }
 
 fn with_status(
@@ -190,7 +190,7 @@ pub async fn author_context(
     let questions = store.questions(Some(objective.id))?;
     if !questions.is_empty() {
         prompt.push_str(&format!(
-            "\n# Questions déjà posées et réponses d'Hugo\n\n{}",
+            "\n# Questions déjà posées et réponses du chef d'orchestre\n\n{}",
             crate::framing::transcript(&questions)
         ));
     }
@@ -235,7 +235,7 @@ fn capitalize(text: &str) -> String {
     }
 }
 
-/// Questions de l'auteur à Hugo avant d'écrire, sans limite de nombre ni de
+/// Questions de l'auteur au chef d'orchestre avant d'écrire, sans limite de nombre ni de
 /// tours. `None` quand il en sait assez ; sinon les questions sont posées et
 /// publiées dans Forgejo.
 #[allow(clippy::too_many_arguments)]
@@ -292,7 +292,7 @@ pub async fn interview<E: Engine>(
     store.add_note(
         objective.id,
         &format!(
-            "{} ({}) : {} question(s) pour Hugo, publiée(s) en tickets Forgejo (étiquette question)",
+            "{} ({}) : {} question(s) pour le chef d'orchestre, publiée(s) en tickets Forgejo (étiquette question)",
             spec.author_label,
             config.model,
             questions.len(),
@@ -323,7 +323,7 @@ pub async fn propose(
     );
     let number = if info.empty {
         // Pas encore de branche principale : le document la crée, sans PR ;
-        // Hugo valide par la ligne de commande.
+        // Le chef d'orchestre valide par la ligne de commande.
         forge
             .commit(
                 &repo,
@@ -451,7 +451,7 @@ async fn open_pull_request(
     }
     let body = format!(
         "{marker}\n{} de l'objectif {} ({}), écrit par l'agent {}.\n\n\
-Le chef de projet le relit d'abord. Ensuite, **Hugo** :\n\
+Le chef de projet le relit d'abord. Ensuite, **le chef d'orchestre** :\n\
 - **fusionne** cette PR pour valider {} : {} ;\n\
 - ou la **ferme** avec un commentaire qui dit ce qui ne va pas : {} la réécrit.",
         capitalize(spec.document),
@@ -563,10 +563,10 @@ vrai manque.";
 /// Ce qu'a décidé le chef de projet sur le dossier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewOutcome {
-    /// Approuvé : il attend Hugo.
+    /// Approuvé : il attend le chef d'orchestre.
     Approved,
-    /// Passé chez Hugo sans relecture, après trop de refus.
-    ForwardedToHugo,
+    /// Passé chez le chef d'orchestre sans relecture, après trop de refus.
+    ForwardedToConductor,
     /// Corrections demandées à l'auteur.
     ChangesRequested(String),
 }
@@ -594,9 +594,9 @@ pub async fn review<E: Engine>(
     let repo = repo_of(&objective)?;
     let (outcome, note) = if proposal.refusals >= MAX_REFUSALS {
         (
-            ReviewOutcome::ForwardedToHugo,
+            ReviewOutcome::ForwardedToConductor,
             format!(
-                "Chef de projet : après {} refus, je transmets cette proposition à Hugo, qui tranchera.",
+                "Chef de projet : après {} refus, je transmets cette proposition au chef d'orchestre, qui tranchera.",
                 proposal.refusals
             ),
         )
@@ -669,7 +669,7 @@ pub async fn review<E: Engine>(
             )?;
         }
         _ => {
-            store.set_dossier_status(spec.kind, id, DossierStatus::AwaitingHugo, None)?;
+            store.set_dossier_status(spec.kind, id, DossierStatus::AwaitingConductor, None)?;
         }
     }
     store.add_note(id, &note)?;
@@ -677,7 +677,7 @@ pub async fn review<E: Engine>(
         let mut body = format!("{}\n{note}", spec.marker);
         if !matches!(outcome, ReviewOutcome::ChangesRequested(_)) {
             body.push_str(&format!(
-                "\n\n**Hugo** : fusionnez cette PR pour valider {}, ou fermez-la avec un \
+                "\n\n**le chef d'orchestre** : fusionnez cette PR pour valider {}, ou fermez-la avec un \
 commentaire qui explique ce qui ne va pas.",
                 spec.subject
             ));
@@ -687,25 +687,25 @@ commentaire qui explique ce qui ne va pas.",
     Ok(outcome)
 }
 
-// --- Décision d'Hugo ------------------------------------------------------
+// --- Décision du chef d'orchestre ------------------------------------------------------
 
-/// Décision d'Hugo lue dans Forgejo.
+/// Décision du chef d'orchestre lue dans Forgejo.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HugoDecision {
+pub enum ConductorDecision {
     /// PR fusionnée : dossier validé.
     Approved(DossierKind, TicketId),
     /// PR fermée sans fusion : à réécrire, avec son commentaire.
     Rejected(DossierKind, TicketId, String),
 }
 
-/// Lit dans Forgejo les décisions d'Hugo sur les PR des dossiers d'un
+/// Lit dans Forgejo les décisions du chef d'orchestre sur les PR des dossiers d'un
 /// dépôt : fusionnée = validé, fermée = refusé (son dernier commentaire
 /// donne le motif).
 pub async fn import_decisions(
     forge: &ForgejoClient,
     store: &mut Store,
     repository: &str,
-) -> Result<Vec<HugoDecision>, crate::framing::ImportError> {
+) -> Result<Vec<ConductorDecision>, crate::framing::ImportError> {
     let Some(repo) = RepoRef::parse(repository) else {
         return Ok(Vec::new());
     };
@@ -716,7 +716,7 @@ pub async fn import_decisions(
             if d.repository != repository
                 || !matches!(
                     d.status,
-                    DossierStatus::Proposed | DossierStatus::AwaitingHugo
+                    DossierStatus::Proposed | DossierStatus::AwaitingConductor
                 )
             {
                 continue;
@@ -727,9 +727,12 @@ pub async fn import_decisions(
                 store.set_dossier_status(kind, d.objective, DossierStatus::Approved, None)?;
                 store.add_note(
                     d.objective,
-                    &format!("Hugo a validé {} (PR {n} fusionnée)", spec.subject),
+                    &format!(
+                        "Le chef d'orchestre a validé {} (PR {n} fusionnée)",
+                        spec.subject
+                    ),
                 )?;
-                out.push(HugoDecision::Approved(kind, d.objective));
+                out.push(ConductorDecision::Approved(kind, d.objective));
             } else if !pr.open {
                 let reason = forge
                     .comments(&repo, n)
@@ -741,7 +744,7 @@ pub async fn import_decisions(
                         "PR fermée sans commentaire : propose une autre solution".into()
                     });
                 reject_with(store, spec, d.objective, &reason)?;
-                out.push(HugoDecision::Rejected(kind, d.objective, reason));
+                out.push(ConductorDecision::Rejected(kind, d.objective, reason));
             }
         }
     }
@@ -758,17 +761,21 @@ fn reject_with(
         spec.kind,
         id,
         DossierStatus::ToWrite,
-        Some(&format!("Hugo : {}", reason.trim())),
+        Some(&format!("Le chef d'orchestre : {}", reason.trim())),
     )?;
     store.add_note(
         id,
-        &format!("Hugo a refusé {} : {}", spec.subject, reason.trim()),
+        &format!(
+            "Le chef d'orchestre a refusé {} : {}",
+            spec.subject,
+            reason.trim()
+        ),
     )?;
     Ok(())
 }
 
-/// Dossier à décider par Hugo (proposé ou approuvé par le chef de projet).
-fn pending_for_hugo(
+/// Dossier à décider par le chef d'orchestre (proposé ou approuvé par le chef de projet).
+fn pending_for_conductor(
     store: &Store,
     spec: &DossierSpec,
     id: TicketId,
@@ -778,7 +785,7 @@ fn pending_for_hugo(
         .filter(|d| {
             matches!(
                 d.status,
-                DossierStatus::Proposed | DossierStatus::AwaitingHugo
+                DossierStatus::Proposed | DossierStatus::AwaitingConductor
             )
         })
         .ok_or_else(|| {
@@ -790,7 +797,7 @@ fn pending_for_hugo(
         })
 }
 
-/// Hugo valide le dossier par la ligne de commande : la PR est fusionnée
+/// Le chef d'orchestre valide le dossier par la ligne de commande : la PR est fusionnée
 /// avec le compte `forge` (celui de l'intégrateur).
 pub async fn approve(
     forge: &ForgejoClient,
@@ -798,7 +805,7 @@ pub async fn approve(
     spec: &DossierSpec,
     id: TicketId,
 ) -> Result<(), ManagerError> {
-    let d = pending_for_hugo(store, spec, id)?;
+    let d = pending_for_conductor(store, spec, id)?;
     if let Some(n) = d.pull_request {
         let repo = RepoRef::parse(&d.repository)
             .ok_or_else(|| ManagerError::NotReady(format!("dépôt « {} »", d.repository)))?;
@@ -811,7 +818,7 @@ pub async fn approve(
                     &MergeRequest {
                         style: MergeStyle::Squash,
                         title: &format!(
-                            "{} de l'objectif {} validé par Hugo",
+                            "{} de l'objectif {} validé par le chef d'orchestre",
                             capitalize(spec.document),
                             store.reference(id)
                         ),
@@ -829,11 +836,14 @@ pub async fn approve(
         }
     }
     store.set_dossier_status(spec.kind, id, DossierStatus::Approved, None)?;
-    store.add_note(id, &format!("Hugo a validé {}", spec.subject))?;
+    store.add_note(
+        id,
+        &format!("Le chef d'orchestre a validé {}", spec.subject),
+    )?;
     Ok(())
 }
 
-/// Hugo refuse le dossier par la ligne de commande : la PR est fermée avec
+/// Le chef d'orchestre refuse le dossier par la ligne de commande : la PR est fermée avec
 /// son motif, l'auteur le réécrit.
 pub async fn reject(
     forge: &ForgejoClient,
@@ -842,7 +852,7 @@ pub async fn reject(
     id: TicketId,
     reason: &str,
 ) -> Result<(), ManagerError> {
-    let d = pending_for_hugo(store, spec, id)?;
+    let d = pending_for_conductor(store, spec, id)?;
     if let Some(n) = d.pull_request
         && let Some(repo) = RepoRef::parse(&d.repository)
         && forge.pull_request(&repo, n).await?.open
@@ -851,7 +861,11 @@ pub async fn reject(
             .close_pull_request(
                 &repo,
                 n,
-                &format!("{}\nRefusée par Hugo : {}", spec.marker, reason.trim()),
+                &format!(
+                    "{}\nRefusée par le chef d'orchestre : {}",
+                    spec.marker,
+                    reason.trim()
+                ),
             )
             .await?;
     }

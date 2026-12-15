@@ -1,7 +1,7 @@
 //! Miroir des tickets dans Forgejo.
 //!
 //! La base d'Orchestratix reste la référence pour l'état fin des tickets, le
-//! journal et les métriques ; Forgejo en montre une copie qu'Hugo peut suivre
+//! journal et les métriques ; Forgejo en montre une copie que le chef d'orchestre peut suivre
 //! et piloter :
 //!
 //! - chaque ticket devient un ticket Forgejo, avec son état en étiquette
@@ -18,7 +18,7 @@
 //!   tâche par son ticket « [Tests] … », la rédaction des tests par le
 //!   testeur, qui se ferme quand les tests sont écrits (TDD) ;
 //! - chaque question d'un agent devient un ticket Forgejo à l'étiquette
-//!   `question`, assigné à Hugo (le propriétaire du dépôt) : sa réponse en
+//!   `question`, assigné au chef d'orchestre (le propriétaire du dépôt) : sa réponse en
 //!   commentaire est transmise à l'agent, puis le ticket est fermé. Fermer
 //!   la question sans répondre laisse l'agent faire au mieux : rien ne
 //!   bloque l'équipe.
@@ -43,13 +43,13 @@ pub const TESTS_LABEL: &str = "tests";
 /// Marqueur caché des tickets « rédaction des tests » (suivi du numéro de
 /// la tâche d'Orchestratix).
 pub(crate) const TESTS_MARKER: &str = "<!-- orchestratix tests=";
-/// Étiquette des questions des agents à Hugo.
+/// Étiquette des questions des agents au chef d'orchestre.
 pub const QUESTION_LABEL: &str = "question";
 /// Marqueur caché des tickets de question (suivi du numéro interne).
 pub(crate) const QUESTION_MARKER: &str = "<!-- orchestratix question=";
-/// Réponse retenue quand Hugo ferme une question sans répondre.
+/// Réponse retenue quand le chef d'orchestre ferme une question sans répondre.
 pub const NO_ANSWER: &str =
-    "Hugo a fermé la question sans répondre : fais au mieux avec ce que tu sais.";
+    "Le chef d'orchestre a fermé la question sans répondre : fais au mieux avec ce que tu sais.";
 
 /// Bilan d'une synchronisation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -64,11 +64,11 @@ pub struct SyncReport {
     pub updated: usize,
     /// Questions publiées comme tickets Forgejo (question, numéro Forgejo).
     pub questions: Vec<(QuestionId, u64)>,
-    /// Questions auxquelles Hugo a répondu (ou qu'il a fermées) dans Forgejo.
+    /// Questions auxquelles le chef d'orchestre a répondu (ou qu'il a fermées) dans Forgejo.
     pub answers: Vec<QuestionId>,
-    /// Décisions d'Hugo sur les dossiers à validation (architecture, …) :
+    /// Décisions du chef d'orchestre sur les dossiers à validation (architecture, …) :
     /// PR fusionnée ou fermée dans Forgejo.
-    pub dossiers: Vec<crate::dossier::HugoDecision>,
+    pub dossiers: Vec<crate::dossier::ConductorDecision>,
 }
 
 /// Échec de la synchronisation.
@@ -102,7 +102,7 @@ pub async fn sync_repository(
         .collect();
     let mut report = SyncReport::default();
 
-    // 1. Import des tickets ouverts par Hugo (ou un autre compte).
+    // 1. Import des tickets ouverts par le chef d'orchestre (ou un autre compte).
     let linked: HashSet<u64> = store.tickets()?.iter().filter_map(|t| t.issue).collect();
     let mut new_issues: Vec<&Issue> = issues
         .values()
@@ -136,7 +136,7 @@ pub async fn sync_repository(
         report.imported.push(id);
     }
 
-    // Questions des agents : publiées comme tickets assignés à Hugo, et
+    // Questions des agents : publiées comme tickets assignés au chef d'orchestre, et
     // ses réponses en commentaire transmises aux agents.
     sync_questions(
         forge,
@@ -152,7 +152,7 @@ pub async fn sync_repository(
         crate::framing::ImportError::Store(e) => SyncError::Store(e),
         crate::framing::ImportError::Forge(e) => SyncError::Forge(e),
     };
-    // Validation ou refus des dossiers par Hugo (PR fusionnée ou fermée).
+    // Validation ou refus des dossiers par le chef d'orchestre (PR fusionnée ou fermée).
     report.dossiers = crate::dossier::import_decisions(forge, store, repository)
         .await
         .map_err(import_error)?;
@@ -623,7 +623,7 @@ pub fn status_description(status: TicketStatus) -> &'static str {
             "Un agent y travaille : tests écrits par le testeur, puis code par le développeur"
         }
         TicketStatus::Blocked => {
-            "Arrêté : échecs répétés, conflit ou décision attendue d'Hugo ; le chef de projet le reprend"
+            "Arrêté : échecs répétés, conflit ou décision attendue du chef d'orchestre ; le chef de projet le reprend"
         }
         TicketStatus::InReview => {
             "Pull request ouverte : verdict de la CI, relecture, puis fusion par l'intégrateur"
@@ -637,7 +637,7 @@ pub fn status_description(status: TicketStatus) -> &'static str {
     }
 }
 
-/// Publie les questions des agents et lit les réponses d'Hugo.
+/// Publie les questions des agents et lit les réponses du chef d'orchestre.
 async fn sync_questions(
     forge: &ForgejoClient,
     store: &mut Store,
@@ -663,14 +663,14 @@ async fn sync_questions(
         let Some(number) = q.issue else {
             let (title, body) = question_issue(&q, &ticket);
             let n = forge.create_issue(repo, &title, &body, &label).await?;
-            // Hugo est le propriétaire du dépôt : la question lui revient.
+            // Le chef d'orchestre est le propriétaire du dépôt : la question lui revient.
             if let Err(e) = forge.set_assignees(repo, n, &[repo.owner.as_str()]).await {
-                warn!(issue = n, error = %e, "question non assignée à Hugo");
+                warn!(issue = n, error = %e, "question non assignée au chef d'orchestre");
             }
             store.set_question_issue(q.id, Some(n))?;
             store.add_note(
                 ticket.id,
-                &format!("Question pour Hugo publiée dans Forgejo : #{n}"),
+                &format!("Question pour le chef d'orchestre publiée dans Forgejo : #{n}"),
             )?;
             info!(
                 ticket = ticket.id.0,
@@ -799,7 +799,7 @@ pub async fn ensure_labels(
     wanted.push((
         QUESTION_LABEL.into(),
         "#d876e3",
-        "Question d'un agent à Hugo : répondre en commentaire, la réponse est transmise à l'agent",
+        "Question d'un agent au chef d'orchestre : répondre en commentaire, la réponse est transmise à l'agent",
         false,
     ));
     let mut out = Vec::new();
@@ -878,7 +878,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn questions_become_forgejo_tickets_assigned_to_hugo() {
+    async fn questions_become_forgejo_tickets_assigned_to_conductor() {
         use orchestratix_core::Role;
         use serde_json::json;
         use wiremock::matchers::{body_partial_json, method, path};
@@ -936,7 +936,7 @@ mod tests {
         // Pas encore de réponse : le ticket attend, l'équipe continue.
         assert!(crate::questions::waiting(&store, t.id).unwrap());
 
-        // Hugo répond en commentaire : la réponse passe à l'agent, le
+        // Le chef d'orchestre répond en commentaire : la réponse passe à l'agent, le
         // ticket Forgejo est fermé.
         let (title, body) = question_issue(&store.question(q[0].id).unwrap(), &t);
         assert!(body.contains(QUESTION_MARKER));

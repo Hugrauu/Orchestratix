@@ -30,7 +30,7 @@ pub struct Ask<'a> {
     pub priority: Priority,
     /// Ticket dont le journal reçoit les refus.
     pub ticket: TicketId,
-    /// Poste de l'agent : il peut alors poser ses questions à Hugo au lieu
+    /// Poste de l'agent : il peut alors poser ses questions au chef d'orchestre au lieu
     /// de répondre (voir [`crate::questions`]). `None` pour les appels qui
     /// sont déjà des tours de questions.
     pub role: Option<Role>,
@@ -49,14 +49,14 @@ pub enum AskError {
     Store(StoreError),
     Model(String),
     Rejected(String),
-    /// L'agent a posé des questions à Hugo : le ticket attend ses réponses.
+    /// L'agent a posé des questions au chef d'orchestre : le ticket attend ses réponses.
     Question(Vec<QuestionId>),
 }
 
-/// Texte d'erreur commun quand un agent attend Hugo.
+/// Texte d'erreur commun quand un agent attend le chef d'orchestre.
 pub fn question_message(ids: &[QuestionId]) -> String {
     format!(
-        "{} question(s) posée(s) à Hugo en tickets Forgejo (étiquette question), le ticket attend sa réponse",
+        "{} question(s) posée(s) au chef d'orchestre en tickets Forgejo (étiquette question), le ticket attend sa réponse",
         ids.len()
     )
 }

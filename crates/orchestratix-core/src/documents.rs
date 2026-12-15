@@ -52,7 +52,7 @@ pub fn requirements_document(repository: &str, requirements: &[Requirement]) -> 
         .filter(|r| r.status == RequirementStatus::Baselined)
         .count();
     out.push_str(&format!(
-        "{} exigence(s), dont {baselined} validée(s) par Hugo (référence).\n",
+        "{} exigence(s), dont {baselined} validée(s) par le chef d'orchestre (référence).\n",
         active.len()
     ));
     if active.is_empty() {
@@ -119,7 +119,7 @@ pub fn requirements_document(repository: &str, requirements: &[Requirement]) -> 
 pub fn verification_plan_document(repository: &str, verifications: &[Verification]) -> String {
     let mut out = format!(
         "# Plan de vérification – {repository}\n\n{GENERATED}\n\n\
-Méthodes : **I** inspection, **A** analyse, **D** démonstration (jouée par Hugo), **T** test automatique.\n"
+Méthodes : **I** inspection, **A** analyse, **D** démonstration (jouée par le chef d'orchestre), **T** test automatique.\n"
     );
     if !verifications.iter().any(Verification::is_active) {
         out.push_str("\nAucune vérification pour l'instant.\n");
@@ -224,7 +224,7 @@ mod tests {
             priority: Moscow::Must,
             version: version.map(Into::into),
             origin: if id == 1 {
-                "Réponse d'Hugo".into()
+                "Réponse du chef d'orchestre".into()
             } else {
                 String::new()
             },
@@ -250,7 +250,7 @@ mod tests {
         assert!(v01 < v02 && v02 < none);
         assert!(doc.contains("3 exigence(s), dont 1 validée(s)"));
         assert!(doc.contains("| EXG-001 | Le jeu doit \\| faire 1 | en moins de 2 s |"));
-        assert!(doc.contains("**EXG-001** — origine : Réponse d'Hugo"));
+        assert!(doc.contains("**EXG-001** — origine : Réponse du chef d'orchestre"));
         assert!(doc.contains("~~EXG-004~~"));
         assert!(!doc[..doc.find("## Exigences retirées").unwrap()].contains("EXG-004"));
     }

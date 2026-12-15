@@ -136,14 +136,14 @@ enum Command {
     /// Cahier des charges : exigences (EXG-…) tenues par le chef de projet.
     #[command(subcommand)]
     Exigence(exigences::RequirementCommand),
-    /// Dossiers d'architecture : à valider ou refuser par Hugo.
+    /// Dossiers d'architecture : à valider ou refuser par le chef d'orchestre.
     Architecture {
         #[command(subcommand)]
         commande: DossierCommand,
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Documents de game design (jeux) : à valider ou refuser par Hugo.
+    /// Documents de game design (jeux) : à valider ou refuser par le chef d'orchestre.
     GameDesign {
         #[command(subcommand)]
         commande: DossierCommand,
@@ -291,7 +291,7 @@ enum Command {
     },
     /// Fait travailler toute l'équipe sur les tickets ouverts, du plus
     /// prioritaire au moins prioritaire, jusqu'à ce qu'il n'y ait plus rien à
-    /// faire sans Hugo.
+    /// faire sans le chef d'orchestre.
     Equipe {
         /// Nombre maximal de tickets à traiter (sans limite par défaut).
         #[arg(long)]
@@ -943,7 +943,7 @@ fn main() -> ExitCode {
     // Pendant qu'une séance d'équipe tourne, une commande qui fait travailler
     // un agent devient un ordre, traité juste après l'étape en cours (un seul
     // modèle à la fois sur la carte).
-    let result = match director_order(&cli) {
+    let result = match conductor_order(&cli) {
         Ok(true) => return ExitCode::SUCCESS,
         Ok(false) => dispatch(cli),
         Err(e) => Err(e),
@@ -973,7 +973,7 @@ fn team_running(store: &Store) -> Result<bool> {
 
 /// Si une séance d'équipe tourne et que la commande fait travailler un
 /// agent, l'enregistre comme ordre et renvoie vrai.
-fn director_order(cli: &Cli) -> Result<bool> {
+fn conductor_order(cli: &Cli) -> Result<bool> {
     use orchestratix_store::OrderKind;
     let (kind, ticket, depots): (OrderKind, Option<u64>, &[String]) = match &cli.command {
         Command::Travailler { ticket, .. } => (OrderKind::Develop, Some(*ticket), &[]),
@@ -1225,7 +1225,7 @@ fn dispatch(cli: Cli) -> Result {
             let client = forge.accounts()?.manager;
             runtime().block_on(async {
                 let id = ticket_number(&store, ticket)?;
-                orchestratix_agents::manager::relaunch_by_hugo(&client, &mut store, id).await?;
+                orchestratix_agents::manager::relaunch_by_conductor(&client, &mut store, id).await?;
                 println!("Ticket n° {ticket} relancé depuis la branche principale.");
                 Ok(())
             })
@@ -1385,7 +1385,9 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn postes(minimal: bool) {
-    println!("Directeur : Hugo (répond aux questions, valide le cahier des charges et la recette)");
+    println!(
+        "Chef d'orchestre : vous (répondez aux questions, validez le cahier des charges et la recette)"
+    );
     for team in Team::ALL {
         let roles: Vec<Role> = Role::ALL
             .into_iter()
@@ -1510,7 +1512,7 @@ async fn try_search(url: Option<&str>, query: &str) -> Result {
     Ok(())
 }
 
-/// Dossier des compétences personnelles de Hugo.
+/// Dossier des compétences personnelles du chef d'orchestre.
 fn skills_dir() -> Result<PathBuf> {
     Ok(settings_file()?.with_file_name("skills"))
 }
@@ -1896,7 +1898,7 @@ fn render_state(snap: &orchestratix_view::Snapshot, m: &orchestratix_view::Machi
         }
     }
     if !snap.orders.is_empty() {
-        let _ = writeln!(o, "\nOrdres d'Hugo :");
+        let _ = writeln!(o, "\nOrdres du chef d'orchestre :");
         for ord in &snap.orders {
             let _ = writeln!(
                 o,
@@ -2028,7 +2030,11 @@ fn ticket(store: &mut Store, cmd: TicketCommand) -> Result {
                     println!("Ticket {} déjà {}.", t.reference(), t.status());
                     continue;
                 }
-                store.transition(&mut t, TicketStatus::Abandoned, "Abandonné par Hugo")?;
+                store.transition(
+                    &mut t,
+                    TicketStatus::Abandoned,
+                    "Abandonné par le chef d'orchestre",
+                )?;
                 println!("Ticket {} abandonné : {}", t.reference(), t.title);
             }
             println!(
@@ -2516,7 +2522,7 @@ async fn unblock<E: orchestratix_core::Engine>(
     Ok(r)
 }
 
-/// Fait travailler l'équipe jusqu'à ce qu'il ne reste rien à faire sans Hugo.
+/// Fait travailler l'équipe jusqu'à ce qu'il ne reste rien à faire sans le chef d'orchestre.
 /// Qui travaille est noté dans la base, pour l'interface et `etat`.
 async fn run_team<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
@@ -2564,7 +2570,7 @@ async fn team_session<E: orchestratix_core::Engine>(
         .collect();
     let mut project = None;
     loop {
-        // Hugo a pu changer de projet depuis la page web ou la fenêtre :
+        // Le chef d'orchestre a pu changer de projet depuis la page web ou la fenêtre :
         // l'équipe passe au nouveau à l'action suivante.
         let now = current_project();
         if now != project {
@@ -2573,7 +2579,7 @@ async fn team_session<E: orchestratix_core::Engine>(
             }
             project = now;
         }
-        // Forgejo d'abord : tickets ouverts ou fermés à la main par Hugo,
+        // Forgejo d'abord : tickets ouverts ou fermés à la main par le chef d'orchestre,
         // dans le projet en cours aussi s'il vient d'être choisi.
         let mut synced = depots.to_vec();
         synced.extend(project.clone());
@@ -2584,18 +2590,18 @@ async fn team_session<E: orchestratix_core::Engine>(
                 goal = store.reference(goal)
             );
         }
-        // Les ordres d'Hugo passent d'abord, avant ce que le chef de projet
+        // Les ordres du chef d'orchestre passent d'abord, avant ce que le chef de projet
         // avait prévu.
         let mut order_id = None;
         if let Some(order) = store.take_order()? {
             match manager::order_step(store, &order)? {
                 Some(step) => {
-                    println!("Ordre {} d'Hugo : {}.", order.id, order.label);
+                    println!("Ordre {} du chef d'orchestre : {}.", order.id, order.label);
                     order_id = Some((order.id, step));
                 }
                 None => {
                     println!(
-                        "Ordre {} d'Hugo ({}) : plus rien à faire pour ce ticket.",
+                        "Ordre {} du chef d'orchestre ({}) : plus rien à faire pour ce ticket.",
                         order.id, order.label
                     );
                     store.finish_order(order.id, false, "plus rien à faire pour ce ticket")?;
@@ -2608,7 +2614,7 @@ async fn team_session<E: orchestratix_core::Engine>(
         let next = match order_id.as_ref() {
             Some((_, step)) => Some(step.clone()),
             None => {
-                // Seul le projet en cours avance ; les autres attendent qu'Hugo
+                // Seul le projet en cours avance ; les autres attendent que le chef d'orchestre
                 // y revienne.
                 let mut skip = skip.clone();
                 skip.extend(manager::outside_project(store, project.as_deref())?);
@@ -2729,7 +2735,7 @@ async fn team_session<E: orchestratix_core::Engine>(
         if left_overs && let Some(repo) = &after.repository {
             untidy.insert(repo.clone());
         }
-        // Campagne qui attend la CI ou Hugo, plan incomplet : on n'y revient
+        // Campagne qui attend la CI ou le chef d'orchestre, plan incomplet : on n'y revient
         // pas dans la même séance.
         let still_pending = match &step {
             Step::Campaign(id) => {
@@ -2746,7 +2752,7 @@ async fn team_session<E: orchestratix_core::Engine>(
         match result {
             Ok(()) => {
                 failures = 0;
-                // Ticket bloqué qui attend Hugo, ou objectif impossible à
+                // Ticket bloqué qui attend le chef d'orchestre, ou objectif impossible à
                 // découper : le chef de projet ne le reprend pas en boucle.
                 if matches!(step, Step::Unblock(_) | Step::Plan(_) | Step::Split(_))
                     && matches!(after.status(), TicketStatus::Blocked)
@@ -2762,7 +2768,7 @@ async fn team_session<E: orchestratix_core::Engine>(
                     skip.insert(id);
                 }
             }
-            // Un agent a posé une question à Hugo : le ticket attend sa
+            // Un agent a posé une question au chef d'orchestre : le ticket attend sa
             // réponse, ce n'est pas une panne.
             Err(e) if orchestratix_agents::questions::waiting(store, id)? => {
                 failures = 0;
@@ -2790,7 +2796,7 @@ async fn team_session<E: orchestratix_core::Engine>(
     synchronize(&crew.forge.manager, store, depots, false).await;
     tidy(&crew.forge.janitor, store, depots, false, false).await;
     // Tickets bloqués ou mis de côté : repris à la prochaine séance, jamais
-    // laissés à Hugo.
+    // laissés au chef d'orchestre.
     let later: Vec<Ticket> = store
         .tickets()?
         .into_iter()
@@ -2826,7 +2832,7 @@ async fn team_session<E: orchestratix_core::Engine>(
                 id = store.reference(id)
             );
         }
-        for id in orchestratix_agents::dossier::awaiting_hugo(store, kind)? {
+        for id in orchestratix_agents::dossier::awaiting_conductor(store, kind)? {
             waiting_dossiers = true;
             println!(
                 "\nObjectif {id} : {}",
@@ -2851,7 +2857,10 @@ async fn team_session<E: orchestratix_core::Engine>(
             println!("  {} {}", t.reference(), t.title);
         }
     }
-    if later.is_empty() && !waiting_dossiers && framing.iter().all(|(_, p)| !p.waits_for_hugo()) {
+    if later.is_empty()
+        && !waiting_dossiers
+        && framing.iter().all(|(_, p)| !p.waits_for_conductor())
+    {
         println!("\nPlus rien à faire : tous les tickets sont terminés.");
     }
     Ok(())
@@ -2885,21 +2894,21 @@ async fn synchronize(
                     );
                 }
                 for d in &r.dossiers {
-                    use orchestratix_agents::dossier::{HugoDecision, spec};
+                    use orchestratix_agents::dossier::{ConductorDecision, spec};
                     match d {
-                        HugoDecision::Approved(kind, id) => {
+                        ConductorDecision::Approved(kind, id) => {
                             let s = spec(*kind);
                             println!(
-                                "Forgejo ({repo}) : {} de l'objectif {id} validé par Hugo, {}.",
+                                "Forgejo ({repo}) : {} de l'objectif {id} validé par le chef d'orchestre, {}.",
                                 s.document,
                                 s.next,
                                 id = store.reference(*id)
                             )
                         }
-                        HugoDecision::Rejected(kind, id, _) => {
+                        ConductorDecision::Rejected(kind, id, _) => {
                             let s = spec(*kind);
                             println!(
-                                "Forgejo ({repo}) : {} de l'objectif {id} refusé par Hugo, {} le reprend.",
+                                "Forgejo ({repo}) : {} de l'objectif {id} refusé par le chef d'orchestre, {} le reprend.",
                                 s.document,
                                 s.author_name,
                                 id = store.reference(*id)
@@ -3464,7 +3473,7 @@ async fn create_repository(
         eprintln!("Attention : CI non activée ({e}) : Paramètres du dépôt › Actions.");
     }
     // Étiquettes d'Orchestratix dès la création, dont « question » : les
-    // questions des agents y deviennent des tickets assignés à Hugo, le
+    // questions des agents y deviennent des tickets assignés au chef d'orchestre, le
     // propriétaire du dépôt.
     if let Err(e) = orchestratix_agents::sync::ensure_labels(&client, &repo).await {
         eprintln!("Attention : étiquettes non créées ({e}) : la synchronisation réessaiera.");
@@ -3492,7 +3501,7 @@ async fn create_repository(
 }
 
 /// Description du dépôt Forgejo d'un nouveau projet : la première ligne des
-/// indications d'Hugo, raccourcie.
+/// indications du chef d'orchestre, raccourcie.
 fn project_description(goal: &str) -> String {
     const MAX: usize = 200;
     let first = goal.lines().map(str::trim).find(|l| !l.is_empty());
@@ -3528,7 +3537,7 @@ fn project_list(projects: &[orchestratix_forgejo::Project], current: Option<&str
     out
 }
 
-/// Plus de projet en cours : l'équipe attend qu'Hugo en choisisse un. La
+/// Plus de projet en cours : l'équipe attend que le chef d'orchestre en choisisse un. La
 /// valeur vide l'emporte sur celle de l'environnement.
 fn forget_current_project(depot: &str) -> Result {
     if current_project().as_deref() == Some(depot) {
@@ -3583,7 +3592,11 @@ fn abandon_project_tickets(store: &mut Store, depot: &str) -> Result<usize> {
     let mut n = 0;
     for mut t in store.tickets()? {
         if t.repository.as_deref() == Some(depot) && !t.status().is_final() {
-            store.transition(&mut t, TicketStatus::Abandoned, "Projet supprimé par Hugo")?;
+            store.transition(
+                &mut t,
+                TicketStatus::Abandoned,
+                "Projet supprimé par le chef d'orchestre",
+            )?;
             n += 1;
         }
     }
@@ -3609,7 +3622,7 @@ async fn preparer(depot: &str, forge: &ForgeArgs) -> Result {
 }
 
 /// Fait avancer le cadrage d'un objectif d'une étape.
-/// Auteur d'un dossier (game designer, architecte) : questions à Hugo, ou
+/// Auteur d'un dossier (game designer, architecte) : questions au chef d'orchestre, ou
 /// document proposé en PR.
 async fn design<E: orchestratix_core::Engine>(
     crew: &Crew<'_, E>,
@@ -3698,7 +3711,7 @@ async fn review_dossier<E: orchestratix_core::Engine>(
                 spec.author_name
             );
         }
-        ReviewOutcome::Approved | ReviewOutcome::ForwardedToHugo => {
+        ReviewOutcome::Approved | ReviewOutcome::ForwardedToConductor => {
             println!(
                 "Chef de projet : {}",
                 dossier_waiting_line(store, spec, id)?
@@ -3708,7 +3721,7 @@ async fn review_dossier<E: orchestratix_core::Engine>(
     Ok(())
 }
 
-/// Ligne qui dit à Hugo comment décider d'un dossier.
+/// Ligne qui dit au chef d'orchestre comment décider d'un dossier.
 fn dossier_waiting_line(
     store: &Store,
     spec: &orchestratix_agents::dossier::DossierSpec,
@@ -3734,7 +3747,7 @@ fn dossier_waiting_line(
     })
 }
 
-/// `orchestratix architecture …` (et autres dossiers) : décisions d'Hugo.
+/// `orchestratix architecture …` (et autres dossiers) : décisions du chef d'orchestre.
 async fn dossier(
     forge: &ForgeArgs,
     store: &mut Store,

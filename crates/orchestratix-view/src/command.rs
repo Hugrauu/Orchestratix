@@ -190,7 +190,7 @@ impl Launcher {
         value.filter(|v| !v.trim().is_empty())
     }
 
-    /// Lance une commande tapée par Hugo.
+    /// Lance une commande tapée par le chef d'orchestre.
     pub fn run(&self, line: &str, wake: impl Fn() + Send + Clone + 'static) -> Result<Run, String> {
         self.run_all(line, &[line.to_string()], wake)
     }

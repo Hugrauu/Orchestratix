@@ -1,26 +1,26 @@
-//! Questions des agents à Hugo pendant le travail (choix d'Hugo : tout agent
+//! Questions des agents au chef d'orchestre pendant le travail (choix retenu : tout agent
 //! peut lui poser des questions, sans limite).
 //!
 //! Chaque appel au modèle d'un agent ([`crate::llm::Ask::role`]) lui permet,
 //! s'il lui manque une information indispensable, de poser une question au
-//! lieu de répondre : une ligne `QUESTION POUR HUGO : …` en texte libre, ou
-//! le champ `question_pour_hugo` en JSON. La question est rangée sur le
+//! lieu de répondre : une ligne `QUESTION POUR LE CHEF D'ORCHESTRE : …` en texte libre, ou
+//! le champ `question_pour_le_chef_d_orchestre` en JSON. La question est rangée sur le
 //! ticket, qui attend la réponse pendant que l'équipe continue le reste ;
-//! la synchronisation la publie comme ticket Forgejo assigné à Hugo
+//! la synchronisation la publie comme ticket Forgejo assigné au chef d'orchestre
 //! (étiquette `question`, voir [`crate::sync`]), où il répond en
 //! commentaire.
 //!
 //! En développement et en test, une question signale une spécification à
-//! améliorer : la réponse d'Hugo est ajoutée à la description du ticket et le
+//! améliorer : la réponse du chef d'orchestre est ajoutée à la description du ticket et le
 //! chef de projet le note.
 
 use orchestratix_core::{Role, TicketId};
 use orchestratix_store::{Question, QuestionId, Store, StoreError};
 
 /// Début de ligne d'une question en texte libre.
-pub(crate) const TEXT_MARKER: &str = "QUESTION POUR HUGO :";
+pub(crate) const TEXT_MARKER: &str = "QUESTION POUR LE CHEF D'ORCHESTRE :";
 /// Champ JSON d'une question.
-pub(crate) const JSON_FIELD: &str = "question_pour_hugo";
+pub(crate) const JSON_FIELD: &str = "question_pour_le_chef_d_orchestre";
 
 /// Consigne ajoutée au prompt système d'un agent.
 pub(crate) fn instruction(json: bool) -> String {
@@ -36,7 +36,7 @@ rien d'autre"
         )
     };
     format!(
-        "\n\nQuestions à Hugo, le directeur : si une information indispensable manque et que ni la \
+        "\n\nQuestions au chef d'orchestre : si une information indispensable manque et que ni la \
 demande, ni les exigences, ni l'architecture ne la donnent, {how}. Pose autant de questions qu'il \
 le faut, mais seulement pour ce qui t'empêche vraiment de bien faire le travail."
     )
@@ -96,13 +96,13 @@ pub(crate) fn record(
         + 1;
     let asked = store.ask_questions_as(role, ticket, round, texts)?;
     let mut note = format!(
-        "Question(s) {} pour Hugo, le ticket attend sa réponse :",
+        "Question(s) {} pour le chef d'orchestre, le ticket attend sa réponse :",
         role.title()
     );
     for q in &asked {
         note.push_str(&format!("\n- {}", q.text));
     }
-    note.push_str("\nChaque question devient un ticket Forgejo assigné à Hugo (étiquette question) : il y répond en commentaire.");
+    note.push_str("\nChaque question devient un ticket Forgejo assigné au chef d'orchestre (étiquette question) : il y répond en commentaire.");
     store.add_note(ticket, &note)?;
     if is_work_role(role) {
         store.add_note(
@@ -125,7 +125,7 @@ pub fn is_work_role(role: Role) -> bool {
     )
 }
 
-/// Vrai si le ticket attend des réponses d'Hugo.
+/// Vrai si le ticket attend des réponses du chef d'orchestre.
 pub fn waiting(store: &Store, ticket: TicketId) -> Result<bool, StoreError> {
     Ok(store
         .questions(Some(ticket))?
@@ -133,19 +133,19 @@ pub fn waiting(store: &Store, ticket: TicketId) -> Result<bool, StoreError> {
         .any(|q| q.answer.is_none()))
 }
 
-/// Enregistre la réponse d'Hugo. Pour une question de dev ou de test, la
+/// Enregistre la réponse du chef d'orchestre. Pour une question de dev ou de test, la
 /// précision est ajoutée à la description du ticket : la spécification est
 /// corrigée pour la suite.
 pub fn answer(store: &mut Store, id: QuestionId, text: &str) -> Result<Question, StoreError> {
     let q = store.answer_question(id, text)?;
     store.add_note(
         q.ticket,
-        &format!("Hugo a répondu à {} : {}", q.id, text.trim()),
+        &format!("Le chef d'orchestre a répondu à {} : {}", q.id, text.trim()),
     )?;
     let mut ticket = store.ticket(q.ticket)?;
     if is_work_role(q.asked_by) && !ticket.goal {
         ticket.description = format!(
-            "{}\n\nPrécision d'Hugo ({}, question {}) : {}\n→ {}",
+            "{}\n\nPrécision du chef d'orchestre ({}, question {}) : {}\n→ {}",
             ticket.description.trim_end(),
             q.id,
             q.asked_by.title().to_lowercase(),
@@ -176,7 +176,7 @@ mod tests {
     fn questions_are_found_in_text_and_json() {
         assert_eq!(
             find(
-                "RÉSUMÉ : x\nQUESTION POUR HUGO : Quelle vitesse ?\n- question pour hugo : Et la taille ?",
+                "RÉSUMÉ : x\nQUESTION POUR LE CHEF D'ORCHESTRE : Quelle vitesse ?\n- question pour le chef d'orchestre : Et la taille ?",
                 false
             ),
             ["Quelle vitesse ?", "Et la taille ?"]
@@ -184,12 +184,18 @@ mod tests {
         assert!(find("FICHIER : a.gd", false).is_empty());
         assert_eq!(
             find(
-                r#"{"verdict": "ok", "question_pour_hugo": "A ?\nB ?"}"#,
+                r#"{"verdict": "ok", "question_pour_le_chef_d_orchestre": "A ?\nB ?"}"#,
                 true
             ),
             ["A ?", "B ?"]
         );
-        assert!(find(r#"{"verdict": "ok", "question_pour_hugo": " "}"#, true).is_empty());
+        assert!(
+            find(
+                r#"{"verdict": "ok", "question_pour_le_chef_d_orchestre": " "}"#,
+                true
+            )
+            .is_empty()
+        );
         assert!(find(r#"{"verdict": "ok"}"#, true).is_empty());
         let s = extend_schema(r#"{"type": "object", "properties": {"a": {"type": "string"}}}"#);
         assert!(s.contains(JSON_FIELD));
@@ -207,7 +213,7 @@ mod tests {
             })
             .unwrap();
         let schema = r#"{"type": "object", "properties": {"verdict": {"type": "string"}}}"#;
-        let raw = r#"{"verdict": "", "question_pour_hugo": "La balle peut-elle traverser les briques ?"}"#;
+        let raw = r#"{"verdict": "", "question_pour_le_chef_d_orchestre": "La balle peut-elle traverser les briques ?"}"#;
         let r = with_queue(&[raw], async |q| {
             crate::llm::ask(
                 q,
@@ -237,7 +243,7 @@ mod tests {
         let q = store.question(ids[0]).unwrap();
         assert_eq!(q.asked_by, Role::Reviewer);
         assert!(waiting(&store, t.id).unwrap());
-        // Le ticket attend Hugo : le chef de projet ne le donne à personne.
+        // Le ticket attend le chef d'orchestre : le chef de projet ne le donne à personne.
         let mut planned = store.ticket(t.id).unwrap();
         store
             .transition(&mut planned, orchestratix_core::TicketStatus::Planned, "")

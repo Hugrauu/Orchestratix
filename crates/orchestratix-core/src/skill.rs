@@ -89,8 +89,8 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../../skills/questions-architecture.md"),
     ),
     (
-        "questions-au-directeur.md",
-        include_str!("../../../skills/questions-au-directeur.md"),
+        "questions-au-chef-d-orchestre.md",
+        include_str!("../../../skills/questions-au-chef-d-orchestre.md"),
     ),
     (
         "questions-game-design.md",
@@ -121,7 +121,10 @@ const BUILTIN: &[(&str, &str)] = &[
 
 /// Étapes de travail des postes, telles que les nomme l'en-tête `etapes`.
 pub const STEPS: &[(&str, &str)] = &[
-    ("questions", "chef de projet : questions au directeur"),
+    (
+        "questions",
+        "chef de projet : questions au chef d'orchestre",
+    ),
     ("exigences", "chef de projet : écriture des exigences"),
     (
         "reecriture",
@@ -139,7 +142,7 @@ pub const STEPS: &[(&str, &str)] = &[
     ),
     (
         "questions-architecture",
-        "architecte : questions à Hugo avant le dossier",
+        "architecte : questions au chef d'orchestre avant le dossier",
     ),
     (
         "revue-architecture",
@@ -151,7 +154,7 @@ pub const STEPS: &[(&str, &str)] = &[
     ),
     (
         "questions-game-design",
-        "game designer : questions à Hugo avant le document",
+        "game designer : questions au chef d'orchestre avant le document",
     ),
     (
         "revue-game-design",
@@ -184,7 +187,7 @@ pub const DEFAULT_SKILL_BUDGET: usize = 6_000;
 pub enum SkillOrigin {
     /// Fournie avec Orchestratix.
     BuiltIn,
-    /// Écrite par Hugo dans `~/.config/orchestratix/skills/`.
+    /// Écrite par le chef d'orchestre dans `~/.config/orchestratix/skills/`.
     User,
 }
 

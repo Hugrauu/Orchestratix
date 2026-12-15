@@ -176,7 +176,7 @@ const TEST_REVIEW_PROMPT: &str = "Tu es responsable qualité dans une équipe lo
 une vérification du plan de vérification et tu dis si elle prouve vraiment les exigences qu'elle \
 couvre.
 
-Méthodes : T test automatique, A analyse, I inspection, D démonstration jouée par Hugo.
+Méthodes : T test automatique, A analyse, I inspection, D démonstration jouée par le chef d'orchestre.
 
 Réponds uniquement avec un objet JSON de la forme {\"verdict\": \"ok\", \"reason\": \"…\"}.
 - verdict \"ko\" si la procédure ou le critère de réussite ne permettent pas de conclure que \
@@ -415,7 +415,7 @@ pub async fn security_scan(
             title: title.clone(),
             description: format!(
                 "Le responsable qualité a trouvé dans {} (ligne {}) : {}.\n\nCorriger ou retirer ce \
-code ; si c'est voulu, Hugo peut abandonner cette anomalie.",
+code ; si c'est voulu, le chef d'orchestre peut abandonner cette anomalie.",
                 f.path, f.line, f.what
             ),
             acceptance_criteria: vec![format!("{} ne contient plus : {}", f.path, f.what)],
@@ -454,7 +454,7 @@ pub enum SecurityError {
 /// Bilan d'audit d'un dépôt (ou d'une version).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Audit {
-    /// Exigences pas encore validées par Hugo.
+    /// Exigences pas encore validées par le chef d'orchestre.
     pub not_baselined: Vec<RequirementId>,
     /// Exigences validées qu'aucune vérification ne couvre.
     pub not_covered: Vec<RequirementId>,
@@ -462,7 +462,7 @@ pub struct Audit {
     pub non_compliant: Vec<RequirementId>,
     /// Exigences en attente de vérification, hors démonstrations.
     pub not_verified: Vec<RequirementId>,
-    /// Démonstrations à jouer par Hugo.
+    /// Démonstrations à jouer par le chef d'orchestre.
     pub demonstrations: Vec<VerificationId>,
     /// Vérifications pas encore relues par la qualité.
     pub unreviewed: Vec<VerificationId>,
@@ -474,7 +474,7 @@ pub struct Audit {
 
 impl Audit {
     /// Vrai si plus rien n'empêche la recette, sauf les démonstrations
-    /// qu'Hugo y jouera.
+    /// que le chef d'orchestre y jouera.
     pub fn ready_for_acceptance(&self) -> bool {
         self.not_baselined.is_empty()
             && self.not_covered.is_empty()

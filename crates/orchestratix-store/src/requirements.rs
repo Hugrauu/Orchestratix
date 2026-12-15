@@ -552,7 +552,7 @@ mod tests {
             .unwrap();
         store.record_result(v.id, true, Some("def"), "").unwrap();
         store
-            .record_result(demo.id, true, None, "vu par Hugo")
+            .record_result(demo.id, true, None, "vu par le chef d'orchestre")
             .unwrap();
         assert!(
             store

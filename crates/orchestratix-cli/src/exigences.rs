@@ -29,7 +29,7 @@ pub enum RequirementCommand {
         /// Version du logiciel qui doit la satisfaire (par exemple v0.1).
         #[arg(short, long)]
         version: Option<String>,
-        /// Origine (réponse d'Hugo, objectif…).
+        /// Origine (réponse du chef d'orchestre, objectif…).
         #[arg(short, long, default_value = "")]
         origine: String,
     },
@@ -72,8 +72,8 @@ pub enum RequirementCommand {
         #[arg(short, long)]
         note: Option<String>,
     },
-    /// Hugo valide la référence du cahier des charges : toutes les exigences
-    /// relues du dépôt passent à « validée par Hugo ».
+    /// Le chef d'orchestre valide la référence du cahier des charges : toutes les exigences
+    /// relues du dépôt passent à « validée par le chef d'orchestre ».
     Valider {
         /// Dépôt du projet (proprietaire/nom).
         #[arg(long, env = "ORCHESTRATIX_DEPOT")]
@@ -110,7 +110,7 @@ pub enum VerificationCommand {
         depot: Option<String>,
     },
     /// Enregistre le résultat d'une vérification (par exemple une
-    /// démonstration jouée par Hugo).
+    /// démonstration jouée par le chef d'orchestre).
     Resultat {
         /// Vérification (TST-2 ou 2).
         verification: VerificationId,
@@ -463,7 +463,7 @@ pub fn audit(store: &Store, depot: &str, version: Option<&str>) -> Result {
     let list = |ids: Vec<String>| ids.join(", ");
     let lines: [(&str, Vec<String>); 8] = [
         (
-            "Exigences pas encore validées par Hugo",
+            "Exigences pas encore validées par le chef d'orchestre",
             a.not_baselined.iter().map(ToString::to_string).collect(),
         ),
         (

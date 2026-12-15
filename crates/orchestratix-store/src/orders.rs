@@ -1,4 +1,4 @@
-//! Ordres du directeur : une commande qui fait travailler un agent, donnée
+//! Ordres du chef d'orchestre : une commande qui fait travailler un agent, donnée
 //! pendant qu'`orchestratix equipe` tourne, passe juste après l'étape en
 //! cours, avant ce que le chef de projet avait prévu.
 
@@ -61,7 +61,7 @@ pub enum OrderStatus {
     Done,
     /// Échoué (voir la note).
     Failed,
-    /// Annulé par Hugo.
+    /// Annulé par le chef d'orchestre.
     Cancelled,
 }
 
@@ -96,7 +96,7 @@ impl OrderStatus {
     }
 }
 
-/// Ordre du directeur.
+/// Ordre du chef d'orchestre.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Order {
     /// Numéro, croissant dans le temps.

@@ -74,7 +74,7 @@ pub struct FeedItem {
 }
 
 impl FeedItem {
-    /// Référence du ticket montrée à Hugo (`n° 3`).
+    /// Référence du ticket montrée au chef d'orchestre (`n° 3`).
     pub fn reference(&self) -> String {
         format!("n° {}", self.number)
     }

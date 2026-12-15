@@ -1,16 +1,16 @@
 //! Cadrage d'un objectif par le chef de projet.
 //!
-//! 1. **Questions** : le chef de projet interroge Hugo, le directeur, par
+//! 1. **Questions** : le chef de projet interroge le chef d'orchestre par
 //!    tours de questions courtes, sans limite de tours ni de questions (au
 //!    moins un tour), jusqu'à ce que les réponses suffisent. Chaque question
-//!    devient un ticket Forgejo assigné à Hugo (étiquette `question`, voir
-//!    [`crate::sync`]) ; Hugo y répond en commentaire. L'équipe continue
+//!    devient un ticket Forgejo assigné au chef d'orchestre (étiquette `question`, voir
+//!    [`crate::sync`]) ; le chef d'orchestre y répond en commentaire. L'équipe continue
 //!    les autres tickets en attendant.
 //! 2. **Exigences** : quand les réponses suffisent, il écrit les exigences du
 //!    cahier des charges (énoncé, critère mesurable, priorité, version).
 //! 3. **Contrôle de forme**, sans modèle : une exigence incomplète ou vague
 //!    est renvoyée au chef de projet, qui la réécrit avec le motif.
-//! 4. **Référence** : Hugo valide les exigences (`exigence valider`).
+//! 4. **Référence** : le chef d'orchestre valide les exigences (`exigence valider`).
 //! 5. **Versions** : le chef de projet range les exigences validées en
 //!    tickets globaux (contours fonctionnels), chacun dans une version et
 //!    relié à ses exigences ; chaque ticket global est ensuite découpé en
@@ -44,10 +44,10 @@ pub enum Phase {
     None,
     /// Le chef de projet doit poser des questions ou écrire les exigences.
     Interview,
-    /// Questions sans réponse : Hugo doit répondre.
+    /// Questions sans réponse : le chef d'orchestre doit répondre.
     AwaitingAnswers(Vec<QuestionId>),
     /// Pour un jeu : le document de game design est en cours (game
-    /// designer, relecture du chef de projet, validation d'Hugo).
+    /// designer, relecture du chef de projet, validation du chef d'orchestre).
     GameDesign,
     /// Document de game design validé : le chef de projet écrit les
     /// exigences à partir de lui.
@@ -56,15 +56,15 @@ pub enum Phase {
     Check(Vec<RequirementId>),
     /// Exigences à reprendre : le chef de projet doit les réécrire.
     Rewrite(Vec<RequirementId>),
-    /// Exigences relues : Hugo doit valider la référence.
+    /// Exigences relues : le chef d'orchestre doit valider la référence.
     AwaitingBaseline(Vec<RequirementId>),
     /// Toutes les exigences sont validées : à ranger en versions.
     PlanVersions,
 }
 
 impl Phase {
-    /// Vrai si l'étape attend Hugo.
-    pub fn waits_for_hugo(&self) -> bool {
+    /// Vrai si l'étape attend le chef d'orchestre.
+    pub fn waits_for_conductor(&self) -> bool {
         matches!(self, Phase::AwaitingAnswers(_) | Phase::AwaitingBaseline(_))
     }
 }
@@ -72,7 +72,7 @@ impl Phase {
 /// Ce qu'a fait une étape de cadrage.
 #[derive(Debug, Clone)]
 pub enum FramingOutcome {
-    /// Questions posées à Hugo.
+    /// Questions posées au chef d'orchestre.
     Asked(Vec<Question>),
     /// Questions finies pour un jeu : le game designer écrit le document
     /// avant les exigences.
@@ -90,7 +90,7 @@ pub enum FramingOutcome {
     Rewritten(Vec<RequirementId>),
     /// Tickets globaux créés.
     Planned(Vec<TicketId>),
-    /// Rien à faire sans Hugo.
+    /// Rien à faire sans le chef d'orchestre.
     Waiting(Phase),
 }
 
@@ -103,7 +103,9 @@ impl fmt::Display for FramingOutcome {
                 .join(", ")
         };
         match self {
-            FramingOutcome::Asked(q) => write!(f, "{} question(s) posée(s) à Hugo", q.len()),
+            FramingOutcome::Asked(q) => {
+                write!(f, "{} question(s) posée(s) au chef d'orchestre", q.len())
+            }
             FramingOutcome::HandedToGameDesign => {
                 write!(f, "questions finies, le game designer écrit le document")
             }
@@ -117,9 +119,15 @@ impl fmt::Display for FramingOutcome {
             FramingOutcome::Rewritten(r) => write!(f, "exigences réécrites : {}", ids(r)),
             FramingOutcome::Planned(t) => write!(f, "tickets globaux créés : {}", t.len()),
             FramingOutcome::Waiting(p) => match p {
-                Phase::AwaitingAnswers(q) => write!(f, "{} question(s) attendent Hugo", q.len()),
+                Phase::AwaitingAnswers(q) => {
+                    write!(f, "{} question(s) attendent le chef d'orchestre", q.len())
+                }
                 Phase::AwaitingBaseline(r) => {
-                    write!(f, "exigences à valider par Hugo : {}", ids(r))
+                    write!(
+                        f,
+                        "exigences à valider par le chef d'orchestre : {}",
+                        ids(r)
+                    )
                 }
                 Phase::GameDesign => write!(f, "document de game design en cours"),
                 _ => write!(f, "rien à faire"),
@@ -244,7 +252,7 @@ pub async fn frame<E: Engine>(
     result
 }
 
-/// Dialogue du cadrage : questions posées et réponses d'Hugo.
+/// Dialogue du cadrage : questions posées et réponses du chef d'orchestre.
 /// Questions et réponses déjà échangées, pour le modèle.
 pub(crate) fn transcript(questions: &[Question]) -> String {
     let mut s = String::new();
@@ -255,7 +263,7 @@ pub(crate) fn transcript(questions: &[Question]) -> String {
             format!(" ({})", q.asked_by.title().to_lowercase())
         };
         s.push_str(&format!(
-            "- {}{by} {}\n  Réponse d'Hugo : {}\n",
+            "- {}{by} {}\n  Réponse du chef d'orchestre : {}\n",
             q.id,
             q.text,
             q.answer.as_deref().unwrap_or("(pas de réponse)")
@@ -286,7 +294,7 @@ fn requirement_lines(reqs: &[Requirement]) -> String {
         .collect()
 }
 
-/// Contexte du chef de projet : objectif, dialogue avec Hugo, exigences
+/// Contexte du chef de projet : objectif, dialogue avec le chef d'orchestre, exigences
 /// déjà écrites.
 fn interview_context(goal: &Ticket, questions: &[Question], known: &[Requirement]) -> String {
     let mut context = format!(
@@ -296,7 +304,7 @@ fn interview_context(goal: &Ticket, questions: &[Question], known: &[Requirement
     );
     if !questions.is_empty() {
         context.push_str(&format!(
-            "# Questions déjà posées et réponses d'Hugo\n\n{}\n",
+            "# Questions déjà posées et réponses du chef d'orchestre\n\n{}\n",
             transcript(questions)
         ));
     }
@@ -322,7 +330,7 @@ async fn interview<E: Engine>(
     let known = known_requirements(store, &repo.to_string())?;
     let context = interview_context(goal, &questions, &known);
 
-    // Questions sans limite (choix d'Hugo), au moins un tour : le chef de
+    // Questions sans limite (choix retenu), au moins un tour : le chef de
     // projet arrête quand les réponses suffisent.
     {
         let allowed: &[&str] = if rounds == 0 {
@@ -351,7 +359,7 @@ async fn interview<E: Engine>(
             store.add_note(
                 goal.id,
                 &format!(
-                    "Chef de projet : {} question(s) pour Hugo, publiée(s) en tickets Forgejo (étiquette question)",
+                    "Chef de projet : {} question(s) pour le chef d'orchestre, publiée(s) en tickets Forgejo (étiquette question)",
                     asked.len(),
                 ),
             )?;
@@ -407,7 +415,7 @@ async fn is_game(
 }
 
 /// Le chef de projet écrit les exigences du cahier des charges, à partir
-/// des réponses d'Hugo et, pour un jeu, du document de game design validé.
+/// des réponses du chef d'orchestre et, pour un jeu, du document de game design validé.
 async fn write_requirements<E: Engine>(
     queue: &GpuQueue<E>,
     store: &mut Store,
@@ -421,10 +429,10 @@ async fn write_requirements<E: Engine>(
     let mut context = interview_context(goal, &questions, &known);
     if let Some(design) = crate::game_designer::approved_text(store, goal.id)? {
         context.push_str(&format!(
-            "# Document de game design validé par Hugo\n\n{design}\n\n\
+            "# Document de game design validé par le chef d'orchestre\n\n{design}\n\n\
 Écris les exigences à partir de ce document : chaque ligne du tableau d'équilibrage devient une \
 exigence dont le critère reprend la valeur et l'unité ; chaque point de « Ressenti à vérifier » \
-devient une exigence dont le critère dit qu'Hugo le constate en jouant.\n\n"
+devient une exigence dont le critère dit que le chef d'orchestre le constate en jouant.\n\n"
         ));
     }
     let max = config.max_requirements;
@@ -508,7 +516,7 @@ fn with_skills(
 }
 
 /// Paramètres d'un appel du chef de projet. Hors tour de questions, il peut
-/// aussi poser une question à Hugo au lieu de répondre.
+/// aussi poser une question au chef d'orchestre au lieu de répondre.
 fn ask_params<'a>(
     config: &'a ManagerConfig,
     goal: &Ticket,
@@ -624,7 +632,7 @@ async fn check<E: Engine>(
         note.push_str(&format!(", {id} à reprendre ({reason})"));
     }
     store.add_note(goal.id, &note)?;
-    if rejected.is_empty() && phase(store, goal.id)?.waits_for_hugo() {
+    if rejected.is_empty() && phase(store, goal.id)?.waits_for_conductor() {
         notify(forge, repo, goal, &baseline_comment(store, goal)?).await;
     }
     Ok(FramingOutcome::Checked { accepted, rejected })
@@ -646,7 +654,7 @@ async fn rewrite<E: Engine>(
             .filter(|r| r.id != req.id)
             .collect();
         let prompt = format!(
-            "# Objectif {}\n\n{}\n\n# Réponses d'Hugo\n\n{}\n# Exigence à réécrire : {}\n\n\
+            "# Objectif {}\n\n{}\n\n# Réponses du chef d'orchestre\n\n{}\n# Exigence à réécrire : {}\n\n\
 Énoncé : {}\nCritère : {}\nPriorité : {}\nVersion : {}\n\nMotif du refus : {}\n",
             goal.reference(),
             goal.description,
@@ -702,7 +710,7 @@ async fn plan_versions<E: Engine>(
         .filter(|r| r.status == RequirementStatus::Baselined)
         .collect();
     let prompt = format!(
-        "# Objectif {}\n\n{}\n\n# Exigences validées par Hugo\n\n{}",
+        "# Objectif {}\n\n{}\n\n# Exigences validées par le chef d'orchestre\n\n{}",
         goal.reference(),
         goal.description,
         requirement_lines(&reqs)
@@ -780,7 +788,7 @@ pub(crate) fn signature(role: Role) -> String {
     format!("Agent {} d'Orchestratix.", role.title().to_lowercase())
 }
 
-/// Vrai si le commentaire est signé par un agent (et pas écrit par Hugo).
+/// Vrai si le commentaire est signé par un agent (et pas écrit par le chef d'orchestre).
 pub(crate) fn signed_by_an_agent(text: &str) -> bool {
     text.lines().any(|l| {
         let l = l.trim();
@@ -842,18 +850,18 @@ pub(crate) fn questions_schema(decisions: &[&str]) -> String {
 
 fn questions_system_prompt(allowed: &[&str]) -> String {
     let mut s = String::from(
-        "Tu es chef de projet dans une équipe logicielle. Hugo, le directeur, te confie un \
+        "Tu es chef de projet dans une équipe logicielle. Le chef d'orchestre te confie un \
 objectif. Avant d'écrire le cahier des charges, tu l'interroges pour lever les ambiguïtés et \
 obtenir des exigences mesurables.
 
 Réponds uniquement avec un objet JSON de la forme \
 {\"decision\": \"ask\", \"reason\": \"…\", \"questions\": [\"…\"]}.
 
-- decision \"ask\" : autant de questions courtes qu'il en faut (au moins une), une seule idée par question, auxquelles Hugo \
+- decision \"ask\" : autant de questions courtes qu'il en faut (au moins une), une seule idée par question, auxquelles le chef d'orchestre \
 peut répondre en une phrase : valeurs chiffrées (nombre, taille, vitesse, durée), choix entre \
 deux ou trois options que tu proposes, priorités, ce qui est hors du périmètre, plateforme et \
 commandes. Termine chaque question par « ? ».
-- Ne repose jamais une question déjà posée, et ne demande pas ce que la réponse d'Hugo dit déjà.
+- Ne repose jamais une question déjà posée, et ne demande pas ce que la réponse du chef d'orchestre dit déjà.
 - reason : en une phrase, ce qui manque encore."
     );
     if allowed.contains(&"ready") {
@@ -952,13 +960,13 @@ comportement observable précis (« la balle repart avec le même angle », « 3
 - priority : must (indispensable), should (importante), could (souhaitable), wont (pas dans \
 cette version).
 - version : v0.1 pour le minimum qui fonctionne, puis v0.2, v0.3… pour les ajouts.
-- Utilise les réponses d'Hugo ; quand une information manque, choisis une valeur simple et \
+- Utilise les réponses du chef d'orchestre ; quand une information manque, choisis une valeur simple et \
 raisonnable.
 - Tout est écrit en français.";
 
 fn requirements_system_prompt(max: usize) -> String {
     format!(
-        "Tu es chef de projet dans une équipe logicielle. À partir de l'objectif d'Hugo et de ses \
+        "Tu es chef de projet dans une équipe logicielle. À partir de l'objectif du chef d'orchestre et de ses \
 réponses, tu écris les exigences du cahier des charges.
 
 Réponds uniquement avec un objet JSON de la forme \
@@ -1072,7 +1080,7 @@ const GLOBALS_SCHEMA: &str = r#"{
 
 fn globals_system_prompt(max: usize) -> String {
     format!(
-        "Tu es chef de projet dans une équipe logicielle. Hugo a validé le cahier des charges. \
+        "Tu es chef de projet dans une équipe logicielle. Le chef d'orchestre a validé le cahier des charges. \
 Tu ranges ses exigences en tickets globaux : chacun est un contour fonctionnel (par exemple « \
 Raquette et commandes », « Briques et score ») qu'un responsable du développement découpera \
 ensuite en tâches.
@@ -1221,7 +1229,7 @@ mod tests {
             parse_questions(&mixed, &["ask", "ready"], &asked).unwrap(),
             Some(vec!["Combien de vies ?".to_string()])
         );
-        // Pas de limite au nombre de questions (choix d'Hugo).
+        // Pas de limite au nombre de questions (choix retenu).
         let many = raw(&["A ?", "B ?", "C ?", "D ?", "E ?", "F ?", "G ?"]);
         assert_eq!(
             parse_questions(&many, &["ask"], &[])
@@ -1286,7 +1294,7 @@ mod tests {
             panic!("questions attendues")
         };
         assert_eq!(asked.len(), 2);
-        assert!(phase(&store, goal).unwrap().waits_for_hugo());
+        assert!(phase(&store, goal).unwrap().waits_for_conductor());
 
         store.answer_question(asked[0].id, "3 vies").unwrap();
         store.answer_question(asked[1].id, "Clavier").unwrap();
@@ -1312,7 +1320,7 @@ mod tests {
         let r = store.requirement(ids[0]).unwrap();
         assert_eq!(r.origin, "objectif n° 1 (réponses Q-1 à Q-2)");
 
-        // Relecture SMART par la qualité, puis attente de la validation d'Hugo.
+        // Relecture SMART par la qualité, puis attente de la validation du chef d'orchestre.
         assert_eq!(phase(&store, goal).unwrap(), Phase::Check(ids.clone()));
         let ok = json!({"verdict": "ok", "reason": "mesurable"}).to_string();
         let out = with_queue(&[&ok, &ok, &ok], async |q| {
@@ -1326,7 +1334,7 @@ mod tests {
             Phase::AwaitingBaseline(ids.clone())
         );
 
-        // Hugo refuse une exigence : le chef de projet la réécrit.
+        // Le chef d'orchestre refuse une exigence : le chef de projet la réécrit.
         store
             .set_requirement_status(ids[2], RequirementStatus::Rejected, Some("plutôt en v0.1"))
             .unwrap();
@@ -1465,7 +1473,7 @@ mod tests {
             next(&store),
             Some(Step::Design(DossierKind::GameDesign, goal))
         );
-        // Proposé, relu, puis attendu chez Hugo : le chef de projet n'écrit rien.
+        // Proposé, relu, puis attendu chez le chef d'orchestre : le chef de projet n'écrit rien.
         store
             .propose_dossier(
                 DossierKind::GameDesign,
@@ -1483,12 +1491,12 @@ mod tests {
             .set_dossier_status(
                 DossierKind::GameDesign,
                 goal,
-                DossierStatus::AwaitingHugo,
+                DossierStatus::AwaitingConductor,
                 None,
             )
             .unwrap();
         assert_eq!(next(&store), None);
-        // Hugo valide : les exigences s'écrivent sans nouvelle question.
+        // Le chef d'orchestre valide : les exigences s'écrivent sans nouvelle question.
         store
             .set_dossier_status(DossierKind::GameDesign, goal, DossierStatus::Approved, None)
             .unwrap();
@@ -1565,7 +1573,7 @@ mod tests {
     }
 
     #[test]
-    fn project_manager_frames_but_never_waits_on_hugo() {
+    fn project_manager_frames_but_never_waits_on_conductor() {
         use crate::manager::{Step, next_step};
         let mut store = Store::open_in_memory().unwrap();
         let goal = framed_goal(&mut store);
@@ -1577,7 +1585,7 @@ mod tests {
         store
             .ask_questions(goal, 1, &["Combien de vies ?".into()])
             .unwrap();
-        // En attente d'Hugo : rien pour le chef de projet, ni découpage direct.
+        // En attente du chef d'orchestre : rien pour le chef de projet, ni découpage direct.
         assert_eq!(next_step(&store, &none, &none_repos()).unwrap(), None);
         store.answer_question(QuestionId(1), "3").unwrap();
         assert_eq!(
