@@ -62,13 +62,11 @@ Les compétences de base sont de courts fichiers Markdown dans [`skills/`](skill
 
 ## Accord de contribution
 
-Orchestratix appartient à son auteur, Hugrauu, et il est distribué sous la licence [AGPL v3](LICENSE). Pour que l'auteur reste seul maître du projet, y compris pour en changer la licence plus tard, chaque contribution est acceptée aux conditions suivantes. En ouvrant une pull request, vous déclarez les accepter pour tout ce que vous y proposez :
+Orchestratix appartient à son auteur, Hugrauu, et il est distribué sous la [licence Apache 2.0](LICENSE). Comme le prévoit cette licence (section 5), toute contribution proposée par pull request est fournie sous la licence Apache 2.0, avec les droits sur les brevets qu'elle prévoit (section 3). En ouvrant une pull request, vous acceptez en plus les conditions suivantes pour tout ce que vous y proposez :
 
-1. **Droits.** Vous êtes l'auteur de votre contribution, ou vous avez le droit de la proposer (votre employeur l'autorise si elle a été écrite dans le cadre de votre travail). Elle ne contient pas de code tiers sous une licence incompatible avec l'AGPL v3.
-2. **Licence accordée à l'auteur.** Vous accordez à Hugrauu, pour toute la durée des droits d'auteur et dans le monde entier, une licence gratuite, irrévocable et non exclusive pour reproduire, modifier, adapter, publier, distribuer et sous-licencier votre contribution, sous n'importe quelle licence, y compris une licence autre que l'AGPL v3 ou une licence non libre.
-3. **Brevets.** Si votre contribution est couverte par un brevet que vous détenez, vous accordez à Hugrauu et aux utilisateurs d'Orchestratix une licence gratuite et irrévocable sur ce brevet, pour l'utiliser avec Orchestratix.
-4. **Ce que vous gardez.** Vous restez auteur de votre contribution : vous pouvez la réutiliser comme vous le voulez ailleurs. Votre nom reste dans l'historique Git.
-5. **Sans garantie.** Votre contribution est fournie « en l'état », sans garantie.
+1. **Droits.** Vous êtes l'auteur de votre contribution, ou vous avez le droit de la proposer (votre employeur l'autorise si elle a été écrite dans le cadre de votre travail). Elle ne contient pas de code tiers sous une licence incompatible avec la licence Apache 2.0.
+2. **Changement de licence.** Vous accordez à Hugrauu, pour toute la durée des droits d'auteur et dans le monde entier, une licence gratuite, irrévocable et non exclusive pour reproduire, modifier, publier, distribuer et sous-licencier votre contribution sous n'importe quelle licence. L'auteur reste ainsi seul maître du projet, y compris pour en changer la licence plus tard.
+3. **Ce que vous gardez.** Vous restez auteur de votre contribution : vous pouvez la réutiliser comme vous le voulez ailleurs. Votre nom reste dans l'historique Git.
 
 Si vous ne pouvez pas accepter ces conditions, ouvrez plutôt un ticket qui décrit le changement souhaité.
 
