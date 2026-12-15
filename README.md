@@ -179,23 +179,47 @@ Pour changer de modèle : onglet « Modèles » de la page web, liste « Modèle
 
 Tout ce qui peut changer d'une machine à l'autre est dans `~/.config/orchestratix/config.toml`, créé par `installer.sh` à partir de [`crates/orchestratix-config/config.toml`](crates/orchestratix-config/config.toml), qui explique chaque clé. Une clé absente prend sa valeur par défaut. `ORCHESTRATIX_CONFIG=/autre/fichier.toml` en désigne un autre.
 
-| Section | Contenu |
-|---|---|
-| `[modeles]` | modèle par défaut, modèle de chaque rôle, réflexion, fenêtre de contexte |
-| `[ollama]`, `[forgejo]` | adresses d'Ollama et de Forgejo |
-| `[recherche_web]` | recherche web des agents (active ou non) et adresse du SearXNG |
-| `[page_web]` | adresse d'écoute de la page web (`non` : pas de page) |
-| `[godot]` | versions de Godot et de GUT (installation et CI des nouveaux projets) |
-| `[ci]` | attentes de la CI et durée maximale des tests |
-| `[equipe]` | actions au plus par ticket et par séance, échecs de suite avant l'arrêt |
+| Clé | Exemple | Effet |
+|---|---|---|
+| `modeles.defaut` | `gpt-oss:20b` | modèle Ollama de tous les agents sans modèle propre |
+| `modeles.relecteur`, `testeur`, `chef`, `architecte`, `game-designer`, `responsable-dev`, `qualite` | `modeles.relecteur = "gemma4:26b"` | modèle d'un seul rôle ; vide : celui du rôle dont il dépend |
+| `modeles.reflexion` | `0` | tokens de réflexion avant chaque réponse (0 : réponse directe) |
+| `modeles.contexte` | `32768` | fenêtre de contexte demandée à Ollama, en tokens |
+| `ollama.url` | `http://127.0.0.1:11434` | adresse d'Ollama |
+| `forgejo.url` | `http://127.0.0.1:3001` | adresse de Forgejo (`installer.sh` le déploie sur ce port) |
+| `recherche_web.active` | `non` | coupe la recherche web de tous les agents |
+| `recherche_web.url` | `http://127.0.0.1:8889` | adresse du SearXNG |
+| `page_web.adresse` | `10.66.0.1:7878`, ou `non` | où écoute la page web du service ; `non` : pas de page |
+| `godot.version`, `godot.gut` | `4.7.2`, `9.7.1` | versions installées et mises dans la CI des nouveaux projets |
+| `ci.demarrage_minutes`, `ci.attente_minutes`, `ci.duree_max_minutes` | `10`, `60`, `20` | attentes de la CI et durée maximale des tests |
+| `equipe.actions_par_ticket`, `equipe.echecs_de_suite` | `24`, `5` | actions au plus sur un ticket par séance ; échecs de suite avant l'arrêt |
 
-```sh
-orchestratix config                                   # valeurs en vigueur et écarts au défaut
-orchestratix config modifier modeles.reflexion 0
-orchestratix config remettre modeles.reflexion
+Extrait de `config.toml` :
+
+```toml
+[modeles]
+defaut = "gpt-oss:20b"
+relecteur = "gemma4:26b"   # le relecteur a son propre modèle
+reflexion = 0              # réponses directes, plus rapides
+
+[recherche_web]
+active = false
 ```
 
-La page web les montre dans l'onglet « Réglages ». Les jetons (secrets) restent dans `~/.config/orchestratix/env`. Une option de la ligne de commande (`--modele`, `--ollama`, `--forgejo`, `--reflexion`…) l'emporte, pour cette commande seulement.
+Les mêmes changements en ligne de commande :
+
+```sh
+orchestratix config                                         # valeurs en vigueur et écarts au défaut
+orchestratix config modifier modeles.defaut gpt-oss:20b
+orchestratix config modifier modeles.relecteur gemma4:26b   # ou : modele choisir gemma4:26b --role relecteur
+orchestratix config modifier modeles.reflexion 0
+orchestratix config modifier recherche_web.active non
+orchestratix config modifier page_web.adresse 10.66.0.1:7878
+orchestratix config remettre modeles.reflexion              # retour à la valeur par défaut
+orchestratix config lire modeles.defaut                     # une valeur seule, pour un script
+```
+
+La page web les montre dans l'onglet « Réglages ». Les jetons (secrets) restent dans `~/.config/orchestratix/env`. Une option de la ligne de commande l'emporte, pour cette commande seulement : par exemple `orchestratix travailler 3 --modele gpt-oss:20b` ou `orchestratix demander --reflexion 0 …`.
 
 ## Où sont les données
 
