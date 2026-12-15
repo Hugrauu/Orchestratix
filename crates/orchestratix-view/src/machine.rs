@@ -12,7 +12,7 @@ use std::time::Instant;
 /// Consommation du processeur au repos, quand elle n'est pas mesurée (W).
 pub const CPU_IDLE_WATTS: f32 = 10.0;
 /// Consommation du processeur à pleine charge, quand elle n'est pas mesurée
-/// (W ; TDP du Ryzen 5 3600).
+/// (W ; TDP courant d'un processeur de bureau à 6 cœurs).
 pub const CPU_MAX_WATTS: f32 = 65.0;
 /// Forfait pour le reste du PC : carte mère, mémoire, disque, ventilateurs (W).
 pub const REST_WATTS: f32 = 30.0;

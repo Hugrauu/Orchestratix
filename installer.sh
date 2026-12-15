@@ -635,13 +635,13 @@ if [ -n "$HOTE" ]; then
     if "$ROOT/deploy/acces-distant/wireguard.sh" --hote "$HOTE" "${options[@]}"; then
         . "$ENV_FILE"
         [ "$TELEPHONE_NEUF" = 0 ] || A_LA_MAIN+=("Téléphone : scannez les deux QR codes affichés plus haut (application WireGuard).")
-        A_LA_MAIN+=("Box (si ce n'est pas déjà fait pour cette machine) : redirigez le port UDP 51820 vers ${IP_LOCALE:-ce PC} et donnez-lui un bail DHCP statique (Freebox OS : Paramètres de la Freebox › Gestion des ports, et › DHCP › Baux statiques).")
+        A_LA_MAIN+=("Box (si ce n'est pas déjà fait pour cette machine) : redirigez le port UDP 51820 vers ${IP_LOCALE:-ce PC} et donnez-lui un bail DHCP statique (dans l'interface d'administration de la box ; Freebox OS par exemple : Paramètres de la Freebox › Gestion des ports, et › DHCP › Baux statiques).")
     else
         attention "le VPN n'a pas pu être configuré (voir plus haut)."
         A_LA_MAIN+=("VPN : relancez ./installer.sh après avoir corrigé l'erreur affichée plus haut.")
     fi
 else
-    A_LA_MAIN+=("Téléphone (facultatif) : relancez ./installer.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX (Freebox : Paramètres › Nom de domaine, xxx.freeboxos.fr).")
+    A_LA_MAIN+=("Téléphone (facultatif) : relancez ./installer.sh --hote ADRESSE_PUBLIQUE_DE_LA_BOX (IPv4 fixe ou nom de domaine fourni par la box, par exemple xxx.freeboxos.fr chez Free).")
 fi
 
 # ---------------------------------------------------------------- Fin
