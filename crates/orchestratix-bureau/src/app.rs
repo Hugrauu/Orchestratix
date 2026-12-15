@@ -17,11 +17,19 @@ use orchestratix_view::command::{COMMANDS, Launcher, Run, interrupt};
 /// Intervalle entre deux lectures de la base et de la machine.
 const REFRESH: Duration = Duration::from_secs(1);
 
+/// Réglages de `config.toml` ; illisibles, les valeurs par défaut (la
+/// commande `orchestratix config` dit ce qui ne va pas).
+fn load_config() -> orchestratix_config::Config {
+    orchestratix_config::Config::load().unwrap_or_default()
+}
+
 /// L'application.
 pub struct App {
     store: Store,
     base: PathBuf,
     launcher: Launcher,
+    /// Réglages de `config.toml`, relus après chaque commande.
+    settings: orchestratix_config::Config,
     cpu_rendering: bool,
     sampler: MachineSampler,
     snap: Snapshot,
@@ -90,6 +98,7 @@ impl App {
             repos: Vec::new(),
             repo_list: None,
             models: Vec::new(),
+            settings: load_config(),
             model_list: None,
             new_repo: None,
             reload_after_run: false,
@@ -183,6 +192,7 @@ impl App {
         if self.reload_after_run && self.run.as_ref().is_some_and(|r| r.outcome().is_some()) {
             self.reload_after_run = false;
             self.launcher.reload_settings();
+            self.settings = load_config();
             self.skills = load_skills();
             // Un dépôt vient peut-être d'être créé.
             let ctx = self.ctx.clone();
@@ -332,10 +342,7 @@ Une équipe déjà lancée en change à son action suivante.",
     /// Choix du modèle de tous les agents (le détail par rôle est sur la
     /// page web et dans `orchestratix modeles`).
     fn model_picker(&mut self, ui: &mut egui::Ui) {
-        let current = self
-            .launcher
-            .current_model()
-            .unwrap_or_else(|| orchestratix_core::DEFAULT_MODEL.to_string());
+        let current = self.settings.model("developpeur");
         ui.label(RichText::new("Modèle").color(MUTED));
         let mut choices = self.models.clone();
         if !choices.contains(&current) {
@@ -431,10 +438,7 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
     fn open_questions(&mut self) {
         match self.store.questions(None) {
             Ok(qs) => {
-                let forgejo = self
-                    .launcher
-                    .setting("ORCHESTRATIX_FORGEJO_URL")
-                    .unwrap_or_else(|| "http://127.0.0.1:3000".into());
+                let forgejo = self.settings.forgejo_url();
                 let forgejo = forgejo.trim_end_matches('/').to_string();
                 self.questions = Some(
                     qs.into_iter()

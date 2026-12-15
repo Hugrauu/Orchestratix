@@ -67,7 +67,8 @@ pub struct TesterConfig {
 impl Default for TesterConfig {
     fn default() -> Self {
         Self {
-            model: orchestratix_core::DEFAULT_MODEL.into(),
+            // Choisi par la ligne de commande (config.toml).
+            model: String::new(),
             context_tokens: 16_384,
             max_answer_tokens: 6_144,
             temperature: 0.1,

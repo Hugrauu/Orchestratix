@@ -3,8 +3,9 @@
 # Lancé et configuré par ../../installer.sh ; à la main :
 #   docker compose -f deploy/forgejo/compose.yml up -d
 #
-# Tout reste sur la machine : Forgejo n'écoute que sur 127.0.0.1:3000 et
-# l'inscription publique est fermée.
+# Tout reste sur la machine : Forgejo n'écoute que sur 127.0.0.1, au port
+# de forgejo.url dans ~/.config/orchestratix/config.toml (FORGEJO_PORT,
+# 3000 par défaut), et l'inscription publique est fermée.
 name: orchestratix
 
 services:
@@ -19,7 +20,7 @@ services:
       FORGEJO__database__DB_TYPE: sqlite3
       FORGEJO__server__DOMAIN: 127.0.0.1
       FORGEJO__server__HTTP_PORT: "3000"
-      FORGEJO__server__ROOT_URL: http://127.0.0.1:3000/
+      FORGEJO__server__ROOT_URL: http://127.0.0.1:${FORGEJO_PORT:-3000}/
       FORGEJO__server__DISABLE_SSH: "true"
       FORGEJO__security__INSTALL_LOCK: "true"
       FORGEJO__service__DISABLE_REGISTRATION: "true"
@@ -28,7 +29,7 @@ services:
     volumes:
       - forgejo-data:/data
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${FORGEJO_PORT:-3000}:3000"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/healthz"]
       interval: 5s
@@ -43,7 +44,7 @@ services:
       forgejo:
         condition: service_healthy
     # Réseau de l'hôte : l'exécuteur et les conteneurs des tests joignent
-    # Forgejo à la même adresse que vous, http://127.0.0.1:3000.
+    # Forgejo à la même adresse que vous (forgejo.url de config.toml).
     network_mode: host
     # Accès au Docker de la machine pour lancer les conteneurs des tests.
     # C'est l'équivalent d'un accès administrateur : acceptable sur une machine

@@ -76,7 +76,8 @@ pub struct ManagerConfig {
 impl Default for ManagerConfig {
     fn default() -> Self {
         Self {
-            model: orchestratix_core::DEFAULT_MODEL.into(),
+            // Choisi par la ligne de commande (config.toml).
+            model: String::new(),
             context_tokens: 16_384,
             max_answer_tokens: 4_096,
             temperature: 0.2,

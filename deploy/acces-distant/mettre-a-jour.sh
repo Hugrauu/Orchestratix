@@ -51,6 +51,9 @@ installer orchestratix-daemon orchestratixd
 if [ -x "$BIN_DIR/orchestratix-bureau" ]; then
     installer orchestratix-bureau orchestratix-bureau
 fi
+# Fichier des réglages (modèles, adresses…) : créé s'il manque, avec les
+# réglages de l'ancien fichier env.
+"$BIN_DIR/orchestratix" config creer
 
 etape "Redémarrage du service"
 if [ -d "$UNIT_DIR" ]; then

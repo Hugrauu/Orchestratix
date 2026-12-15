@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 orchestratix-core.workspace = true
+orchestratix-config.workspace = true
 orchestratix-ollama.workspace = true
 orchestratix-scheduler.workspace = true
 orchestratix-store.workspace = true

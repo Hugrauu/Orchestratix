@@ -9,16 +9,17 @@ on:
     branches: [main]
 
 env:
-  # Versions à garder accordées : GUT 9.7.x va avec Godot 4.7.x
-  # (voir le tableau des versions dans le README de GUT).
-  GODOT_VERSION: "4.7.2"
-  GUT_VERSION: "v9.7.1"
+  # Versions tirées de ~/.config/orchestratix/config.toml (section [godot])
+  # à la création du workflow ; à garder accordées (voir le tableau des
+  # versions dans le README de GUT).
+  GODOT_VERSION: "@GODOT_VERSION@"
+  GUT_VERSION: "v@GUT_VERSION@"
 
 jobs:
   tests:
     # Étiquette de l'exécuteur Forgejo (celle par défaut de forgejo-runner).
     runs-on: docker
-    timeout-minutes: 15
+    timeout-minutes: @DUREE_MAX_MINUTES@
     steps:
       - uses: actions/checkout@v4
 

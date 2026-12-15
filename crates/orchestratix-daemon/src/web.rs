@@ -2,7 +2,7 @@
 //!
 //! La page est faite pour être ouverte à travers le VPN WireGuard (voir
 //! `deploy/acces-distant/`) : elle n'écoute que sur l'adresse donnée par
-//! `ORCHESTRATIX_WEB_ADRESSE` (par défaut `127.0.0.1:7878`).
+//! `page_web.adresse` de `config.toml` (par défaut `127.0.0.1:7878`).
 //!
 //! Elle ne refait aucune règle : l'état vient de la base (le même
 //! [`Snapshot`] que la fenêtre), et chaque bouton lance le programme
@@ -31,10 +31,11 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use orchestratix_agents::metrics::{self, Metrics};
+use orchestratix_config::{Config as Settings, MODEL_ROLES, RoleModel};
 use orchestratix_core::{Ticket, TicketStatus};
 use orchestratix_ollama::{InstalledModel, LoadedModel, OllamaClient};
 use orchestratix_store::{CiVerdict, Dossier, DossierKind, Question, Store};
-use orchestratix_view::command::{COMMANDS, Launcher, ROLE_MODELS, Run, interrupt, split_words};
+use orchestratix_view::command::{COMMANDS, Launcher, Run, interrupt, split_words};
 use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot, ci_name};
 use serde::Deserialize;
 
@@ -163,6 +164,10 @@ fn router(state: AppState) -> Router {
             get(|State(s): State<AppState>| show(s, Tab::Models)),
         )
         .route("/modeles/choisir", post(choose_model))
+        .route(
+            "/reglages",
+            get(|State(s): State<AppState>| show(s, Tab::Settings)),
+        )
         .route("/commande", post(run_command))
         .route("/commande/{id}", get(show_run))
         .route("/dossier", post(decide_dossier))
@@ -217,7 +222,7 @@ fn forgejo_same_origin(headers: &HeaderMap) -> bool {
 
 /// Forgejo à travers la page : toute adresse qui n'est pas une page
 /// d'Orchestratix (`/hugo/casse-briques`, `/user/login`, `/assets/…`) est
-/// passée à Forgejo (`ORCHESTRATIX_FORGEJO_URL`), avec les mêmes règles
+/// passée à Forgejo (`forgejo.url` de `config.toml`), avec les mêmes règles
 /// d'accès que la page (jeton, même origine). Ainsi le téléphone ouvre
 /// Forgejo par le VPN sans autre port ouvert, et Forgejo garde son adresse
 /// locale (la CI ne dépend pas du VPN).
@@ -235,8 +240,7 @@ async fn forgejo(State(state): State<AppState>, request: Request) -> Response {
     let base = state
         .forgejo_url
         .clone()
-        .or_else(|| state.launcher().setting("ORCHESTRATIX_FORGEJO_URL"))
-        .unwrap_or_else(|| orchestratix_forgejo::DEFAULT_URL.into());
+        .unwrap_or_else(|| settings().forgejo_url());
     let base = base.trim_end_matches('/').to_string();
     let target = format!(
         "{base}{}",
@@ -460,11 +464,12 @@ enum Tab {
     Journal,
     Commands,
     Models,
+    Settings,
     Update,
 }
 
 impl Tab {
-    const ALL: [Tab; 9] = [
+    const ALL: [Tab; 10] = [
         Tab::Home,
         Tab::Projects,
         Tab::Team,
@@ -473,6 +478,7 @@ impl Tab {
         Tab::Journal,
         Tab::Commands,
         Tab::Models,
+        Tab::Settings,
         Tab::Update,
     ];
 
@@ -486,6 +492,7 @@ impl Tab {
             Tab::Journal => "/journal",
             Tab::Commands => "/commandes",
             Tab::Models => "/modeles",
+            Tab::Settings => "/reglages",
             Tab::Update => "/mise-a-jour",
         }
     }
@@ -500,6 +507,7 @@ impl Tab {
             Tab::Journal => "Journal",
             Tab::Commands => "Commandes",
             Tab::Models => "Modèles",
+            Tab::Settings => "Réglages",
             Tab::Update => "Mise à jour",
         }
     }
@@ -521,6 +529,8 @@ struct Board {
     update: Option<(Progress, String)>,
     /// Lu seulement pour l'onglet des modèles.
     models: Option<ModelsView>,
+    /// Lu seulement pour l'onglet des réglages : `config.toml`, ou l'erreur.
+    settings: Option<Result<Settings, String>>,
     /// Lu seulement pour l'onglet des projets : les dépôts Forgejo, ou
     /// l'erreur.
     projects: Option<Result<Vec<ProjectView>, String>>,
@@ -538,9 +548,7 @@ struct ProjectView {
 /// Lit les projets dans Forgejo (5 secondes au plus) et compte leurs
 /// tickets dans la base.
 async fn load_projects(launcher: &Launcher, base: PathBuf) -> Result<Vec<ProjectView>, String> {
-    let url = launcher
-        .setting("ORCHESTRATIX_FORGEJO_URL")
-        .unwrap_or_else(|| orchestratix_forgejo::DEFAULT_URL.into());
+    let url = settings().forgejo_url();
     let token = launcher.setting("ORCHESTRATIX_FORGEJO_TOKEN").ok_or(
         "jeton Forgejo inconnu (ORCHESTRATIX_FORGEJO_TOKEN dans ~/.config/orchestratix/env)",
     )?;
@@ -579,18 +587,29 @@ struct ModelsView {
     /// Version d'Ollama, modèles installés et chargés, ou l'erreur.
     ollama: Result<(String, Vec<InstalledModel>, Vec<LoadedModel>), String>,
     /// Modèle de chaque rôle au prochain lancement de l'équipe.
-    roles: Vec<(&'static str, String, bool)>,
+    roles: Vec<RoleModel>,
     /// Le modèle principal (celui du développeur).
     main: String,
-    thinking: String,
+    /// Tokens de réflexion.
+    thinking: u32,
+    /// Fenêtre de contexte.
+    context: u32,
+}
+
+/// Réglages de `config.toml`, relus à chaque usage. Illisibles : les
+/// valeurs par défaut (l'onglet « Réglages » montre l'erreur).
+fn settings() -> Settings {
+    Settings::load().unwrap_or_else(|e| {
+        warn!("réglages illisibles, valeurs par défaut : {e}");
+        Settings::default()
+    })
 }
 
 /// Interroge Ollama (3 secondes au plus : la page ne doit pas attendre un
 /// serveur arrêté).
-async fn load_models(launcher: &Launcher) -> ModelsView {
-    let url = launcher
-        .setting("ORCHESTRATIX_OLLAMA_URL")
-        .unwrap_or_else(|| orchestratix_ollama::DEFAULT_URL.into());
+async fn load_models() -> ModelsView {
+    let settings = settings();
+    let url = settings.ollama_url();
     let client = OllamaClient::new(url.clone());
     let ask = async {
         tokio::try_join!(
@@ -604,14 +623,12 @@ async fn load_models(launcher: &Launcher) -> ModelsView {
         Ok(Err(e)) => Err(format!("Ollama ne répond pas ({url}) : {e}")),
         Err(_) => Err(format!("Ollama ne répond pas ({url}) en 3 secondes")),
     };
-    let roles = launcher.role_models();
     ModelsView {
         ollama,
-        main: roles.first().map(|(_, m, _)| m.clone()).unwrap_or_default(),
-        roles,
-        thinking: launcher
-            .setting("ORCHESTRATIX_REFLEXION")
-            .unwrap_or_else(|| "4096".into()),
+        main: settings.model("developpeur"),
+        roles: settings.role_models(),
+        thinking: settings.thinking(),
+        context: settings.context_tokens(),
     }
 }
 
@@ -674,13 +691,14 @@ fn load_board(state: &Shared) -> Result<Board, String> {
         runs,
         update: state.updater.as_ref().map(|u| (u.progress(), u.log_text())),
         models: None,
+        settings: None,
         projects: None,
     })
 }
 
 async fn show(state: AppState, tab: Tab) -> Response {
     let models = if tab == Tab::Models {
-        Some(load_models(&state.launcher()).await)
+        Some(load_models().await)
     } else {
         None
     };
@@ -689,12 +707,14 @@ async fn show(state: AppState, tab: Tab) -> Response {
     } else {
         None
     };
+    let settings = (tab == Tab::Settings).then(|| Settings::load().map_err(|e| e.to_string()));
     let board = tokio::task::spawn_blocking(move || load_board(&state))
         .await
         .map_err(|e| e.to_string())
         .and_then(|b| b)
         .map(|b| Board {
             models,
+            settings,
             projects,
             ..b
         });
@@ -1036,7 +1056,7 @@ fn model_line(form: &ModelForm) -> Result<String, String> {
         }
         return Ok(format!("modele choisir {}", quote(model)));
     }
-    if !ROLE_MODELS.iter().any(|(name, ..)| *name == role) {
+    if !MODEL_ROLES.iter().any(|r| r.name == role) {
         return Err(format!("rôle inconnu : {role}"));
     }
     if form.defaut.is_some() {
@@ -1233,6 +1253,7 @@ fn render_tab(tab: Tab, board: &Board) -> String {
         Tab::Journal => journal_tab(&mut b, board),
         Tab::Commands => commands_tab(&mut b, board),
         Tab::Models => models_tab(&mut b, board),
+        Tab::Settings => settings_tab(&mut b, board),
         Tab::Update => update_tab(&mut b, board),
     }
     let _ = write!(
@@ -1797,7 +1818,8 @@ fn models_tab(b: &mut String, board: &Board) {
         );
     }
     b.push_str("<table>");
-    for ((name, ..), (label, model, own)) in ROLE_MODELS.iter().zip(&view.roles) {
+    for RoleModel { role, model, own } in &view.roles {
+        let (name, label) = (role.name, role.label);
         let missing = !installed.is_empty() && !installed.iter().any(|m| &m.name == model);
         let _ = write!(b, "<tr><th>{label}</th><td>{}", escape(model));
         if missing {
@@ -1821,8 +1843,8 @@ fn models_tab(b: &mut String, board: &Board) {
             "<form method=\"post\" action=\"/modeles/choisir\" class=\"row\">\
              <select name=\"role\">",
         );
-        for (name, label, ..) in ROLE_MODELS {
-            let _ = write!(b, "<option value=\"{name}\">{label}</option>");
+        for role in MODEL_ROLES {
+            let _ = write!(b, "<option value=\"{}\">{}</option>", role.name, role.label);
         }
         b.push_str("</select><select name=\"modele\">");
         model_options(b, installed, &view.main);
@@ -1838,14 +1860,17 @@ fn models_tab(b: &mut String, board: &Board) {
     b.push_str("<h2>Réglages</h2><section><table>");
     let _ = write!(
         b,
-        "<tr><th>Réflexion (ORCHESTRATIX_REFLEXION)</th><td>{} tokens</td></tr>\
-         <tr><th>Contexte de l'équipe</th><td>16 384 tokens (+ réflexion)</td></tr>",
-        escape(&view.thinking)
+        "<tr><th>Réflexion (modeles.reflexion)</th><td>{} tokens</td></tr>\
+         <tr><th>Contexte (modeles.contexte)</th><td>{} tokens (+ réflexion)</td></tr>",
+        view.thinking, view.context
     );
     if let Ok((version, ..)) = &view.ollama {
         let _ = write!(b, "<tr><th>Ollama</th><td>{}</td></tr>", escape(version));
     }
-    b.push_str("</table></section>");
+    b.push_str(
+        "</table><p class=\"muted\">Tous les réglages : onglet \
+         <a href=\"/reglages\">Réglages</a>.</p></section>",
+    );
     b.push_str("<h2>Installés dans Ollama</h2><section>");
     match &view.ollama {
         Err(e) => {
@@ -1892,6 +1917,80 @@ fn models_tab(b: &mut String, board: &Board) {
                 escape(&board.machine.summary())
             );
         }
+    }
+    b.push_str("</section>");
+}
+
+fn settings_tab(b: &mut String, board: &Board) {
+    b.push_str("<h1>Réglages</h1>");
+    let settings = match &board.settings {
+        None => {
+            b.push_str("<section><p class=\"muted\">Non lu.</p></section>");
+            return;
+        }
+        Some(Err(e)) => {
+            let _ = write!(
+                b,
+                "<section><p class=\"ko\">{}</p><p class=\"muted\">Les valeurs par \
+                 défaut s'appliquent tant que le fichier n'est pas corrigé.</p></section>",
+                escape(e)
+            );
+            return;
+        }
+        Some(Ok(s)) => s,
+    };
+    b.push_str("<section>");
+    if let Some(path) = settings.path() {
+        let _ = write!(
+            b,
+            "<p>Fichier : <code>{}</code>{}</p>",
+            escape(&path.display().to_string()),
+            if path.exists() {
+                ""
+            } else {
+                " (absent : valeurs par défaut)"
+            }
+        );
+    }
+    b.push_str(
+        "<p class=\"muted\">Pour changer une valeur : <code>orchestratix config modifier \
+         CLE VALEUR</code> (onglet Commandes), ou le fichier lui-même. Les modèles se \
+         choisissent dans l'onglet <a href=\"/modeles\">Modèles</a>. Les jetons restent \
+         dans <code>~/.config/orchestratix/env</code>.</p><table>",
+    );
+    for e in settings.entries() {
+        let value = if e.value.is_empty() {
+            "<span class=\"muted\">(vide)</span>".to_string()
+        } else {
+            escape(&e.value)
+        };
+        let changed = if e.changed() {
+            format!(
+                " <span class=\"wait\">(défaut : {})</span>",
+                if e.default.is_empty() {
+                    "vide".to_string()
+                } else {
+                    escape(&e.default)
+                }
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            b,
+            "<tr><th>{}</th><td>{value}{changed}<br><span class=\"muted\">{}</span></td></tr>",
+            escape(&e.key),
+            escape(&e.help)
+        );
+    }
+    b.push_str("</table>");
+    let unknown = settings.unknown_keys();
+    if !unknown.is_empty() {
+        let _ = write!(
+            b,
+            "<p class=\"ko\">Clés inconnues, ignorées : {}</p>",
+            escape(&unknown.join(", "))
+        );
     }
     b.push_str("</section>");
 }
@@ -2300,6 +2399,7 @@ mod tests {
             runs: Vec::new(),
             update,
             models: None,
+            settings: None,
             projects: None,
         }
     }
@@ -2546,16 +2646,44 @@ mod tests {
                 Vec::new(),
             )),
             roles: vec![
-                ("Développeur", "gemma4:26b".into(), false),
-                ("Relecteur", "gpt-oss:20b".into(), true),
+                RoleModel {
+                    role: MODEL_ROLES[0],
+                    model: "gemma4:26b".into(),
+                    own: false,
+                },
+                RoleModel {
+                    role: MODEL_ROLES[1],
+                    model: "gpt-oss:20b".into(),
+                    own: true,
+                },
             ],
             main: "gemma4:26b".into(),
-            thinking: "4096".into(),
+            thinking: 4096,
+            context: 16_384,
         });
         let html = render_tab(Tab::Models, &b);
         assert!(html.contains("<option value=\"gemma4:26b\" selected>"));
         assert!(html.contains("non installé") && html.contains("Comme les autres"));
         assert!(html.contains("0.40.21"));
+    }
+
+    #[test]
+    fn settings_tab_shows_every_key_and_what_changed() {
+        let html = render_tab(Tab::Settings, &board(None));
+        assert!(html.contains("Non lu"));
+        let mut b = board(None);
+        let mut settings = Settings::default();
+        settings.set("modeles.relecteur", "gpt-oss:20b").unwrap();
+        b.settings = Some(Ok(settings));
+        let html = render_tab(Tab::Settings, &b);
+        assert!(html.contains("<th>modeles.relecteur</th><td>gpt-oss:20b"));
+        assert!(html.contains("(défaut : vide)"));
+        assert!(html.contains("<th>godot.version</th><td>4.7.2<br>"));
+        assert!(html.contains("Modèle du relecteur"));
+        b.settings = Some(Err(
+            "config.toml : modeles.reflexion : nombre attendu".into()
+        ));
+        assert!(render_tab(Tab::Settings, &b).contains("nombre attendu"));
     }
 
     #[tokio::test]

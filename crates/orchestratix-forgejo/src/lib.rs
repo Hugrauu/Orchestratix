@@ -13,9 +13,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
-/// Adresse par défaut d'un Forgejo local.
-pub const DEFAULT_URL: &str = "http://127.0.0.1:3000";
-
 /// Erreur renvoyée par le client.
 #[derive(Debug, thiserror::Error)]
 pub enum ForgejoError {
@@ -336,7 +333,7 @@ pub struct ForgejoClient {
 }
 
 impl ForgejoClient {
-    /// Client vers `base_url` (par exemple [`DEFAULT_URL`]) avec un jeton
+    /// Client vers `base_url` avec un jeton
     /// d'accès créé dans Forgejo (Paramètres › Applications).
     pub fn new(base_url: &str, token: impl Into<String>) -> Self {
         Self {

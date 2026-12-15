@@ -10,6 +10,7 @@ license.workspace = true
 
 [dependencies]
 orchestratix-core.workspace = true
+orchestratix-config.workspace = true
 orchestratix-store.workspace = true
 orchestratix-agents.workspace = true
 rustix = { workspace = true, features = ["process"] }

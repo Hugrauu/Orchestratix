@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 orchestratix-core.workspace = true
+orchestratix-config.workspace = true
 orchestratix-store.workspace = true
 orchestratix-view.workspace = true
 # Rendu OpenGL (glow) : léger, et Mesa sait le faire sur le processeur.

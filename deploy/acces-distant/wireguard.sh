@@ -16,7 +16,8 @@
 #      chaque démarrage de la machine ;
 #   3. ajoute l'appareil (10.66.0.2, .3…) et affiche sa configuration en QR
 #      code, à scanner dans l'application WireGuard du téléphone ;
-#   4. fait écouter la page web d'Orchestratix sur 10.66.0.1:7878, garde le
+#   4. fait écouter la page web d'Orchestratix sur 10.66.0.1 (port de
+#      page_web.adresse dans ~/.config/orchestratix/config.toml), garde le
 #      service actif même sans session ouverte, et affiche le lien d'entrée.
 #
 # À faire ensuite sur la box : rediriger le port UDP (51820) vers ce PC.
@@ -29,7 +30,15 @@ set -euo pipefail
 INTERFACE=orchestratix
 RESEAU=10.66.0
 PORT=51820
-PORT_WEB=7878
+# Le programme orchestratix, posé par installer.sh.
+ORCH=$HOME/.local/bin/orchestratix
+[ -x "$ORCH" ] || ORCH=orchestratix
+# Port de la page web : celui déjà réglé (7878 par défaut).
+ADRESSE_ACTUELLE=$("$ORCH" config lire page_web.adresse 2>/dev/null || true)
+case "$ADRESSE_ACTUELLE" in
+    *:[0-9]*) PORT_WEB=${ADRESSE_ACTUELLE##*:} ;;
+    *) PORT_WEB=7878 ;;
+esac
 HOTE=""
 APPAREIL=telephone
 TELEPHONE=1
@@ -165,11 +174,9 @@ etape "Page web d'Orchestratix"
 . "$ENV_FILE"
 [ -n "${ORCHESTRATIX_WEB_JETON:-}" ] || echec "pas de jeton dans $ENV_FILE : relancez ./installer.sh."
 ADRESSE_WEB=$RESEAU.1:$PORT_WEB
-if grep -q '^export ORCHESTRATIX_WEB_ADRESSE=' "$ENV_FILE"; then
-    sed -i "s/^export ORCHESTRATIX_WEB_ADRESSE=.*/export ORCHESTRATIX_WEB_ADRESSE=$ADRESSE_WEB/" "$ENV_FILE"
-else
-    printf 'export ORCHESTRATIX_WEB_ADRESSE=%s\n' "$ADRESSE_WEB" >>"$ENV_FILE"
-fi
+"$ORCH" config modifier page_web.adresse "$ADRESSE_WEB" >/dev/null \
+    || echec "impossible d'écrire page_web.adresse : voir « orchestratix config »."
+
 # Le service tourne aussi quand personne n'est connecté sur le PC.
 sudo loginctl enable-linger "$(id -un)"
 systemctl --user restart orchestratixd.service \

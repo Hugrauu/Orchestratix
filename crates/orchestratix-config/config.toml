@@ -1,0 +1,79 @@
+# Réglages d'Orchestratix.
+#
+# installer.sh copie ce fichier dans ~/.config/orchestratix/config.toml
+# (ou $ORCHESTRATIX_CONFIG) et le garde ensuite tel quel. Les commandes,
+# la fenêtre, la page web et le service le relisent à chaque usage.
+#
+#   orchestratix config                       valeurs en vigueur
+#   orchestratix config modifier CLE VALEUR   changer une valeur
+#   orchestratix config remettre CLE          revenir à la valeur par défaut
+#
+# Une clé absente prend la valeur par défaut. Les secrets (jetons Forgejo,
+# jeton de la page web) n'y sont pas : ils restent dans
+# ~/.config/orchestratix/env, lisible par vous seul.
+
+[modeles]
+# Modèle Ollama du développeur et de tous les rôles sans modèle propre.
+defaut = "qwen3.6:35b-a3b"
+# Modèle du relecteur ; vide : celui du développeur.
+relecteur = ""
+# Modèle du testeur dev et de l'équipe test ; vide : celui du développeur.
+testeur = ""
+# Modèle du chef de projet ; vide : celui du développeur.
+chef = ""
+# Modèle de l'architecte logiciel ; vide : celui du chef de projet.
+architecte = ""
+# Modèle du game designer ; vide : celui du chef de projet.
+game-designer = ""
+# Modèle du responsable dev ; vide : celui du chef de projet.
+responsable-dev = ""
+# Modèle du responsable qualité ; vide : celui du relecteur.
+qualite = ""
+# Tokens de réflexion avant chaque réponse (0 : réponse directe, plus
+# rapide mais moins sûre). Ignoré par les modèles qui ne réfléchissent pas.
+reflexion = 4096
+# Fenêtre de contexte demandée à Ollama, en tokens (réflexion en plus).
+contexte = 16384
+
+[ollama]
+# Adresse du serveur Ollama.
+url = "http://127.0.0.1:11434"
+
+[forgejo]
+# Adresse de la forge. installer.sh y déploie Forgejo (Docker), sur ce port.
+url = "http://127.0.0.1:3000"
+
+[recherche_web]
+# Recherche web des agents, en lecture seule, par un SearXNG local
+# (installer.sh l'active quand SearXNG répond ; --sans-recherche-web la coupe).
+active = false
+# Adresse du SearXNG. installer.sh le déploie (Docker) sur ce port.
+url = "http://127.0.0.1:8888"
+
+[page_web]
+# Adresse d'écoute de la page web du service orchestratixd (« non » : pas
+# de page). deploy/acces-distant/wireguard.sh la met sur l'adresse du VPN.
+adresse = "127.0.0.1:7878"
+
+[godot]
+# Version de Godot installée par installer.sh et utilisée par la CI des
+# projets des agents (workflow posé par « orchestratix depot preparer »).
+version = "4.7.2"
+# Version de GUT, les tests Godot (GUT 9.7.x va avec Godot 4.7.x).
+gut = "9.7.1"
+
+[ci]
+# Minutes laissées à la CI Forgejo pour démarrer sur un commit.
+demarrage_minutes = 5
+# Minutes d'attente maximale du résultat de la CI.
+attente_minutes = 30
+# Durée maximale d'une exécution des tests Godot, en minutes.
+duree_max_minutes = 15
+
+[equipe]
+# Actions au plus sur un même ticket pendant une séance, avant de le mettre
+# de côté (pour ne jamais tourner en rond).
+actions_par_ticket = 16
+# Échecs de suite avant d'arrêter l'équipe (panne d'Ollama ou de Forgejo
+# plus probable qu'un ticket difficile).
+echecs_de_suite = 3

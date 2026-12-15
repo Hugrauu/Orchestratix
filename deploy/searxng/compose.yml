@@ -5,7 +5,8 @@
 #     docker compose -f deploy/searxng/compose.yml up -d
 #
 # Lecture seule : les agents n'envoient que leurs requêtes de recherche, et
-# SearXNG n'écoute que sur 127.0.0.1:8888 (ni le réseau local, ni le VPN).
+# SearXNG n'écoute que sur 127.0.0.1 (ni le réseau local, ni le VPN), au
+# port de recherche_web.url dans config.toml (SEARXNG_PORT, 8888 par défaut).
 name: orchestratix-recherche
 
 services:
@@ -14,7 +15,7 @@ services:
     container_name: orchestratix-searxng
     restart: unless-stopped
     environment:
-      SEARXNG_BASE_URL: http://127.0.0.1:8888/
+      SEARXNG_BASE_URL: http://127.0.0.1:${SEARXNG_PORT:-8888}/
       # IPv4 dans le conteneur : SearXNG écoute sinon en IPv6 seulement
       # et ne démarre pas si IPv6 est coupé.
       GRANIAN_HOST: 0.0.0.0
@@ -24,7 +25,7 @@ services:
       - ./settings.yml:/etc/searxng/settings.yml:ro
       - searxng-cache:/var/cache/searxng
     ports:
-      - "127.0.0.1:8888:8080"
+      - "127.0.0.1:${SEARXNG_PORT:-8888}:8080"
     cap_drop:
       - ALL
     cap_add:
