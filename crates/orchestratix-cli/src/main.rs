@@ -26,7 +26,7 @@ use orchestratix_core::{
 use orchestratix_forgejo::{ForgejoClient, RepoRef, ReviewPosted};
 use orchestratix_ollama::OllamaClient;
 use orchestratix_scheduler::{GpuQueue, QueueConfig, QueueEvent};
-use orchestratix_store::{NewTicket, Store};
+use orchestratix_store::{NewTicket, Store, ValidationKind};
 
 /// Pilote l'entreprise d'agents locaux Orchestratix.
 #[derive(Debug, Parser)]
@@ -135,19 +135,18 @@ enum Command {
     /// Cahier des charges : exigences (EXG-…) tenues par le chef de projet.
     #[command(subcommand)]
     Exigence(exigences::RequirementCommand),
-    /// Dossiers d'architecture : à valider ou refuser par le chef d'orchestre.
-    Architecture {
-        #[command(subcommand)]
-        commande: DossierCommand,
-        #[command(flatten)]
-        forge: ForgeArgs,
-    },
-    /// Documents de game design (jeux) : à valider ou refuser par le chef d'orchestre.
-    GameDesign {
-        #[command(subcommand)]
-        commande: DossierCommand,
-        #[command(flatten)]
-        forge: ForgeArgs,
+    /// Liste les dossiers d'architecture et leur état (le chef d'orchestre
+    /// les valide dans leur ticket Forgejo de validation).
+    Architecture,
+    /// Liste les documents de game design (jeux) et leur état (le chef
+    /// d'orchestre les valide dans leur ticket Forgejo de validation).
+    GameDesign,
+    /// Liste les tickets Forgejo de validation qui attendent le chef
+    /// d'orchestre (dossiers, cahier des charges, recette).
+    Validations {
+        /// Montre aussi les validations déjà décidées.
+        #[arg(long)]
+        toutes: bool,
     },
     /// Plan de vérification : vérifications (TST-…) avec leur méthode I/A/D/T.
     #[command(subcommand)]
@@ -169,7 +168,7 @@ enum Command {
         version: Option<String>,
     },
     /// Recette d'une version : ce qui bloque encore, et les démonstrations à
-    /// jouer avant de livrer.
+    /// jouer (la décision se prend dans le ticket Forgejo de recette).
     Recette {
         /// Dépôt du projet (proprietaire/nom).
         #[arg(long, env = "ORCHESTRATIX_DEPOT")]
@@ -177,18 +176,6 @@ enum Command {
         /// Version, par exemple v0.1.
         #[arg(long)]
         version: String,
-    },
-    /// Valide la recette et livre une version : journal des versions dans
-    /// docs/, étiquette git et release dans Forgejo.
-    Livrer {
-        /// Dépôt du projet (proprietaire/nom).
-        #[arg(long, env = "ORCHESTRATIX_DEPOT")]
-        depot: String,
-        /// Version, par exemple v0.1.
-        #[arg(long)]
-        version: String,
-        #[command(flatten)]
-        forge: ForgeArgs,
     },
     /// Publie le cahier des charges au format OpenSpec (openspec/), le plan de
     /// vérification et la matrice de conformité (docs/) dans le dépôt (un
@@ -418,27 +405,6 @@ enum ConfigCommand {
     Lire {
         /// Clé, sous la forme section.cle.
         cle: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum DossierCommand {
-    /// Liste les dossiers et leur état.
-    Liste,
-    /// Valide le dossier d'un objectif : sa PR est fusionnée et la suite
-    /// de l'objectif peut commencer.
-    Valider {
-        /// Numéro de l'objectif dans le projet (n° 2 → 2).
-        objectif: u64,
-    },
-    /// Refuse le dossier d'un objectif : sa PR est fermée avec le motif et
-    /// son auteur le réécrit.
-    Refuser {
-        /// Numéro de l'objectif dans le projet (n° 2 → 2).
-        objectif: u64,
-        /// Ce qui ne va pas, pour l'auteur.
-        #[arg(long)]
-        motif: String,
     },
 }
 
@@ -779,17 +745,6 @@ struct Accounts {
     game_designer: ForgejoClient,
     dev_lead: ForgejoClient,
     janitor: ForgejoClient,
-}
-
-impl Accounts {
-    /// Compte Forgejo de l'auteur d'un dossier.
-    fn dossier_author(&self, role: orchestratix_core::Role) -> &ForgejoClient {
-        match role {
-            orchestratix_core::Role::Architect => &self.architect,
-            orchestratix_core::Role::GameDesigner => &self.game_designer,
-            _ => &self.manager,
-        }
-    }
 }
 
 /// Aide affichée quand le jeton Forgejo manque ou est refusé.
@@ -1137,22 +1092,13 @@ fn dispatch(cli: Cli) -> Result {
         Command::Verification(cmd) => {
             open_store(cli.base).and_then(|mut store| exigences::verification(&mut store, cmd))
         }
-        Command::Architecture { commande, forge } => open_store(cli.base).and_then(|mut store| {
-            runtime().block_on(dossier(
-                &forge,
-                &mut store,
-                &orchestratix_agents::architect::SPEC,
-                commande,
-            ))
-        }),
-        Command::GameDesign { commande, forge } => open_store(cli.base).and_then(|mut store| {
-            runtime().block_on(dossier(
-                &forge,
-                &mut store,
-                &orchestratix_agents::game_designer::SPEC,
-                commande,
-            ))
-        }),
+        Command::Architecture => open_store(cli.base)
+            .and_then(|store| dossiers(&store, &orchestratix_agents::architect::SPEC)),
+        Command::GameDesign => open_store(cli.base)
+            .and_then(|store| dossiers(&store, &orchestratix_agents::game_designer::SPEC)),
+        Command::Validations { toutes } => {
+            open_store(cli.base).and_then(|store| validations(&store, toutes))
+        }
         Command::Questions { toutes } => {
             open_store(cli.base).and_then(|store| questions(&store, toutes))
         }
@@ -1165,14 +1111,7 @@ fn dispatch(cli: Cli) -> Result {
             ticket,
             equipe,
             forge,
-        } => agents(
-            cli.base,
-            &ollama,
-            &forge,
-            &equipe,
-            ticket,
-            Mode::Develop,
-        ),
+        } => agents(cli.base, &ollama, &forge, &equipe, ticket, Mode::Develop),
         Command::Relire {
             ticket,
             equipe,
@@ -1252,7 +1191,8 @@ fn dispatch(cli: Cli) -> Result {
             let client = forge.accounts()?.manager;
             runtime().block_on(async {
                 let id = ticket_number(&store, ticket)?;
-                orchestratix_agents::manager::relaunch_by_conductor(&client, &mut store, id).await?;
+                orchestratix_agents::manager::relaunch_by_conductor(&client, &mut store, id)
+                    .await?;
                 println!("Ticket n° {ticket} relancé depuis la branche principale.");
                 Ok(())
             })
@@ -1262,14 +1202,7 @@ fn dispatch(cli: Cli) -> Result {
             equipe,
             forge,
             ..
-        } => agents(
-            cli.base,
-            &ollama,
-            &forge,
-            &equipe,
-            ticket,
-            Mode::Unblock,
-        ),
+        } => agents(cli.base, &ollama, &forge, &equipe, ticket, Mode::Unblock),
         Command::Equipe {
             limite,
             depots,
@@ -1317,24 +1250,6 @@ fn dispatch(cli: Cli) -> Result {
         Command::Recette { depot, version } => {
             open_store(cli.base).and_then(|store| exigences::acceptance(&store, &depot, &version))
         }
-        Command::Livrer {
-            depot,
-            version,
-            forge,
-        } => open_store(cli.base).and_then(|mut store| {
-            let client = forge.accounts()?.integrator;
-            runtime().block_on(async {
-                let r = orchestratix_agents::release::release(&client, &mut store, &depot, &version)
-                    .await?;
-                println!(
-                    "Responsable release : version {version} livrée (commit {}).\n  {}\nJournal des versions : {}",
-                    &r.commit[..r.commit.len().min(8)],
-                    r.url,
-                    orchestratix_agents::release::CHANGELOG_PATH
-                );
-                Ok(())
-            })
-        }),
         Command::Metriques => open_store(cli.base).and_then(|store| metriques(&store)),
         Command::Ordre(cmd) => open_store(cli.base).and_then(|mut store| ordre(&mut store, cmd)),
         Command::Etat { suivre } => db_path(cli.base).and_then(|path| etat(&path, suivre)),
@@ -2850,7 +2765,7 @@ async fn team_session<E: orchestratix_core::Engine>(
                 id = store.reference(*id)
             ),
             Phase::AwaitingBaseline(r) => println!(
-                "\nObjectif {id} : {} exigence(s) attendent votre validation (orchestratix exigence liste, puis exigence valider).",
+                "\nObjectif {id} : {} exigence(s) attendent votre validation dans leur ticket Forgejo (étiquette validation) : « OK » en commentaire pour valider.",
                 r.len(),
                 id = store.reference(*id)
             ),
@@ -2880,7 +2795,7 @@ async fn team_session<E: orchestratix_core::Engine>(
     for repo in known_repositories(store, depots).unwrap_or_default() {
         for a in orchestratix_agents::release::ready_versions(store, &repo).unwrap_or_default() {
             println!(
-                "\nVersion {} de {repo} prête pour la recette : orchestratix recette --depot {repo} --version {}.",
+                "\nVersion {} de {repo} prête : décidez la recette dans son ticket Forgejo (étiquette validation), détail avec orchestratix recette --depot {repo} --version {}.",
                 a.version, a.version
             );
         }
@@ -2929,28 +2844,8 @@ async fn synchronize(
                         id = store.reference(*id)
                     );
                 }
-                for d in &r.dossiers {
-                    use orchestratix_agents::dossier::{ConductorDecision, spec};
-                    match d {
-                        ConductorDecision::Approved(kind, id) => {
-                            let s = spec(*kind);
-                            println!(
-                                "Forgejo ({repo}) : {} de l'objectif {id} validé par le chef d'orchestre, {}.",
-                                s.document,
-                                s.next,
-                                id = store.reference(*id)
-                            )
-                        }
-                        ConductorDecision::Rejected(kind, id, _) => {
-                            let s = spec(*kind);
-                            println!(
-                                "Forgejo ({repo}) : {} de l'objectif {id} refusé par le chef d'orchestre, {} le reprend.",
-                                s.document,
-                                s.author_name,
-                                id = store.reference(*id)
-                            )
-                        }
-                    }
+                for line in &r.validations {
+                    println!("Forgejo ({repo}) : {line}");
                 }
                 if verbose {
                     println!(
@@ -3771,7 +3666,7 @@ async fn review_dossier<E: orchestratix_core::Engine>(
     Ok(())
 }
 
-/// Ligne qui dit au chef d'orchestre comment décider d'un dossier.
+/// Ligne qui dit au chef d'orchestre où décider d'un dossier.
 fn dossier_waiting_line(
     store: &Store,
     spec: &orchestratix_agents::dossier::DossierSpec,
@@ -3784,81 +3679,71 @@ fn dossier_waiting_line(
             id = store.reference(id)
         )
     })?;
-    let (n, cmd, subject) = (id.0, spec.command, spec.subject);
-    Ok(match d.pull_request {
-        Some(pr) => format!(
-            "{subject} attend votre validation : fusionnez la PR n° {pr} de {} pour valider, ou fermez-la avec un commentaire (ou orchestratix {cmd} valider {n} / refuser {n} --motif \"…\").",
-            d.repository
-        ),
-        None => format!(
-            "{subject} ({}) attend votre validation : orchestratix {cmd} valider {n}, ou refuser {n} --motif \"…\".",
-            spec.path
-        ),
-    })
+    let kind = match spec.kind {
+        orchestratix_store::DossierKind::Architecture => ValidationKind::Architecture,
+        orchestratix_store::DossierKind::GameDesign => ValidationKind::GameDesign,
+    };
+    let ticket = store
+        .open_validation(&d.repository, kind, &id.0.to_string())?
+        .map(|v| format!("le ticket #{} de {}", v.issue, d.repository))
+        .unwrap_or_else(|| {
+            "son ticket de validation (publié à la prochaine synchronisation)".into()
+        });
+    Ok(format!(
+        "{} attend votre validation dans {ticket} : « OK » en commentaire pour valider, sinon vos remarques.",
+        capitalized(spec.subject)
+    ))
 }
 
-/// `orchestratix architecture …` (et autres dossiers) : décisions du chef d'orchestre.
-async fn dossier(
-    forge: &ForgeArgs,
-    store: &mut Store,
-    spec: &orchestratix_agents::dossier::DossierSpec,
-    cmd: DossierCommand,
-) -> Result {
-    use orchestratix_agents::dossier;
-    match cmd {
-        DossierCommand::Liste => {
-            let all = store.dossiers(spec.kind)?;
-            if all.is_empty() {
-                println!("Aucun {}.", spec.document);
-            }
-            for d in all {
-                let goal = store.ticket(d.objective)?;
-                println!(
-                    "{} {} — {} — {}{}",
-                    goal.reference(),
-                    goal.title,
-                    d.repository,
-                    d.status.label(),
-                    d.pull_request
-                        .map(|n| format!(" (PR n° {n})"))
-                        .unwrap_or_default()
-                );
-            }
-        }
-        DossierCommand::Valider { objectif } => {
-            // La fusion passe par le compte de l'intégrateur.
-            let accounts = forge.accounts()?;
-            // Numéro de l'objectif dans le projet (`--projet` ou projet en
-            // cours), pas l'identifiant interne.
-            let id = ticket_number(store, objectif)?;
-            dossier::approve(&accounts.integrator, store, spec, id).await?;
-            println!(
-                "{} de l'objectif {id} validé : {}.",
-                capitalized(spec.document),
-                spec.next,
-                id = store.reference(id)
-            );
-        }
-        DossierCommand::Refuser { objectif, motif } => {
-            let accounts = forge.accounts()?;
-            // Numéro de l'objectif dans le projet (`--projet` ou projet en
-            // cours), pas l'identifiant interne.
-            let id = ticket_number(store, objectif)?;
-            dossier::reject(
-                accounts.dossier_author(spec.author),
-                store,
-                spec,
-                id,
-                &motif,
-            )
-            .await?;
-            println!(
-                "{} de l'objectif {id} refusé : {} le réécrit.",
-                capitalized(spec.document),
-                spec.author_name,
-                id = store.reference(id)
-            );
-        }
+/// `orchestratix architecture` (et autres dossiers) : liste et états.
+fn dossiers(store: &Store, spec: &orchestratix_agents::dossier::DossierSpec) -> Result {
+    let all = store.dossiers(spec.kind)?;
+    if all.is_empty() {
+        println!("Aucun {}.", spec.document);
+    }
+    for d in all {
+        let goal = store.ticket(d.objective)?;
+        println!(
+            "{} {} — {} — {}{}",
+            goal.reference(),
+            goal.title,
+            d.repository,
+            d.status.label(),
+            d.pull_request
+                .map(|n| format!(" (PR #{n})"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// `orchestratix validations` : tickets de validation du chef d'orchestre.
+fn validations(store: &Store, all: bool) -> Result {
+    let list = store.validations(None, !all)?;
+    if list.is_empty() {
+        println!("Aucune validation en attente.");
+        return Ok(());
+    }
+    for v in list {
+        let what = match v.kind {
+            ValidationKind::Architecture => "architecture",
+            ValidationKind::GameDesign => "game design",
+            ValidationKind::Requirements => "cahier des charges",
+            ValidationKind::Acceptance => "recette",
+        };
+        let subject = match v.subject.parse::<u64>() {
+            Ok(n) => format!("objectif {}", store.reference(TicketId(n))),
+            Err(_) => format!("version {}", v.subject),
+        };
+        let state = if v.open {
+            "à décider".to_string()
+        } else {
+            format!("décidé : {}", v.decision.lines().next().unwrap_or_default())
+        };
+        println!(
+            "#{} {} — {what}, {subject} — {state}",
+            v.issue, v.repository
+        );
     }
     Ok(())
 }

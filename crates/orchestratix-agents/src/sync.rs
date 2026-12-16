@@ -21,7 +21,10 @@
 //!   `question`, assigné au chef d'orchestre (le propriétaire du dépôt) : sa réponse en
 //!   commentaire est transmise à l'agent, puis le ticket est fermé. Fermer
 //!   la question sans répondre laisse l'agent faire au mieux : rien ne
-//!   bloque l'équipe.
+//!   bloque l'équipe ;
+//! - chaque décision du chef d'orchestre (dossier, cahier des charges,
+//!   recette) est un ticket à l'étiquette `validation` (voir
+//!   [`crate::validation`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -66,9 +69,9 @@ pub struct SyncReport {
     pub questions: Vec<(QuestionId, u64)>,
     /// Questions auxquelles le chef d'orchestre a répondu (ou qu'il a fermées) dans Forgejo.
     pub answers: Vec<QuestionId>,
-    /// Décisions du chef d'orchestre sur les dossiers à validation (architecture, …) :
-    /// PR fusionnée ou fermée dans Forgejo.
-    pub dossiers: Vec<crate::dossier::ConductorDecision>,
+    /// Tickets de validation du chef d'orchestre publiés, et décisions
+    /// appliquées (dossiers, cahier des charges, recette), phrase par phrase.
+    pub validations: Vec<String>,
 }
 
 /// Échec de la synchronisation.
@@ -111,7 +114,12 @@ pub async fn sync_repository(
                 && !i.body.contains(MARKER)
                 && !i.body.contains(TESTS_MARKER)
                 && !i.body.contains(QUESTION_MARKER)
+                && !i.body.contains(crate::validation::VALIDATION_MARKER)
                 && !i.labels.iter().any(|l| l == QUESTION_LABEL)
+                && !i
+                    .labels
+                    .iter()
+                    .any(|l| l == crate::validation::VALIDATION_LABEL)
                 && !linked.contains(&i.number)
         })
         .collect();
@@ -148,14 +156,10 @@ pub async fn sync_repository(
         &mut report,
     )
     .await?;
-    let import_error = |e| match e {
-        crate::framing::ImportError::Store(e) => SyncError::Store(e),
-        crate::framing::ImportError::Forge(e) => SyncError::Forge(e),
-    };
-    // Validation ou refus des dossiers par le chef d'orchestre (PR fusionnée ou fermée).
-    report.dossiers = crate::dossier::import_decisions(forge, store, repository)
-        .await
-        .map_err(import_error)?;
+    // Validations du chef d'orchestre : tickets publiés, décisions appliquées.
+    report.validations =
+        crate::validation::sync_validations(forge, store, &repo, repository, &issues, &labels)
+            .await?;
 
     // 2. Publication et mise à jour des tickets d'Orchestratix.
     let tickets: Vec<Ticket> = store
@@ -800,6 +804,12 @@ pub async fn ensure_labels(
         QUESTION_LABEL.into(),
         "#d876e3",
         "Question d'un agent au chef d'orchestre : répondre en commentaire, la réponse est transmise à l'agent",
+        false,
+    ));
+    wanted.push((
+        crate::validation::VALIDATION_LABEL.into(),
+        "#0052cc",
+        "Décision du chef d'orchestre (dossier, cahier des charges, recette) : « OK » en commentaire pour valider, sinon vos remarques",
         false,
     ));
     let mut out = Vec::new();

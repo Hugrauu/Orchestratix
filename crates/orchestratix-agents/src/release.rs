@@ -2,8 +2,8 @@
 //!
 //! Sans modèle. Une version (`v0.1`) est prête pour la recette quand l'audit
 //! du responsable qualité ne trouve plus rien à redire. Le chef d'orchestre y joue les
-//! démonstrations (`verification resultat TST-… ok`), puis valide la recette
-//! en demandant la livraison : le journal des versions est mis à jour dans
+//! démonstrations, puis valide la recette dans son ticket Forgejo de
+//! validation (voir [`crate::validation`]), ce qui demande la livraison : le journal des versions est mis à jour dans
 //! `docs/`, le changement OpenSpec de la version est archivé (ses deltas
 //! rejoignent `openspec/specs/`), et la forge reçoit l'étiquette git et la
 //! release.
@@ -37,7 +37,7 @@ pub enum ReleaseError {
     NotReady(Box<Audit>),
     /// Des démonstrations restent à jouer par le chef d'orchestre.
     #[error(
-        "démonstration(s) à jouer d'abord : {} (orchestratix verification resultat TST-… ok)",
+        "démonstration(s) à jouer d'abord : {} (ticket de recette dans Forgejo)",
         list(.0)
     )]
     Demonstrations(Vec<VerificationId>),
@@ -373,7 +373,7 @@ pub async fn release(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use orchestratix_core::Priority;
     use orchestratix_store::{NewRequirement, NewTicket, NewVerification};
@@ -383,7 +383,7 @@ mod tests {
 
     /// v0.1 : une exigence testée (T) et une démonstration ; v0.2 : une
     /// exigence pas encore vérifiée.
-    fn setup(store: &mut Store) -> (VerificationId, VerificationId) {
+    pub(crate) fn setup(store: &mut Store) -> (VerificationId, VerificationId) {
         let mut ids = Vec::new();
         for (s, v) in [
             ("Le jeu doit donner 3 vies", "v0.1"),

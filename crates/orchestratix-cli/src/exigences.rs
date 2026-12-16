@@ -81,13 +81,6 @@ pub enum RequirementCommand {
         #[arg(short, long)]
         note: Option<String>,
     },
-    /// Le chef d'orchestre valide la référence du cahier des charges : toutes les exigences
-    /// relues du dépôt passent à « validée par le chef d'orchestre ».
-    Valider {
-        /// Dépôt du projet (proprietaire/nom).
-        #[arg(long, env = "ORCHESTRATIX_DEPOT")]
-        depot: String,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -335,35 +328,6 @@ pub fn requirement(store: &mut Store, cmd: RequirementCommand) -> Result {
             let r = store.set_requirement_status(exigence, etat.into(), note.as_deref())?;
             println!("Exigence {} : {}", r.id, r.status);
         }
-        RequirementCommand::Valider { depot } => {
-            check_repo(&depot)?;
-            let reqs = store.requirements(Some(&depot))?;
-            let mut validated = 0;
-            for r in reqs
-                .iter()
-                .filter(|r| r.status == RequirementStatus::Reviewed)
-            {
-                store.set_requirement_status(r.id, RequirementStatus::Baselined, None)?;
-                validated += 1;
-            }
-            let waiting: Vec<_> = reqs
-                .iter()
-                .filter(|r| {
-                    matches!(
-                        r.status,
-                        RequirementStatus::Draft | RequirementStatus::Rejected
-                    )
-                })
-                .map(|r| r.id.to_string())
-                .collect();
-            println!("{validated} exigence(s) validée(s) dans la référence de {depot}.");
-            if !waiting.is_empty() {
-                println!(
-                    "Pas encore relues par la qualité, donc non validées : {}",
-                    waiting.join(", ")
-                );
-            }
-        }
     }
     Ok(())
 }
@@ -567,15 +531,13 @@ pub fn acceptance(store: &Store, depot: &str, version: &str) -> Result {
                 v.id, v.title, v.procedure, v.success_criterion
             );
         }
-        println!(
-            "\nNotez chaque résultat : orchestratix verification resultat TST-… ok (ou ko --note \"ce qui ne va pas\")."
-        );
-        println!(
-            "Un échec : ouvrez une anomalie (orchestratix ticket creer --anomalie --exigences EXG-…) pour l'équipe."
-        );
     }
-    if a.audit.demonstrations.is_empty() {
-        println!("Pour livrer : orchestratix livrer --depot {depot} --version {version}");
+    if a.ready() {
+        println!(
+            "\nLa recette se fait dans le ticket Forgejo « Recette de la version {version} » \
+(étiquette validation) : « OK » en commentaire pour valider et livrer, ou une ligne \
+« TST-… KO : ce qui ne va pas » par démonstration ratée."
+        );
     }
     Ok(())
 }

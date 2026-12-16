@@ -11,7 +11,8 @@
 //!    version), publiées au format OpenSpec (voir [`crate::documents`]).
 //! 3. **Contrôle de forme**, sans modèle : une exigence incomplète ou vague
 //!    est renvoyée au chef de projet, qui la réécrit avec le motif.
-//! 4. **Référence** : le chef d'orchestre valide les exigences (`exigence valider`).
+//! 4. **Référence** : le chef d'orchestre valide les exigences dans un ticket de
+//!    validation (voir [`crate::validation`]).
 //! 5. **Versions** : le chef de projet range les exigences validées en
 //!    tickets globaux (contours fonctionnels), chacun dans une version et
 //!    relié à ses exigences ; chaque ticket global est ensuite découpé en
@@ -34,9 +35,6 @@ use tracing::{info, warn};
 
 use crate::manager::{ManagerConfig, ManagerError};
 use crate::{llm, skills};
-
-/// Signature des commentaires du chef de projet dans Forgejo.
-const SIGNATURE: &str = "Agent chef de projet d'Orchestratix.";
 
 /// Où en est le cadrage d'un objectif.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +209,7 @@ pub fn framed_goals(store: &Store) -> Result<Vec<(TicketId, Phase)>, StoreError>
     Ok(out)
 }
 
-fn requirements_of(store: &Store, id: TicketId) -> Result<Vec<Requirement>, StoreError> {
+pub(crate) fn requirements_of(store: &Store, id: TicketId) -> Result<Vec<Requirement>, StoreError> {
     store
         .ticket_requirements(id)?
         .into_iter()
@@ -243,7 +241,7 @@ pub async fn frame<E: Engine>(
         }
         Phase::Interview => interview(queue, forge, store, &goal, &repo, config).await,
         Phase::WriteRequirements => write_requirements(queue, store, &goal, &repo, config).await,
-        Phase::Check(ids) => check(queue, forge, store, &goal, &repo, &ids, config).await,
+        Phase::Check(ids) => check(queue, store, &goal, &ids, config).await,
         Phase::Rewrite(ids) => rewrite(queue, store, &goal, &ids, config).await,
         Phase::PlanVersions => plan_versions(queue, store, &goal, config).await,
     };
@@ -625,10 +623,8 @@ fn is_version(v: &str) -> bool {
 /// sans modèle, puis jugement SMART par le modèle, une exigence à la fois.
 async fn check<E: Engine>(
     queue: &GpuQueue<E>,
-    forge: &ForgejoClient,
     store: &mut Store,
     goal: &Ticket,
-    repo: &RepoRef,
     ids: &[RequirementId],
     config: &ManagerConfig,
 ) -> Result<FramingOutcome, ManagerError> {
@@ -663,9 +659,6 @@ async fn check<E: Engine>(
         note.push_str(&format!(", {id} à reprendre ({reason})"));
     }
     store.add_note(goal.id, &note)?;
-    if rejected.is_empty() && phase(store, goal.id)?.waits_for_conductor() {
-        notify(forge, repo, goal, &baseline_comment(store, goal)?).await;
-    }
     Ok(FramingOutcome::Checked { accepted, rejected })
 }
 
@@ -811,18 +804,6 @@ async fn plan_versions<E: Engine>(
     Ok(FramingOutcome::Planned(ids))
 }
 
-/// Publie un commentaire sur le ticket Forgejo de l'objectif, s'il existe.
-/// Un échec n'arrête pas le cadrage : les questions restent dans la base.
-async fn notify(forge: &ForgejoClient, repo: &RepoRef, goal: &Ticket, body: &str) {
-    let Some(n) = goal.issue else {
-        return;
-    };
-    let body = format!("{body}\n\n---\n{SIGNATURE}");
-    if let Err(e) = forge.comment(repo, n, &body).await {
-        warn!(goal = goal.id.0, error = %e, "commentaire Forgejo impossible");
-    }
-}
-
 /// Signature des commentaires d'un agent dans Forgejo.
 pub(crate) fn signature(role: Role) -> String {
     format!("Agent {} d'Orchestratix.", role.title().to_lowercase())
@@ -836,10 +817,11 @@ pub(crate) fn signed_by_an_agent(text: &str) -> bool {
     })
 }
 
-fn baseline_comment(store: &Store, goal: &Ticket) -> Result<String, StoreError> {
-    let reqs = requirements_of(store, goal.id)?;
-    let mut s = String::from("Cahier des charges prêt à valider :\n\n");
-    for r in reqs
+/// Exigences relues d'un objectif, à valider par le chef d'orchestre (liste
+/// Markdown).
+pub(crate) fn reviewed_list(store: &Store, goal: TicketId) -> Result<String, StoreError> {
+    let mut s = String::new();
+    for r in requirements_of(store, goal)?
         .iter()
         .filter(|r| r.status == RequirementStatus::Reviewed)
     {
@@ -855,11 +837,6 @@ fn baseline_comment(store: &Store, goal: &Ticket) -> Result<String, StoreError> 
             s.push_str(&format!("  - {sc}\n"));
         }
     }
-    s.push_str(&format!(
-        "\nPour valider : `orchestratix exigence valider --depot {}`. Pour demander une \
-réécriture : `orchestratix exigence etat EXG-… a-reprendre --note \"motif\"`.",
-        goal.repository.as_deref().unwrap_or("…")
-    ));
     Ok(s)
 }
 

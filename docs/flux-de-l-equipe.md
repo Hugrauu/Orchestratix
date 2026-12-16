@@ -8,7 +8,7 @@ Ce document décrit comment l'équipe d'agents mène un projet, de l'objectif do
 - **Un seul appel de modèle à la fois** : les agents passent l'un après l'autre par la carte graphique (la « salle GPU » de l'open space).
 - **Tout passe par Forgejo** : chaque agent y a son compte. Les tickets, les pull requests, les commentaires et les questions au chef d'orchestre y laissent une trace.
 - **Rien ne bloque** : un ticket bloqué est toujours repris automatiquement (réécrit, redécoupé, ou remis à plat), sans attendre le chef d'orchestre.
-- **Le chef d'orchestre n'intervient qu'à quatre moments** : répondre aux questions, valider le cahier des charges, valider les dossiers (game design, architecture) et faire la recette.
+- **Le chef d'orchestre n'intervient qu'à quatre moments** : répondre aux questions, valider le cahier des charges, valider les dossiers (game design, architecture) et faire la recette. Chaque fois, c'est un ticket Forgejo qui lui est assigné (étiquette `question` ou `validation`) : il répond en commentaire, « OK » pour valider, et tout reste tracé.
 
 ## Vue d'ensemble
 
@@ -60,11 +60,13 @@ sequenceDiagram
     opt projet de jeu
         GD->>FJ: ses propres questions, puis PR docs/game-design.md
         CP->>FJ: relecture de la PR
-        CO->>FJ: fusionne (valide) ou ferme avec un commentaire (refuse)
+        CP->>FJ: ticket « validation » assigné au chef d'orchestre
+        CO->>FJ: « OK » (la PR est fusionnée) ou remarques (réécriture)
     end
     CP->>RQ: exigences du cahier des charges
     RQ->>CP: relecture SMART (refus motivé → réécriture)
-    CO->>CP: valide le cahier des charges
+    CP->>FJ: ticket « validation » du cahier des charges
+    CO->>FJ: « OK » ou remarques (EXG-… à reprendre)
 ```
 
 Le chef de projet pose ses questions en autant de tours qu'il le faut, jusqu'à 20 questions par objectif (réglage `equipe.questions_cadrage`, 0 : sans limite) ; au-delà, il écrit les exigences avec les réponses reçues. Chaque question devient un ticket Forgejo avec l'étiquette `question`, assigné au chef d'orchestre ; fermer une question sans répondre laisse l'agent faire au mieux. Chaque exigence a un énoncé, une capacité (la partie du logiciel : « balle », « score »…), une priorité, une version et 1 à 3 scénarios QUAND/ALORS qui deviendront des tests. Une fois les exigences validées, le chef de projet les range en versions : un ticket global « [vX.Y] … » par version.
@@ -84,7 +86,7 @@ Les deltas sont calculés sans modèle, en comparant la base d'Orchestratix aux 
 
 ### 2. Architecture (architecte, chef de projet, chef d'orchestre)
 
-L'architecte peut d'abord poser ses questions techniques, puis propose `docs/architecture.md` en pull request. Le chef de projet la relit ; après deux refus, la proposition suivante passe directement au chef d'orchestre. Le chef d'orchestre **fusionne la PR pour valider** ou **la ferme avec un commentaire pour refuser**. Rien n'est découpé avant cette validation. Le dossier peut être révisé plus tard, quand un ticket reste bloqué ou qu'une vérification échoue trois fois.
+L'architecte peut d'abord poser ses questions techniques, puis propose `docs/architecture.md` en pull request. Le chef de projet la relit ; après deux refus, la proposition suivante passe directement au chef d'orchestre. Le chef d'orchestre décide dans le ticket de validation qui lui est assigné : « OK » en commentaire (Orchestratix fusionne la PR), ou ses remarques (l'architecte réécrit sur la même PR, puis un nouveau ticket arrive). Rien n'est découpé avant cette validation. Le dossier peut être révisé plus tard, quand un ticket reste bloqué ou qu'une vérification échoue trois fois.
 
 ### 3. Plan de vérification (chef testeur, responsable qualité)
 
@@ -117,7 +119,7 @@ Le testeur dev écrit au moins un test par scénario QUAND/ALORS. Quand toutes l
 
 ### 6. Recette et livraison (chef d'orchestre, responsable release)
 
-Quand une version est prête (audit qualité réussi), `orchestratix equipe` l'annonce. Le chef d'orchestre joue les démonstrations (`orchestratix recette`), puis `orchestratix livrer` crée le tag, la release Forgejo, met à jour le journal des versions et archive le changement OpenSpec de la version : ses deltas rejoignent `openspec/specs/` et son dossier passe dans `openspec/changes/archive/`.
+Quand une version est prête (audit qualité réussi), un ticket de validation « Recette de la version vX.Y » est assigné au chef d'orchestre avec les démonstrations à jouer. Une ligne `TST-… KO : …` par démonstration ratée ouvre une anomalie ; son « OK » fait livrer la version : le responsable release crée le tag, la release Forgejo, met à jour le journal des versions et archive le changement OpenSpec de la version : ses deltas rejoignent `openspec/specs/` et son dossier passe dans `openspec/changes/archive/`.
 
 ### En continu (responsable qualité, chef de projet)
 

@@ -30,6 +30,7 @@ pub mod test_team;
 pub mod tester;
 #[cfg(test)]
 mod testing;
+pub mod validation;
 pub mod web;
 
 pub use developer::{DeveloperConfig, DeveloperError, DeveloperOutcome, work_on_ticket};

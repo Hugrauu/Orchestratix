@@ -52,7 +52,6 @@ pub static SPEC: DossierSpec = DossierSpec {
     document: "dossier d'architecture",
     subject: "l'architecture",
     title: "Architecture",
-    command: "architecture",
     next: "le découpage en tâches et le plan de vérification commencent",
     questions_step: "questions-architecture",
     interview_prompt: INTERVIEW_SYSTEM_PROMPT,
@@ -447,9 +446,7 @@ chiffrée et réaliste.";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dossier::{
-        ConductorDecision, MAX_REFUSALS, ReviewOutcome, approve, import_decisions, review,
-    };
+    use crate::dossier::{MAX_REFUSALS, ReviewOutcome, approve, reject, review};
     use crate::testing::with_queue;
     use orchestratix_core::{Priority, TicketStatus};
     use orchestratix_store::{NewRequirement, NewTicket};
@@ -1042,43 +1039,8 @@ stateDiagram-v2
     }
 
     #[tokio::test]
-    async fn conductor_merges_to_validate() {
-        let server = pr_server("closed", true, json!([])).await;
-        let client = ForgejoClient::new(&server.uri(), "t");
-        let mut store = Store::open_in_memory().unwrap();
-        let (goal, global) = objective(&mut store);
-        store
-            .propose_dossier(DossierKind::Architecture, goal, "hugo/cb", DOSSIER, Some(5))
-            .unwrap();
-        store
-            .set_dossier_status(
-                DossierKind::Architecture,
-                goal,
-                DossierStatus::AwaitingConductor,
-                None,
-            )
-            .unwrap();
-        let got = import_decisions(&client, &mut store, "hugo/cb")
-            .await
-            .unwrap();
-        assert_eq!(
-            got,
-            [ConductorDecision::Approved(DossierKind::Architecture, goal)]
-        );
-        assert!(cleared(&store, global).unwrap());
-    }
-
-    #[tokio::test]
-    async fn conductor_closes_with_a_comment_to_reject() {
-        let server = pr_server(
-            "closed",
-            false,
-            json!([
-                {"body": format!("{}\nChef de projet : approuvée", SPEC.marker)},
-                {"body": "Trop compliqué, une seule scène suffit"}
-            ]),
-        )
-        .await;
+    async fn a_pr_closed_by_hand_goes_back_to_the_architect() {
+        let server = pr_server("closed", false, json!([])).await;
         let client = ForgejoClient::new(&server.uri(), "t");
         let mut store = Store::open_in_memory().unwrap();
         let (goal, _) = objective(&mut store);
@@ -1093,22 +1055,46 @@ stateDiagram-v2
                 None,
             )
             .unwrap();
-        let got = import_decisions(&client, &mut store, "hugo/cb")
-            .await
+        let said = approve(&client, &mut store, &SPEC, goal).await.unwrap();
+        assert!(said.contains("fermée sans être fusionnée"));
+        assert_eq!(objectives_to_design(&store).unwrap(), [goal]);
+    }
+
+    #[test]
+    fn conductor_rejects_with_remarks() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, _) = objective(&mut store);
+        store
+            .propose_dossier(DossierKind::Architecture, goal, "hugo/cb", DOSSIER, Some(5))
             .unwrap();
-        assert!(
-            matches!(&got[..], [ConductorDecision::Rejected(_, g, r)] if *g == goal && r.contains("une seule scène"))
-        );
+        // Pas encore relu par le chef de projet : rien à décider.
+        assert!(reject(&mut store, &SPEC, goal, "x").is_err());
+        store
+            .set_dossier_status(
+                DossierKind::Architecture,
+                goal,
+                DossierStatus::AwaitingConductor,
+                None,
+            )
+            .unwrap();
+        reject(
+            &mut store,
+            &SPEC,
+            goal,
+            "Trop compliqué, une seule scène suffit",
+        )
+        .unwrap();
         let a = store
             .dossier(DossierKind::Architecture, goal)
             .unwrap()
             .unwrap();
         assert_eq!(a.status, DossierStatus::ToWrite);
+        assert!(a.note.contains("une seule scène"));
         assert_eq!(objectives_to_design(&store).unwrap(), [goal]);
     }
 
     #[tokio::test]
-    async fn conductor_validates_from_the_command_line() {
+    async fn conductor_validates_in_the_ticket() {
         let server = pr_server("open", false, json!([])).await;
         Mock::given(method("POST"))
             .and(path("/api/v1/repos/hugo/cb/pulls/5/merge"))
