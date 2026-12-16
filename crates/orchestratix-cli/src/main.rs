@@ -428,13 +428,13 @@ enum DossierCommand {
     /// Valide le dossier d'un objectif : sa PR est fusionnée et la suite
     /// de l'objectif peut commencer.
     Valider {
-        /// Objectif concerné.
+        /// Numéro de l'objectif dans le projet (n° 2 → 2).
         objectif: u64,
     },
     /// Refuse le dossier d'un objectif : sa PR est fermée avec le motif et
     /// son auteur le réécrit.
     Refuser {
-        /// Objectif concerné.
+        /// Numéro de l'objectif dans le projet (n° 2 → 2).
         objectif: u64,
         /// Ce qui ne va pas, pour l'auteur.
         #[arg(long)]
@@ -3828,7 +3828,9 @@ async fn dossier(
         DossierCommand::Valider { objectif } => {
             // La fusion passe par le compte de l'intégrateur.
             let accounts = forge.accounts()?;
-            let id = TicketId(objectif);
+            // Numéro de l'objectif dans le projet (`--projet` ou projet en
+            // cours), pas l'identifiant interne.
+            let id = ticket_number(store, objectif)?;
             dossier::approve(&accounts.integrator, store, spec, id).await?;
             println!(
                 "{} de l'objectif {id} validé : {}.",
@@ -3839,7 +3841,9 @@ async fn dossier(
         }
         DossierCommand::Refuser { objectif, motif } => {
             let accounts = forge.accounts()?;
-            let id = TicketId(objectif);
+            // Numéro de l'objectif dans le projet (`--projet` ou projet en
+            // cours), pas l'identifiant interne.
+            let id = ticket_number(store, objectif)?;
             dossier::reject(
                 accounts.dossier_author(spec.author),
                 store,

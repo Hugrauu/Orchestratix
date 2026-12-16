@@ -780,21 +780,27 @@ fn pending_for_conductor(
     spec: &DossierSpec,
     id: TicketId,
 ) -> Result<Dossier, ManagerError> {
-    store
-        .dossier(spec.kind, id)?
-        .filter(|d| {
-            matches!(
+    let dossier = store.dossier(spec.kind, id)?;
+    match dossier {
+        Some(d)
+            if matches!(
                 d.status,
                 DossierStatus::Proposed | DossierStatus::AwaitingConductor
-            )
-        })
-        .ok_or_else(|| {
-            ManagerError::NotReady(format!(
-                "aucun {} en attente de décision pour l'objectif {}",
-                spec.document,
-                store.reference(id)
-            ))
-        })
+            ) =>
+        {
+            Ok(d)
+        }
+        other => Err(ManagerError::NotReady(format!(
+            "aucun {} en attente de décision pour l'objectif {} ({}) : {}",
+            spec.document,
+            store.reference(id),
+            store.ticket(id).map(|t| t.title).unwrap_or_default(),
+            match other {
+                Some(d) => format!("il est « {} »", d.status.label()),
+                None => format!("{} ne l'a pas encore écrit", spec.author_name),
+            }
+        ))),
+    }
 }
 
 /// Le chef d'orchestre valide le dossier par la ligne de commande : la PR est fusionnée
