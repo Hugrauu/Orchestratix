@@ -42,7 +42,6 @@ pub static SPEC: DossierSpec = DossierSpec {
     document: "document de game design",
     subject: "le game design",
     title: "Game design",
-    command: "game-design",
     next: "le chef de projet écrit les exigences à partir du document",
     questions_step: "questions-game-design",
     interview_prompt: INTERVIEW_SYSTEM_PROMPT,
@@ -304,7 +303,7 @@ ce que le chef d'orchestre pourra juger en jouant ; rien n'est ajouté au-delà 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dossier::{ConductorDecision, ReviewOutcome, import_decisions, review};
+    use crate::dossier::{ReviewOutcome, review};
     use crate::testing::with_queue;
     use orchestratix_core::Priority;
     use orchestratix_store::DossierStatus;
@@ -518,13 +517,10 @@ Trois niveaux, la balle accélère à chaque niveau.
             dossier::awaiting_conductor(&store, DossierKind::GameDesign).unwrap(),
             [goal]
         );
-        let got = import_decisions(&client, &mut store, "hugo/cb")
+        // Validé dans son ticket : la PR déjà fusionnée suffit.
+        crate::dossier::approve(&client, &mut store, &SPEC, goal)
             .await
             .unwrap();
-        assert_eq!(
-            got,
-            [ConductorDecision::Approved(DossierKind::GameDesign, goal)]
-        );
         assert_eq!(
             approved_text(&store, goal).unwrap().as_deref(),
             Some(DOCUMENT)

@@ -34,7 +34,7 @@ use orchestratix_agents::metrics::{self, Metrics};
 use orchestratix_config::{Config as Settings, MODEL_ROLES, RoleModel};
 use orchestratix_core::{Ticket, TicketStatus};
 use orchestratix_ollama::{InstalledModel, LoadedModel, OllamaClient};
-use orchestratix_store::{CiVerdict, Dossier, DossierKind, Question, Store};
+use orchestratix_store::{CiVerdict, Question, Store, Validation, ValidationKind};
 use orchestratix_view::command::{COMMANDS, Launcher, Run, interrupt, split_words};
 use orchestratix_view::{AgentState, MachineSampler, MachineStats, Snapshot, ci_name};
 use serde::Deserialize;
@@ -170,7 +170,6 @@ fn router(state: AppState) -> Router {
         )
         .route("/commande", post(run_command))
         .route("/commande/{id}", get(show_run))
-        .route("/dossier", post(decide_dossier))
         .route("/nouveau", post(create))
         .route("/equipe/lancer", post(start_team))
         .route("/equipe/arreter", post(stop_team))
@@ -315,13 +314,8 @@ async fn portal(State(state): State<AppState>) -> Response {
             .iter()
             .filter(|q| q.answer.is_none())
             .count();
-        let mut dossiers = 0;
-        for kind in DossierKind::ALL {
-            dossiers += orchestratix_agents::dossier::awaiting_conductor(&store, kind)
-                .ok()?
-                .len();
-        }
-        Some(questions + dossiers)
+        let validations = store.validations(None, true).ok()?.len();
+        Some(questions + validations)
     })
     .await
     .ok()
@@ -513,14 +507,34 @@ impl Tab {
     }
 }
 
+/// Ce que valide un ticket de validation, en une ligne.
+fn validation_label(store: &Store, v: &Validation) -> String {
+    let goal = || {
+        v.subject
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| store.ticket(orchestratix_core::TicketId(n)).ok())
+            .map(|t| format!("objectif {} {}", t.reference(), t.title))
+            .unwrap_or_default()
+    };
+    match v.kind {
+        ValidationKind::Architecture => format!("Architecture · {}", goal()),
+        ValidationKind::GameDesign => format!("Game design · {}", goal()),
+        ValidationKind::Requirements => format!("Cahier des charges · {}", goal()),
+        ValidationKind::Acceptance => {
+            format!("Recette de la version {} · {}", v.subject, v.repository)
+        }
+    }
+}
+
 /// Ce que montrent les onglets, lu dans la base et sur la machine.
 struct Board {
     snapshot: Snapshot,
     /// Questions sans réponse, avec le titre et le dépôt du ticket.
     questions: Vec<(Question, String, Option<String>)>,
-    /// Dossiers (architecture, …) qui attendent le chef d'orchestre, avec le titre de
-    /// l'objectif.
-    dossiers: Vec<(Dossier, Ticket)>,
+    /// Tickets de validation qui attendent le chef d'orchestre, avec ce
+    /// qu'ils valident.
+    validations: Vec<(Validation, String)>,
     tickets: Vec<Ticket>,
     metrics: Metrics,
     machine: MachineStats,
@@ -646,17 +660,15 @@ fn load_board(state: &Shared) -> Result<Board, String> {
             questions.push((q, goal, repo));
         }
     }
-    let mut dossiers = Vec::new();
-    for kind in DossierKind::ALL {
-        for id in orchestratix_agents::dossier::awaiting_conductor(&store, kind)
-            .map_err(|e| e.to_string())?
-        {
-            if let Some(d) = store.dossier(kind, id).map_err(|e| e.to_string())? {
-                let goal = store.ticket(id).map_err(|e| e.to_string())?;
-                dossiers.push((d, goal));
-            }
-        }
-    }
+    let validations = store
+        .validations(None, true)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|v| {
+            let what = validation_label(&store, &v);
+            (v, what)
+        })
+        .collect();
     let repository = state.launcher().current_repository();
     // Seuls les tickets du projet en cours, comme l'équipe.
     let tickets = store
@@ -683,7 +695,7 @@ fn load_board(state: &Shared) -> Result<Board, String> {
     Ok(Board {
         snapshot,
         questions,
-        dossiers,
+        validations,
         tickets,
         metrics,
         machine,
@@ -803,62 +815,6 @@ async fn run_command(State(state): State<AppState>, Form(f): Form<CommandForm>) 
 /// protégés.
 fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-#[derive(Deserialize)]
-struct DossierForm {
-    /// Commande de la sorte de dossier, par exemple « architecture ».
-    sorte: String,
-    /// Numéro de l'objectif dans son projet.
-    objectif: u64,
-    /// Projet de l'objectif (`proprietaire/nom`) : le dossier n'est pas
-    /// forcément celui du projet en cours.
-    projet: String,
-    /// « valider » ou « refuser ».
-    decision: String,
-    #[serde(default)]
-    motif: String,
-}
-
-/// Ligne de commande de la décision du chef d'orchestre sur un dossier (architecture, …).
-fn dossier_line(form: &DossierForm) -> Result<String, String> {
-    let spec = DossierKind::ALL
-        .into_iter()
-        .map(orchestratix_agents::dossier::spec)
-        .find(|s| s.command == form.sorte)
-        .ok_or_else(|| format!("sorte de dossier inconnue : {}", form.sorte))?;
-    match form.decision.as_str() {
-        "valider" => Ok(format!(
-            "{} valider {} --projet {}",
-            spec.command,
-            form.objectif,
-            quote(&form.projet)
-        )),
-        "refuser" if form.motif.trim().is_empty() => Err(format!(
-            "dites ce qui ne va pas, pour que {} puisse reprendre.",
-            spec.author_name
-        )),
-        "refuser" => Ok(format!(
-            "{} refuser {} --projet {} --motif {}",
-            spec.command,
-            form.objectif,
-            quote(&form.projet),
-            quote(form.motif.trim())
-        )),
-        other => Err(format!("décision inconnue : {other}")),
-    }
-}
-
-async fn decide_dossier(State(state): State<AppState>, Form(f): Form<DossierForm>) -> Response {
-    let line = match dossier_line(&f) {
-        Ok(l) => l,
-        Err(e) => return error_page(&e),
-    };
-    let label = format!("{} {} {}", f.sorte, f.decision, f.objectif);
-    match state.launch(&label, &[line]) {
-        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
-        Err(e) => error_page(&e),
-    }
 }
 
 #[derive(Deserialize)]
@@ -1241,7 +1197,7 @@ fn nav(current: Option<Tab>, questions: usize) -> String {
 }
 
 fn render_tab(tab: Tab, board: &Board) -> String {
-    let mut b = nav(Some(tab), board.questions.len() + board.dossiers.len());
+    let mut b = nav(Some(tab), board.questions.len() + board.validations.len());
     b.push_str("<main>");
     current_project(&mut b, board);
     match tab {
@@ -1476,43 +1432,29 @@ fn home_tab(b: &mut String, board: &Board) {
         b.push_str("</section>");
     }
 
-    // Les dossiers (architecture, …) approuvés par le chef de projet
-    // attendent aussi le chef d'orchestre : la suite de l'objectif attend sa décision.
-    for (a, goal) in &board.dossiers {
-        let spec = orchestratix_agents::dossier::spec(a.kind);
-        let pr = a
-            .pull_request
-            .map(|n| format!(" (PR n° {n} dans Forgejo)"))
-            .unwrap_or_default();
+    // Les validations (dossiers, cahier des charges, recette) : un ticket
+    // Forgejo chacune, la suite de ce qu'elles valident attend la décision.
+    if !board.validations.is_empty() {
         let _ = write!(
             b,
-            "<h2>{} à valider</h2><section><div class=\"q\">\
-             <div class=\"muted\">objectif {} {} · {}{}</div>\
-             <details><summary>Lire le document</summary><pre>{}</pre></details>\
-             <form method=\"post\" action=\"/dossier\">\
-             <input type=\"hidden\" name=\"sorte\" value=\"{}\">\
-             <input type=\"hidden\" name=\"objectif\" value=\"{}\">\
-             <input type=\"hidden\" name=\"projet\" value=\"{}\">\
-             <button name=\"decision\" value=\"valider\">Valider</button></form>\
-             <form method=\"post\" action=\"/dossier\">\
-             <input type=\"hidden\" name=\"sorte\" value=\"{}\">\
-             <input type=\"hidden\" name=\"objectif\" value=\"{}\">\
-             <input type=\"hidden\" name=\"projet\" value=\"{}\">\
-             <textarea name=\"motif\" rows=\"3\" placeholder=\"Ce qui ne va pas\" required></textarea>\
-             <button name=\"decision\" value=\"refuser\">Refuser</button></form></div></section>",
-            spec.title,
-            goal.reference(),
-            escape(&goal.title),
-            escape(&a.repository),
-            pr,
-            escape(&a.content),
-            spec.command,
-            goal.number,
-            escape(&a.repository),
-            spec.command,
-            goal.number,
-            escape(&a.repository)
+            "<h2>{} validation(s) à décider</h2><section>\
+             <p class=\"muted\">Chaque validation est un ticket Forgejo qui vous est assigné \
+             (étiquette « validation »). <strong>Pour valider : écrivez « OK » en \
+             commentaire.</strong> Tout autre commentaire est un refus avec vos remarques.</p>",
+            board.validations.len()
         );
+        for (v, what) in &board.validations {
+            // Forgejo est servi par cette même page (même origine).
+            let _ = write!(
+                b,
+                "<div class=\"q\"><p>{}</p><p><a href=\"/{}/issues/{n}\">Décider dans Forgejo \
+                 (#{n})</a></p></div>",
+                escape(what),
+                escape(&v.repository),
+                n = v.issue
+            );
+        }
+        b.push_str("</section>");
     }
 
     if !s.feed.is_empty() {
@@ -2264,33 +2206,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn architecture_waiting_for_conductor_is_shown_with_its_buttons() {
+    async fn validations_link_to_their_forgejo_ticket() {
         let dir = temp_dir();
         let st = state(&dir);
         {
             let mut store = Store::open(&st.base).unwrap();
             let goal = store
                 .create_ticket(NewTicket {
-                    title: "Un casse-briques".into(),
+                    title: "Un casse-briques <rapide>".into(),
                     goal: true,
+                    repository: Some("hugo/cb".into()),
                     ..NewTicket::default()
                 })
                 .unwrap();
             store
-                .propose_dossier(
-                    DossierKind::Architecture,
-                    goal.id,
+                .record_validation(
                     "hugo/cb",
-                    "# Architecture <Jeu>",
-                    Some(7),
-                )
-                .unwrap();
-            store
-                .set_dossier_status(
-                    DossierKind::Architecture,
-                    goal.id,
-                    orchestratix_store::DossierStatus::AwaitingConductor,
-                    None,
+                    ValidationKind::Architecture,
+                    &goal.id.0.to_string(),
+                    12,
                 )
                 .unwrap();
         }
@@ -2302,23 +2236,12 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert!(html.contains("Architecture à valider"));
-        assert!(html.contains("# Architecture &lt;Jeu&gt;"));
-        assert!(html.contains("PR n° 7"));
-        // L'objectif est désigné par son numéro dans son projet.
-        assert!(html.contains("name=\"objectif\" value=\"1\""));
-        assert!(html.contains("name=\"projet\" value=\"hugo/cb\""));
-        let r = app
-            .clone()
-            .oneshot(request(
-                "POST",
-                "/dossier",
-                true,
-                "sorte=architecture&objectif=1&projet=hugo%2Fcb&decision=valider",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert!(html.contains("1 validation(s) à décider"));
+        assert!(html.contains("Architecture · objectif n° 1 Un casse-briques &lt;rapide&gt;"));
+        assert!(html.contains("href=\"/hugo/cb/issues/12\""));
+        assert!(html.contains("écrivez « OK »"));
+        // Plus de bouton : tout se décide dans Forgejo.
+        assert!(!html.contains("action=\"/dossier\""));
     }
 
     #[tokio::test]
@@ -2391,7 +2314,7 @@ mod tests {
         Board {
             snapshot: Snapshot::default(),
             questions: Vec::new(),
-            dossiers: Vec::new(),
+            validations: Vec::new(),
             tickets: Vec::new(),
             metrics: Metrics::default(),
             machine: MachineStats::default(),
@@ -2782,46 +2705,5 @@ mod tests {
         assert!(same_secret("abc", "abc"));
         assert!(!same_secret("abc", "abd"));
         assert!(!same_secret("abc", "ab"));
-        let form = |decision: &str, motif: &str| DossierForm {
-            sorte: "architecture".into(),
-            objectif: 4,
-            projet: "hugo/cb".into(),
-            decision: decision.into(),
-            motif: motif.into(),
-        };
-        assert_eq!(
-            dossier_line(&form("valider", "")).unwrap(),
-            "architecture valider 4 --projet \"hugo/cb\""
-        );
-        assert_eq!(
-            split_words(&dossier_line(&form("refuser", "Trop \"lourd\"")).unwrap()).unwrap(),
-            [
-                "architecture",
-                "refuser",
-                "4",
-                "--projet",
-                "hugo/cb",
-                "--motif",
-                "Trop \"lourd\""
-            ]
-        );
-        assert!(dossier_line(&form("refuser", "  ")).is_err());
-        let mut game = form("refuser", "Trop lent");
-        game.sorte = "game-design".into();
-        assert_eq!(
-            split_words(&dossier_line(&game).unwrap()).unwrap(),
-            [
-                "game-design",
-                "refuser",
-                "4",
-                "--projet",
-                "hugo/cb",
-                "--motif",
-                "Trop lent"
-            ]
-        );
-        let mut other = form("valider", "");
-        other.sorte = "equipe".into();
-        assert!(dossier_line(&other).is_err());
     }
 }

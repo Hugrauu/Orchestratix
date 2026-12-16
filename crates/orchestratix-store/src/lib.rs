@@ -57,6 +57,7 @@ mod orders;
 mod questions;
 mod releases;
 mod requirements;
+mod validations;
 pub use activity::{Activity, Busy, FeedItem, TeamStatus};
 pub use ci::{CiRecord, CiVerdict, MAIN_BRANCH};
 pub use dossiers::{Dossier, DossierKind, DossierStatus};
@@ -64,6 +65,7 @@ pub use orders::{Order, OrderKind, OrderStatus};
 pub use questions::{Framing, Question, QuestionId};
 pub use releases::Release;
 pub use requirements::{NewRequirement, NewVerification};
+pub use validations::{Validation, ValidationKind};
 
 /// Raccourci pour les résultats du stockage.
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -103,7 +105,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 23;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -509,6 +511,27 @@ impl Store {
                     WHERE trim(criterion) <> '';
                 ALTER TABLE requirements DROP COLUMN criterion;
                 PRAGMA user_version = 22;
+                COMMIT;",
+            )?;
+        }
+        if version < 23 {
+            // Toute décision du chef d'orchestre (dossiers, cahier des
+            // charges, recette) se prend dans un ticket Forgejo.
+            conn.execute_batch(
+                "BEGIN;
+                CREATE TABLE IF NOT EXISTS validations (
+                    id INTEGER PRIMARY KEY,
+                    repository TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    issue INTEGER NOT NULL,
+                    open INTEGER NOT NULL DEFAULT 1,
+                    decision TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    closed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS validations_open ON validations(repository, kind, subject, open);
+                PRAGMA user_version = 23;
                 COMMIT;",
             )?;
         }
