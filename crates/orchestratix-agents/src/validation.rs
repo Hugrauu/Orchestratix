@@ -21,8 +21,9 @@
 //!   reprendre ; pour la recette, une ligne `TST-4 KO : …` par démonstration
 //!   ratée ouvre une anomalie (`TST-4 OK` note une démonstration réussie).
 //!
-//! Orchestratix répond dans le ticket (commentaire signé par un agent), puis
-//! le ferme. Rien d'autre ne bloque l'équipe pendant l'attente : seule la
+//! Chaque ticket donne les liens des fichiers à relire. Orchestratix répond
+//! dans le ticket (commentaire signé par un agent), puis le ferme : toute
+//! nouvelle demande part dans un nouveau ticket, qui renvoie au précédent. Rien d'autre ne bloque l'équipe pendant l'attente : seule la
 //! suite de l'objectif concerné attend.
 
 use std::collections::HashMap;
@@ -125,8 +126,30 @@ struct Pending {
     /// Objectif concerné (son journal reçoit les notes).
     objective: Option<TicketId>,
     title: String,
+    /// Texte du ticket ; [`FILES_SLOT`] y marque la place des liens vers
+    /// les fichiers à relire.
     body: String,
+    /// Fichiers à relire.
+    files: Files,
 }
+
+/// Fichiers à relire d'une validation.
+#[derive(Debug, Clone)]
+enum Files {
+    /// Document d'un dossier : sur la branche de sa PR (ou la branche
+    /// principale sans PR).
+    Dossier {
+        branch: Option<String>,
+        path: String,
+        pull_request: Option<u64>,
+    },
+    /// Documents du projet publiés sur la branche principale : chemins
+    /// exacts, ou dossiers (terminés par « / »).
+    Published(Vec<String>),
+}
+
+/// Place des liens vers les fichiers à relire dans le texte d'un ticket.
+const FILES_SLOT: &str = "@FICHIERS_A_RELIRE@";
 
 fn dossier_kind(kind: ValidationKind) -> Option<DossierKind> {
     match kind {
@@ -164,14 +187,9 @@ fn pending(store: &Store, repository: &str) -> Result<Vec<Pending>, SyncError> {
             let goal = store.ticket(id)?;
             let place = match d.pull_request {
                 Some(n) => format!(
-                    "Le document est dans la PR #{n} (`{}`, onglet « Fichiers modifiés »). \
-Orchestratix la fusionne si vous validez.",
-                    spec.path
+                    "Le document est dans la PR #{n} : Orchestratix la fusionne si vous validez."
                 ),
-                None => format!(
-                    "Le document est déjà sur la branche principale (`{}`).",
-                    spec.path
-                ),
+                None => "Le document est déjà sur la branche principale.".to_string(),
             };
             out.push(Pending {
                 kind,
@@ -180,7 +198,7 @@ Orchestratix la fusionne si vous validez.",
                 title: format!("Valider {} : {}", spec.subject, goal.title),
                 body: format!(
                     "{} de l'objectif {} « {} », écrit par {} et approuvé par le chef de \
-projet. Si vous validez, {}.\n\n{place}\n\n<details><summary>Lire le document</summary>\n\n{}\n\n\
+projet. Si vous validez, {}.\n\n{place}\n\n{FILES_SLOT}<details><summary>Lire le document</summary>\n\n{}\n\n\
 </details>\n\n{HOW_TO}",
                     capitalize(spec.document),
                     goal.reference(),
@@ -189,6 +207,13 @@ projet. Si vous validez, {}.\n\n{place}\n\n<details><summary>Lire le document</s
                     spec.next,
                     d.content.trim()
                 ),
+                files: Files::Dossier {
+                    branch: d
+                        .pull_request
+                        .map(|_| crate::dossier::branch_of(spec, id)),
+                    path: spec.path.to_string(),
+                    pull_request: d.pull_request,
+                },
             });
         }
     }
@@ -208,12 +233,13 @@ projet. Si vous validez, {}.\n\n{place}\n\n<details><summary>Lire le document</s
             body: format!(
                 "Exigences de l'objectif {} « {} », écrites par le chef de projet et relues \
 par le responsable qualité. Si vous validez, elles deviennent la référence : l'architecte, \
-les responsables dev et test partent d'elles.\n\n{}\n{HOW_TO}\n\nPour ne faire reprendre que \
+les responsables dev et test partent d'elles.\n\n{FILES_SLOT}{}\n{HOW_TO}\n\nPour ne faire reprendre que \
 certaines exigences, citez-les (par exemple « EXG-003 : trop vague, donner la vitesse »).",
                 goal.reference(),
                 goal.title,
                 crate::framing::reviewed_list(store, id)?
             ),
+            files: Files::Published(requirement_files(store, id)?),
         });
     }
     let versions = crate::release::ready_versions(store, repository).map_err(release_error)?;
@@ -244,14 +270,143 @@ certaines exigences, citez-les (par exemple « EXG-003 : trop vague, donner la v
                 "La version {} est prête : l'audit du responsable qualité ne trouve plus rien \
 à redire. Jouez les démonstrations, puis donnez votre décision. Si vous validez, \
 Orchestratix livre la version (journal des versions, étiquette git et release).\n\n\
-**Démonstrations à jouer**\n\n{demos}\n{HOW_TO}\n\nPour une démonstration ratée, écrivez une \
+{FILES_SLOT}**Démonstrations à jouer**\n\n{demos}\n{HOW_TO}\n\nPour une démonstration ratée, écrivez une \
 ligne « TST-004 KO : ce qui ne va pas » : une anomalie est ouverte pour l'équipe. \
 « TST-004 OK » note une démonstration réussie.",
                 a.version
             ),
+            files: Files::Published(vec![
+                format!("{}/{}/", orchestratix_core::openspec::CHANGES_DIR, a.version),
+                orchestratix_core::documents::VERIFICATION_PLAN_PATH.to_string(),
+                orchestratix_core::documents::MATRIX_PATH.to_string(),
+            ]),
         });
     }
     Ok(out)
+}
+
+/// Dossiers OpenSpec où sont publiées les exigences relues d'un objectif :
+/// celui de chaque version, et celui des exigences pas encore rangées.
+fn requirement_files(store: &Store, goal: TicketId) -> Result<Vec<String>, SyncError> {
+    use orchestratix_core::openspec::{CHANGES_DIR, UNPLANNED};
+    let mut out = vec![format!("{CHANGES_DIR}/{UNPLANNED}/")];
+    for r in crate::framing::requirements_of(store, goal)? {
+        if r.status != RequirementStatus::Reviewed {
+            continue;
+        }
+        if let Some(v) = r.version {
+            let dir = format!("{CHANGES_DIR}/{v}/");
+            if !out.contains(&dir) {
+                out.push(dir);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Liens Markdown vers les fichiers à relire, au mieux : sans Forgejo
+/// joignable, le ticket part sans eux plutôt que d'attendre. Les documents
+/// du projet sont d'abord publiés, pour que les liens montrent l'état à
+/// valider.
+async fn file_links(
+    forge: &ForgejoClient,
+    store: &Store,
+    repo: &RepoRef,
+    repository: &str,
+    files: &Files,
+) -> String {
+    let info = match forge.repository(repo).await {
+        Ok(i) => i,
+        Err(e) => {
+            warn!(error = %e, "liens des fichiers à relire impossibles");
+            return String::new();
+        }
+    };
+    let web = if info.html_url.is_empty() {
+        format!("/{}", info.full_name)
+    } else {
+        info.html_url.trim_end_matches('/').to_string()
+    };
+    let link =
+        |branch: &str, path: &str| format!("- [`{path}`]({web}/src/branch/{branch}/{path})\n");
+    let mut out = String::new();
+    match files {
+        Files::Dossier {
+            branch,
+            path,
+            pull_request,
+        } => {
+            out.push_str(&link(
+                branch.as_deref().unwrap_or(&info.default_branch),
+                path,
+            ));
+            if let Some(n) = pull_request {
+                out.push_str(&format!(
+                    "- [Modifications de la PR #{n}]({web}/pulls/{n}/files)\n"
+                ));
+            }
+        }
+        Files::Published(wanted) => {
+            if let Err(e) = crate::documents::publish(forge, store, repository).await {
+                warn!(error = %e, "documents du projet pas publiés avant la validation");
+            }
+            let tree = match forge.tree(repo, &info.default_branch).await {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(error = %e, "liens des fichiers à relire impossibles");
+                    return String::new();
+                }
+            };
+            let mut paths: Vec<&str> = tree
+                .iter()
+                .map(|f| f.path.as_str())
+                .filter(|p| {
+                    wanted.iter().any(|w| {
+                        if w.ends_with('/') {
+                            p.starts_with(w.as_str())
+                        } else {
+                            p == w
+                        }
+                    })
+                })
+                .collect();
+            paths.sort_unstable();
+            for p in paths {
+                out.push_str(&link(&info.default_branch, p));
+            }
+        }
+    }
+    if out.is_empty() {
+        out
+    } else {
+        format!("**Fichiers à relire**\n\n{out}\n")
+    }
+}
+
+/// Rappel du ticket précédent sur le même sujet, quand celui-ci le
+/// remplace après un refus.
+fn follow_up(
+    store: &Store,
+    repository: &str,
+    kind: ValidationKind,
+    subject: &str,
+) -> Result<String, SyncError> {
+    let previous = store
+        .validations(Some(repository), false)?
+        .into_iter()
+        .rev()
+        .find(|v| !v.open && v.kind == kind && v.subject == subject && v.decision != "sans objet");
+    Ok(match previous {
+        Some(v) if v.decision != "validé" => {
+            let said: String = v.decision.chars().take(300).collect();
+            format!(
+                "Fait suite au ticket #{}, où vous aviez écrit : « {} ». Votre remarque a été prise en compte.\n\n",
+                v.issue,
+                said.trim()
+            )
+        }
+        _ => String::new(),
+    })
 }
 
 fn release_error(e: crate::release::ReleaseError) -> SyncError {
@@ -270,12 +425,11 @@ fn capitalize(text: &str) -> String {
     }
 }
 
-/// Suite d'une décision.
+/// Suite d'une décision : le ticket est fermé avec ce message. Une nouvelle
+/// demande au chef d'orchestre part toujours dans un nouveau ticket (plus
+/// facile à suivre qu'une longue suite de commentaires).
 enum Applied {
-    /// Décision prise : le ticket est fermé avec ce message.
     Closed(String),
-    /// Décision partielle (recette) : le ticket reste ouvert.
-    KeptOpen(String),
 }
 
 /// Publie les tickets de validation d'un dépôt et applique les décisions du
@@ -322,9 +476,11 @@ pub(crate) async fn sync_validations(
 
     for p in pending {
         let Some(v) = store.open_validation(repository, p.kind, &p.subject)? else {
+            let links = file_links(forge, store, repo, repository, &p.files).await;
             let body = format!(
-                "{}\n\n{REMINDER}\n\n---\n{}\n{VALIDATION_MARKER}{} -->",
-                p.body,
+                "{}{}\n\n{REMINDER}\n\n---\n{}\n{VALIDATION_MARKER}{} -->",
+                follow_up(store, repository, p.kind, &p.subject)?,
+                p.body.replace(FILES_SLOT, &links),
                 signature(Role::ProjectManager),
                 p.subject
             );
@@ -372,12 +528,6 @@ pub(crate) async fn sync_validations(
                     Decision::Refuse(r) => r.clone(),
                 };
                 store.close_validation(v.id, &kept)?;
-                events.push(format!("{} (#{}) : {message}", p.title, v.issue));
-            }
-            Ok(Applied::KeptOpen(message)) => {
-                forge
-                    .comment(repo, v.issue, &signed(&format!("{message}\n\n{REMINDER}")))
-                    .await?;
                 events.push(format!("{} (#{}) : {message}", p.title, v.issue));
             }
             Err(e) => {
@@ -583,8 +733,9 @@ quand la version sera de nouveau prête.",
             .filter(|id| !noted.contains(id))
             .map(ToString::to_string)
             .collect();
-        return Ok(Applied::KeptOpen(format!(
-            "Résultats notés. Reste à jouer : {}. Écrivez « OK » quand tout est bon.",
+        return Ok(Applied::Closed(format!(
+            "Résultats notés. Un nouveau ticket de recette vous attend pour ce qui reste à \
+jouer : {}.",
             left.join(", ")
         )));
     }
@@ -766,6 +917,18 @@ mod tests {
         server
     }
 
+    /// Corps JSON des requêtes reçues par la forge, pour une méthode et un chemin.
+    async fn sent(server: &MockServer, verb: &str, url: &str) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == verb && r.url.path() == url)
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    }
+
     async fn run(
         server: &MockServer,
         store: &mut Store,
@@ -788,15 +951,14 @@ mod tests {
         let server = forge(json!([])).await;
         let events = run(&server, &mut store, &HashMap::new()).await;
         assert!(events[0].contains("#12 publié"), "{events:?}");
-        let created = server.received_requests().await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&created[0].body).unwrap();
+        let body = &sent(&server, "POST", "/api/v1/repos/hugo/cb/issues").await[0];
         let text = body["body"].as_str().unwrap();
         assert!(text.contains("EXG-001"));
         // Le rappel du « OK » est à la fin, juste avant la signature.
         assert!(text.contains(REMINDER));
         assert!(text.find(REMINDER).unwrap() > text.find("EXG-002").unwrap());
-        let assigned: serde_json::Value = serde_json::from_slice(&created[1].body).unwrap();
-        assert_eq!(assigned, json!({"assignees": ["hugo"]}));
+        let assigned = &sent(&server, "PATCH", "/api/v1/repos/hugo/cb/issues/12").await[0];
+        assert_eq!(*assigned, json!({"assignees": ["hugo"]}));
         let v = store
             .open_validation("hugo/cb", ValidationKind::Requirements, &goal.0.to_string())
             .unwrap()
@@ -902,8 +1064,7 @@ mod tests {
                 .any(|e| e.contains("Recette de la version v0.1")),
             "{events:?}"
         );
-        let created = server.received_requests().await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&created[0].body).unwrap();
+        let body = &sent(&server, "POST", "/api/v1/repos/hugo/cb/issues").await[0];
         assert!(body["body"].as_str().unwrap().contains(&d.to_string()));
 
         let server =
@@ -925,5 +1086,98 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_ticket_links_the_files_and_its_previous_ticket() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, _) = awaiting_baseline(&mut store);
+        // Un premier ticket refusé : le nouveau y renvoie.
+        let old = store
+            .record_validation(
+                "hugo/cb",
+                ValidationKind::Requirements,
+                &goal.0.to_string(),
+                8,
+            )
+            .unwrap();
+        store
+            .close_validation(old.id, "EXG-001 : préciser le nombre de vies")
+            .unwrap();
+        let server = forge(json!([])).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/cb"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "full_name": "hugo/cb", "default_branch": "main", "empty": false,
+                "html_url": "http://forge.local/hugo/cb"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/hugo/cb/git/trees/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tree": [
+                {"path": "openspec/changes/v0.1/proposal.md", "type": "blob", "size": 3, "sha": "a"},
+                {"path": "openspec/changes/v0.2/proposal.md", "type": "blob", "size": 3, "sha": "b"},
+                {"path": "src/main.gd", "type": "blob", "size": 3, "sha": "c"}
+            ]})))
+            .mount(&server)
+            .await;
+        run(&server, &mut store, &HashMap::new()).await;
+        let body = &sent(&server, "POST", "/api/v1/repos/hugo/cb/issues").await[0];
+        let text = body["body"].as_str().unwrap();
+        assert!(text.starts_with("Fait suite au ticket #8"), "{text}");
+        assert!(text.contains("préciser le nombre de vies"));
+        assert!(text.contains("**Fichiers à relire**"));
+        assert!(text.contains(
+            "[`openspec/changes/v0.1/proposal.md`](http://forge.local/hugo/cb/src/branch/main/openspec/changes/v0.1/proposal.md)"
+        ));
+        assert!(!text.contains("v0.2/proposal.md"));
+        assert!(!text.contains("src/main.gd"));
+        assert!(!text.contains(FILES_SLOT));
+    }
+
+    #[test]
+    fn a_dossier_links_its_document_on_the_pr_branch() {
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = crate::manager::create_goal(
+            &mut store,
+            "Un casse-briques",
+            "hugo/cb",
+            Priority::Normal,
+        )
+        .unwrap();
+        store
+            .propose_dossier(
+                DossierKind::Architecture,
+                goal,
+                "hugo/cb",
+                "# Archi",
+                Some(5),
+            )
+            .unwrap();
+        store
+            .set_dossier_status(
+                DossierKind::Architecture,
+                goal,
+                orchestratix_store::DossierStatus::AwaitingConductor,
+                None,
+            )
+            .unwrap();
+        let p = pending(&store, "hugo/cb").unwrap();
+        let Files::Dossier {
+            branch,
+            path,
+            pull_request,
+        } = &p[0].files
+        else {
+            panic!("dossier attendu")
+        };
+        assert_eq!(
+            branch.as_deref(),
+            Some(format!("orchestratix-architecture-{}", goal.0).as_str())
+        );
+        assert_eq!(path, crate::architect::ARCHITECTURE_PATH);
+        assert_eq!(*pull_request, Some(5));
+        assert!(p[0].body.contains(FILES_SLOT));
     }
 }
