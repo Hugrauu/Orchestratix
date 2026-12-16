@@ -111,7 +111,7 @@ sequenceDiagram
     RR->>RR: fusion dans main
 ```
 
-Tout agent peut poser une question au chef d'orchestre pendant le travail : son ticket attend la réponse pendant que l'équipe continue le reste. En dev et en test, une question signale une spécification à améliorer et compte dans les métriques.
+Tout agent peut poser une question au chef d'orchestre pendant le travail : son ticket attend la réponse pendant que l'équipe continue le reste. Le ticket « question » porte le poste de l'agent en tête de titre (« [Testeur] … ») et les liens vers les fichiers concernés (PR ou branche du ticket, dossiers de l'objectif, exigences). En dev et en test, une question signale une spécification à améliorer et compte dans les métriques.
 
 ### 5. Vérification (testeur)
 

@@ -200,7 +200,7 @@ fn pending(store: &Store, repository: &str) -> Result<Vec<Pending>, SyncError> {
                     "{} de l'objectif {} « {} », écrit par {} et approuvé par le chef de \
 projet. Si vous validez, {}.\n\n{place}\n\n{FILES_SLOT}<details><summary>Lire le document</summary>\n\n{}\n\n\
 </details>\n\n{HOW_TO}",
-                    capitalize(spec.document),
+                    crate::dossier::capitalize(spec.document),
                     goal.reference(),
                     goal.title,
                     spec.author_name,
@@ -414,14 +414,6 @@ fn release_error(e: crate::release::ReleaseError) -> SyncError {
         crate::release::ReleaseError::Store(e) => SyncError::Store(e),
         crate::release::ReleaseError::Forge(e) => SyncError::Forge(e),
         other => SyncError::Repository(other.to_string()),
-    }
-}
-
-fn capitalize(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().chain(chars).collect(),
-        None => String::new(),
     }
 }
 
