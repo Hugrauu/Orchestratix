@@ -700,6 +700,14 @@ impl Config {
             .max(1)
     }
 
+    /// Questions de cadrage au plus pour un objectif ; `None` : sans limite.
+    pub fn framing_questions(&self) -> Option<usize> {
+        match self.number("equipe.questions_cadrage") {
+            0 => None,
+            n => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+        }
+    }
+
     /// Échecs de suite avant d'arrêter l'équipe.
     pub fn failures_in_a_row(&self) -> usize {
         usize::try_from(self.number("equipe.echecs_de_suite"))
@@ -778,6 +786,7 @@ mod tests {
         assert_eq!(c.gut_version(), "9.7.1");
         assert_eq!(c.ci_timeout(), Duration::from_secs(30 * 60));
         assert_eq!(c.actions_per_ticket(), 16);
+        assert_eq!(c.framing_questions(), Some(20));
         assert!(!c.model("developpeur").is_empty());
         // Chaque clé a son explication.
         for e in c.entries() {

@@ -332,15 +332,25 @@ async fn interview<E: Engine>(
     let known = known_requirements(store, &repo.to_string())?;
     let context = interview_context(goal, &questions, &known);
 
-    // Questions sans limite (choix retenu), au moins un tour : le chef de
-    // projet arrête quand les réponses suffisent.
-    {
+    // Au moins un tour de questions : le chef de projet arrête quand les
+    // réponses suffisent, ou quand il a posé toutes les questions permises
+    // (réglage equipe.questions_cadrage).
+    let left = config
+        .max_framing_questions
+        .map(|max| max.saturating_sub(questions.len()));
+    if left != Some(0) {
         let allowed: &[&str] = if rounds == 0 {
             &["ask"]
         } else {
             &["ask", "ready"]
         };
-        let prompt = format!("{context}Tour de questions {}.", rounds + 1);
+        let mut prompt = format!("{context}Tour de questions {}.", rounds + 1);
+        if let Some(left) = left {
+            prompt.push_str(&format!(
+                " Il te reste {left} question(s) au plus : garde les plus utiles, puis tu \
+écriras les exigences avec les réponses reçues."
+            ));
+        }
         let system = with_skills(
             store,
             goal,
@@ -356,7 +366,8 @@ async fn interview<E: Engine>(
             |raw| parse_questions(raw, allowed, &questions),
         )
         .await?;
-        if let Some(texts) = answer.value {
+        if let Some(mut texts) = answer.value {
+            texts.truncate(left.unwrap_or(usize::MAX));
             let asked = store.ask_questions(goal.id, rounds + 1, &texts)?;
             store.add_note(
                 goal.id,
@@ -367,6 +378,15 @@ async fn interview<E: Engine>(
             )?;
             return Ok(FramingOutcome::Asked(asked));
         }
+    } else {
+        store.add_note(
+            goal.id,
+            &format!(
+                "Chef de projet : {} question(s) posée(s), le plafond du cadrage est atteint : \
+il écrit avec les réponses reçues",
+                questions.len()
+            ),
+        )?;
     }
 
     // Les réponses suffisent. Pour un jeu, le game designer écrit d'abord
@@ -1522,6 +1542,56 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(&out, FramingOutcome::Asked(q) if q[0].round == 5));
+    }
+
+    #[tokio::test]
+    async fn framing_questions_stop_at_the_configured_limit() {
+        let server = forge().await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = framed_goal(&mut store);
+        for round in 1..=4 {
+            let q = store
+                .ask_questions(goal, round, &[format!("Question {round} ?")])
+                .unwrap();
+            store.answer_question(q[0].id, "oui").unwrap();
+        }
+        // Une question de plus permise : les autres sont écartées.
+        let mut config = cfg();
+        config.max_framing_questions = Some(5);
+        let more = json!({"decision": "ask", "reason": "x",
+            "questions": ["Combien de niveaux ?", "Quelle musique ?", "Quelles couleurs ?"]})
+        .to_string();
+        let out = with_queue(&[&more], async |q| {
+            frame(q, &client, &mut store, goal, &config).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(&out, FramingOutcome::Asked(q) if q.len() == 1));
+        let last = store.questions(Some(goal)).unwrap().pop().unwrap();
+        store.answer_question(last.id, "3").unwrap();
+
+        // Plafond atteint : pas de nouveau tour, le chef de projet écrit.
+        let reqs = json!({"requirements": [
+            req("Le jeu doit avoir 3 niveaux", "3 niveaux disponibles", "v0.1")
+        ]})
+        .to_string();
+        let out = with_queue(&[&reqs], async |q| {
+            frame(q, &client, &mut store, goal, &config).await
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(&out, FramingOutcome::Written(ids) if ids.len() == 1),
+            "{out:?}"
+        );
+        assert!(
+            store
+                .events(goal)
+                .unwrap()
+                .iter()
+                .any(|e| e.note.contains("plafond du cadrage est atteint"))
+        );
     }
 
     #[tokio::test]

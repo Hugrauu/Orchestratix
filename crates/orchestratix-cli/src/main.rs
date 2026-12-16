@@ -643,6 +643,7 @@ impl TeamArgs {
         ManagerConfig {
             model: self.model(role),
             context_tokens: self.context(),
+            max_framing_questions: settings().framing_questions(),
             skills: skill_set(),
             web: self.web(),
             ..Default::default()

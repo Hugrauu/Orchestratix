@@ -115,6 +115,10 @@ pub struct ChatRequest {
     pub max_tokens: Option<u32>,
     /// Outils que le modèle peut appeler ; vide : aucun.
     pub tools: Vec<ToolSpec>,
+    /// Facteur de place laissée au modèle (1 par défaut) : la longueur de la
+    /// réponse et le budget de réflexion du moteur sont multipliés par lui.
+    /// Sert à un nouvel essai après une réponse coupée.
+    pub room: u32,
 }
 
 impl ChatRequest {
@@ -128,6 +132,7 @@ impl ChatRequest {
             json_schema: None,
             max_tokens: None,
             tools: Vec::new(),
+            room: 1,
         }
     }
 }
@@ -142,6 +147,9 @@ pub enum StopReason {
     Length,
     /// Coupée parce que le modèle répétait le même texte en boucle.
     Repetition,
+    /// Coupée à la longueur maximale pendant la réflexion : le modèle n'a
+    /// pas commencé sa réponse.
+    Thinking,
 }
 
 /// Réponse d'un modèle, avec ce qu'elle a coûté.

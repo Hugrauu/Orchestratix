@@ -69,6 +69,10 @@ pub const CUT_ANSWER: &str = "réponse coupée";
 /// corrige ; au-delà, seule l'explication du refus lui est donnée.
 const MAX_ECHOED_ANSWER: usize = 4000;
 
+/// Place maximale laissée au modèle après des réponses coupées, en
+/// multiple de la place normale (réponse et réflexion).
+pub const MAX_ROOM: u32 = 4;
+
 /// Nombre maximal de tours d'outils (recherches, lectures) par demande.
 const MAX_TOOL_ROUNDS: u32 = 6;
 
@@ -117,6 +121,10 @@ pub async fn ask<E: Engine, T>(
         first.content.push_str(WEB_INSTRUCTION);
     }
     let (mut tool_rounds, mut tool_chars) = (0, 0);
+    // Une réponse coupée (trop longue, ou réflexion qui déborde) a droit à
+    // deux fois plus de place à l'essai suivant : la qualité passe avant la
+    // vitesse.
+    let mut room = 1;
     for attempt in 1..=ask.attempts.max(1) {
         // Le modèle peut d'abord se documenter : chaque appel d'outil est
         // exécuté et son résultat lui est rendu, jusqu'à sa vraie réponse.
@@ -125,6 +133,7 @@ pub async fn ask<E: Engine, T>(
             request.temperature = Some(retry_temperature(ask.temperature, attempt));
             request.context_tokens = Some(ask.context_tokens);
             request.max_tokens = Some(ask.max_tokens);
+            request.room = room;
             request.json_schema = schema.clone();
             let web = ask
                 .web
@@ -186,11 +195,16 @@ pub async fn ask<E: Engine, T>(
                 "{CUT_ANSWER} après {} tokens : le modèle répétait le même texte en boucle",
                 response.completion_tokens
             )),
+            StopReason::Thinking => Err(format!(
+                "{CUT_ANSWER} pendant la réflexion après {} tokens : la réflexion a pris toute \
+la place, aucune réponse écrite",
+                response.completion_tokens
+            )),
             _ => parse(&response.message.content).map_err(|reason| {
                 if response.stop == StopReason::Length {
                     format!(
                         "{CUT_ANSWER} à la longueur maximale ({} tokens) : {reason}",
-                        ask.max_tokens
+                        ask.max_tokens * room
                     )
                 } else {
                     reason
@@ -220,6 +234,9 @@ pub async fn ask<E: Engine, T>(
                     StopReason::Length => {
                         "Ta réponse était beaucoup trop longue. Recommence avec moins de fichiers, des fichiers plus courts et sans commentaires inutiles, et termine ta réponse."
                     }
+                    StopReason::Thinking => {
+                        "Ta réflexion a été si longue que tu n'as pas commencé ta réponse. Réfléchis à l'essentiel, puis écris ta réponse au format demandé."
+                    }
                     StopReason::Done => {
                         "Recommence en respectant exactement le format demandé et les règles."
                     }
@@ -233,6 +250,9 @@ pub async fn ask<E: Engine, T>(
                 messages.push(ChatMessage::user(format!(
                     "Ta réponse précédente est refusée : {reason}. {advice}"
                 )));
+                if matches!(response.stop, StopReason::Length | StopReason::Thinking) {
+                    room = (room * 2).min(MAX_ROOM);
+                }
                 last_error = reason;
             }
         }
@@ -391,5 +411,47 @@ mod tests {
             panic!("réponse attendue")
         };
         assert_eq!(answer.value, "outil recherche_web non proposé");
+    }
+
+    #[tokio::test]
+    async fn thinking_overflow_gets_more_room_on_the_next_attempt() {
+        let mut store = Store::open_in_memory().unwrap();
+        let t = store
+            .create_ticket(NewTicket {
+                title: "Cahier des charges".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let answers = ["REFLEXION", "REFLEXION", "REFLEXION", "place {place}"];
+        let answer = with_queue(&answers, async |q| {
+            ask(
+                q,
+                &mut store,
+                Ask {
+                    attempts: 4,
+                    ..ask_with(t.id, None)
+                },
+                vec![ChatMessage::user("Exigences ?")],
+                |raw| Ok::<_, String>(raw.to_owned()),
+            )
+            .await
+        })
+        .await;
+        let Ok(answer) = answer else {
+            panic!("réponse attendue")
+        };
+        assert_eq!(answer.value, format!("place {MAX_ROOM}"));
+        let notes: Vec<String> = store
+            .events(t.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.note)
+            .collect();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pendant la réflexion") && n.starts_with("Essai 1")),
+            "{notes:?}"
+        );
     }
 }

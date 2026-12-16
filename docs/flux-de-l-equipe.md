@@ -67,7 +67,7 @@ sequenceDiagram
     CO->>CP: valide le cahier des charges
 ```
 
-Le chef de projet pose ses questions sans limite de nombre ni de tours. Chaque question devient un ticket Forgejo avec l'étiquette `question`, assigné au chef d'orchestre ; fermer une question sans répondre laisse l'agent faire au mieux. Chaque exigence a un énoncé, une capacité (la partie du logiciel : « balle », « score »…), une priorité, une version et 1 à 3 scénarios QUAND/ALORS qui deviendront des tests. Une fois les exigences validées, le chef de projet les range en versions : un ticket global « [vX.Y] … » par version.
+Le chef de projet pose ses questions en autant de tours qu'il le faut, jusqu'à 20 questions par objectif (réglage `equipe.questions_cadrage`, 0 : sans limite) ; au-delà, il écrit les exigences avec les réponses reçues. Chaque question devient un ticket Forgejo avec l'étiquette `question`, assigné au chef d'orchestre ; fermer une question sans répondre laisse l'agent faire au mieux. Chaque exigence a un énoncé, une capacité (la partie du logiciel : « balle », « score »…), une priorité, une version et 1 à 3 scénarios QUAND/ALORS qui deviendront des tests. Une fois les exigences validées, le chef de projet les range en versions : un ticket global « [vX.Y] … » par version.
 
 ### Le cahier des charges au format OpenSpec
 
