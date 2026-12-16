@@ -124,11 +124,11 @@ pub async fn smart_review<E: Engine>(
     config: &ManagerConfig,
 ) -> Result<Result<String, String>, ManagerError> {
     let prompt = format!(
-        "# Objectif\n\n{}\n\n# Exigence {}\n\nÉnoncé : {}\nCritère : {}\nPriorité : {}\nVersion : {}\n",
+        "# Objectif\n\n{}\n\n# Exigence {}\n\nÉnoncé : {}\nScénarios : {}\nPriorité : {}\nVersion : {}\n",
         objective.description,
         r.id,
         r.statement,
-        r.criterion,
+        r.scenarios_text(),
         r.priority,
         r.version.as_deref().unwrap_or("?")
     );
@@ -219,8 +219,10 @@ pub async fn review_verifications<E: Engine>(
         for r in &v.requirements {
             let r = store.requirement(*r)?;
             prompt.push_str(&format!(
-                "- {} {} (critère : {})\n",
-                r.id, r.statement, r.criterion
+                "- {} {} (scénarios : {})\n",
+                r.id,
+                r.statement,
+                r.scenarios_text()
             ));
         }
         match verdict(
@@ -623,7 +625,11 @@ mod tests {
                 .create_requirement(NewRequirement {
                     repository: "hugo/cb".into(),
                     statement: s.into(),
-                    criterion: "visible".into(),
+                    scenarios: vec![orchestratix_core::Scenario {
+                        name: "Cas nominal".into(),
+                        when: "on joue".into(),
+                        then: "visible".into(),
+                    }],
                     priority: Moscow::Must,
                     version: Some(v.into()),
                     ..Default::default()

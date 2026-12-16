@@ -190,8 +190,9 @@ enum Command {
         #[command(flatten)]
         forge: ForgeArgs,
     },
-    /// Publie le cahier des charges, le plan de vérification et la matrice de
-    /// conformité dans docs/ du dépôt (un commit, seulement s'ils ont changé).
+    /// Publie le cahier des charges au format OpenSpec (openspec/), le plan de
+    /// vérification et la matrice de conformité (docs/) dans le dépôt (un
+    /// commit, seulement s'ils ont changé).
     Documents {
         /// Dépôt du projet (proprietaire/nom).
         #[arg(long, env = "ORCHESTRATIX_DEPOT")]
@@ -3907,12 +3908,15 @@ async fn frame<E: orchestratix_core::Engine>(
             for r in ids {
                 let r = store.requirement(*r)?;
                 println!(
-                    "  {} [{}] {} — critère : {}",
+                    "  {} [{}, {}] {}",
                     r.id,
                     r.version.as_deref().unwrap_or("?"),
+                    r.capability,
                     r.statement,
-                    r.criterion
                 );
+                for sc in &r.scenarios {
+                    println!("      {sc}");
+                }
             }
         }
         FramingOutcome::Checked { rejected, .. } => {

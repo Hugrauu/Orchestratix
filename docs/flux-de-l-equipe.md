@@ -18,7 +18,7 @@ flowchart TD
     CP <-->|questions / réponses<br/>tickets « question »| CO
     CP -->|jeu| GD[Game designer : docs/game-design.md]
     GD -->|PR relue par le chef de projet| CO
-    CP --> EX[Exigences SMART<br/>docs/cahier-des-charges.md]
+    CP --> EX[Exigences SMART + scénarios<br/>openspec/changes/…]
     EX -->|relecture SMART| RQ[Responsable qualité]
     RQ --> CO2{{Chef d'orchestre valide<br/>le cahier des charges}}
     CO2 --> V[Chef de projet : versions<br/>tickets globaux « vX.Y »]
@@ -26,7 +26,7 @@ flowchart TD
     AR -->|PR relue par le chef de projet| CO3{{Chef d'orchestre valide<br/>l'architecture}}
     CO2 --> CT[Chef testeur : plan de vérification I/A/D/T]
     CT -->|relecture| RQ
-    CO3 --> RD[Responsable dev : tâches liées aux exigences]
+    CO3 --> RD[Responsable dev : tâches liées aux exigences<br/>openspec/changes/vX.Y/tasks.md]
     RD --> TDD
     subgraph TDD [Boucle TDD, par tâche]
         TD[Testeur dev : tests GUT d'abord] --> DEV[Développeur : code + PR]
@@ -37,7 +37,7 @@ flowchart TD
     TDD --> CAMP[Testeur : campagne de vérification<br/>docs/matrice-de-conformite.md]
     CAMP -->|anomalies| RD
     CAMP --> REC{{Chef d'orchestre :<br/>recette, démonstrations D}}
-    REC --> LIV[Responsable release : tag, release Forgejo<br/>docs/journal-des-versions.md]
+    REC --> LIV[Responsable release : tag, release Forgejo<br/>docs/journal-des-versions.md<br/>archivage OpenSpec → openspec/specs/]
 ```
 
 ## Les étapes en détail
@@ -67,7 +67,20 @@ sequenceDiagram
     CO->>CP: valide le cahier des charges
 ```
 
-Le chef de projet pose ses questions sans limite de nombre ni de tours. Chaque question devient un ticket Forgejo avec l'étiquette `question`, assigné au chef d'orchestre ; fermer une question sans répondre laisse l'agent faire au mieux. Une fois les exigences validées, le chef de projet les range en versions : un ticket global « [vX.Y] … » par version.
+Le chef de projet pose ses questions sans limite de nombre ni de tours. Chaque question devient un ticket Forgejo avec l'étiquette `question`, assigné au chef d'orchestre ; fermer une question sans répondre laisse l'agent faire au mieux. Chaque exigence a un énoncé, une capacité (la partie du logiciel : « balle », « score »…), une priorité, une version et 1 à 3 scénarios QUAND/ALORS qui deviendront des tests. Une fois les exigences validées, le chef de projet les range en versions : un ticket global « [vX.Y] … » par version.
+
+### Le cahier des charges au format OpenSpec
+
+Orchestratix écrit le cahier des charges dans le dépôt du projet au format d'[OpenSpec](https://github.com/Fission-AI/OpenSpec), sans dépendre de l'outil (aucune installation, rien ne sort de la machine) :
+
+| Dossier | Contenu | Quand il change |
+|---|---|---|
+| `openspec/specs/<capacité>/spec.md` | Exigences **livrées**, avec leurs scénarios : la source de vérité du comportement | À l'archivage d'une version |
+| `openspec/changes/a-planifier/` | Exigences pas encore rangées dans une version (cadrage), ou modifiées après leur livraison | À chaque publication |
+| `openspec/changes/vX.Y/` | `proposal.md` (tickets globaux, périmètre, état des exigences), `tasks.md` (tâches du responsable dev, cochées à la fusion), `specs/<capacité>/spec.md` (deltas `ADDED`, `MODIFIED`, `REMOVED` par rapport aux specs livrées) | À chaque publication |
+| `openspec/changes/archive/<date>-vX.Y/` | Changement livré, gardé tel quel | Une fois, à la livraison |
+
+Les deltas sont calculés sans modèle, en comparant la base d'Orchestratix aux specs livrées : une évolution ne réécrit que ce qu'elle ajoute, modifie ou retire. Le dossier d'architecture reste `docs/architecture.md` : il couvre toutes les versions d'un objectif, et chaque proposition y renvoie. Les mots-clés de structure restent en anglais (`### Requirement:`, `#### Scenario:`, `WHEN`, `THEN`) comme dans OpenSpec, ce qui permet de relire le projet avec la CLI OpenSpec si on le souhaite.
 
 ### 2. Architecture (architecte, chef de projet, chef d'orchestre)
 
@@ -100,11 +113,11 @@ Tout agent peut poser une question au chef d'orchestre pendant le travail : son 
 
 ### 5. Vérification (testeur)
 
-Quand toutes les tâches d'un ticket global sont fusionnées, le testeur mène la campagne : les **T** passent si la CI est verte et qu'un test cite l'exigence (`# EXG-…`), les **I** et **A** reçoivent un verdict du modèle, les **D** attendent la recette. Un échec ouvre une anomalie (`[TST-…]`), traitée en priorité par l'équipe de développement.
+Le testeur dev écrit au moins un test par scénario QUAND/ALORS. Quand toutes les tâches d'un ticket global sont fusionnées, le testeur mène la campagne : les **T** passent si la CI est verte et qu'un test cite l'exigence (`# EXG-…`), les **I** et **A** reçoivent un verdict du modèle, les **D** attendent la recette. Un échec ouvre une anomalie (`[TST-…]`), traitée en priorité par l'équipe de développement.
 
 ### 6. Recette et livraison (chef d'orchestre, responsable release)
 
-Quand une version est prête (audit qualité réussi), `orchestratix equipe` l'annonce. Le chef d'orchestre joue les démonstrations (`orchestratix recette`), puis `orchestratix livrer` crée le tag, la release Forgejo et met à jour le journal des versions.
+Quand une version est prête (audit qualité réussi), `orchestratix equipe` l'annonce. Le chef d'orchestre joue les démonstrations (`orchestratix recette`), puis `orchestratix livrer` crée le tag, la release Forgejo, met à jour le journal des versions et archive le changement OpenSpec de la version : ses deltas rejoignent `openspec/specs/` et son dossier passe dans `openspec/changes/archive/`.
 
 ### En continu (responsable qualité, chef de projet)
 
@@ -115,7 +128,7 @@ Quand une version est prête (audit qualité réussi), `orchestratix equipe` l'a
 
 | Poste | Équipe | Livrables |
 |---|---|---|
-| Chef de projet | Direction | Questions de cadrage, cahier des charges (`docs/cahier-des-charges.md`), tickets globaux par version, relecture des dossiers, reprise des tickets bloqués, métriques |
+| Chef de projet | Direction | Questions de cadrage, cahier des charges (exigences et scénarios, publiés dans `openspec/`), tickets globaux par version, relecture des dossiers, reprise des tickets bloqués, métriques |
 | Architecte logiciel | Direction | Dossier d'architecture `docs/architecture.md` : diagrammes de classes, de séquence et d'état (Mermaid), prévision de déploiement (mémoire, CPU, GPU, disque) |
 | Game designer | Game design | Document de game design `docs/game-design.md` : concept, boucle de jeu, contrôles, mécaniques, progression, tableau d'équilibrage chiffré, ressenti à vérifier |
 | Responsable dev | Développement | Tâches liées aux exigences, découpées à partir de l'architecture |
@@ -125,7 +138,7 @@ Quand une version est prête (audit qualité réussi), `orchestratix equipe` l'a
 | Chef testeur | Test | Plan de vérification I/A/D/T (`docs/plan-de-verification.md`) |
 | Testeur | Test | Campagnes de vérification, matrice de conformité (`docs/matrice-de-conformite.md`), anomalies `[TST-…]` |
 | Responsable qualité | Qualité | Relecture SMART des exigences et du plan de vérification, ménage de la forge, anomalies `[SÉCU]`, audit avant livraison |
-| Responsable release | Qualité | Fusion des PR approuvées, tag et release Forgejo, journal des versions (`docs/journal-des-versions.md`) |
+| Responsable release | Qualité | Fusion des PR approuvées, tag et release Forgejo, journal des versions (`docs/journal-des-versions.md`), archivage OpenSpec de la version |
 | **Chef d'orchestre** (vous) | — | Objectif, réponses aux questions, validation du cahier des charges et des dossiers, recette |
 
-Les documents de `docs/` sont écrits dans le dépôt du projet (pas dans celui d'Orchestratix) et régénérés à chaque publication : l'historique Git du projet sert de gestion de configuration.
+Les documents de `docs/` et `openspec/` sont écrits dans le dépôt du projet (pas dans celui d'Orchestratix) et régénérés à chaque publication : l'historique Git du projet sert de gestion de configuration.

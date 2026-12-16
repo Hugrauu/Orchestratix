@@ -217,12 +217,13 @@ fn needs_prompt(store: &Store, objective: &Ticket) -> Result<String, StoreError>
     );
     for r in baselined(store, objective.id)? {
         prompt.push_str(&format!(
-            "- {} [{}, {}] {} (critère : {})\n",
+            "- {} [{}, {}, {}] {} (scénarios : {})\n",
             r.id,
             r.version.as_deref().unwrap_or("?"),
+            r.capability,
             r.priority,
             r.statement,
-            r.criterion
+            r.scenarios_text()
         ));
     }
     prompt.push_str("\n# Versions et tickets globaux du chef de projet\n\n");
@@ -468,7 +469,11 @@ mod tests {
                 .create_requirement(NewRequirement {
                     repository: "hugo/cb".into(),
                     statement: s.into(),
-                    criterion: "mesurable".into(),
+                    scenarios: vec![orchestratix_core::Scenario {
+                        name: "Cas nominal".into(),
+                        when: "on joue".into(),
+                        then: "mesurable".into(),
+                    }],
                     version: Some("v0.1".into()),
                     ..Default::default()
                 })

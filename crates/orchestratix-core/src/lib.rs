@@ -8,6 +8,7 @@
 pub mod agent;
 pub mod documents;
 pub mod engine;
+pub mod openspec;
 pub mod requirement;
 pub mod skill;
 pub mod ticket;
@@ -17,8 +18,9 @@ pub use engine::{
     ChatMessage, ChatRequest, ChatResponse, ChatRole, Engine, StopReason, ToolCall, ToolSpec,
 };
 pub use requirement::{
-    Conformity, ConformityRow, Moscow, Requirement, RequirementId, RequirementStatus, Verification,
-    VerificationId, VerificationMethod, VerificationResult, conformity_matrix,
+    Conformity, ConformityRow, DEFAULT_CAPABILITY, Moscow, Requirement, RequirementId,
+    RequirementStatus, Scenario, Verification, VerificationId, VerificationMethod,
+    VerificationResult, capability_slug, conformity_matrix,
 };
 pub use skill::{
     DEFAULT_SKILL_BUDGET, DISABLED_FILE, STEPS, Skill, SkillContext, SkillOrigin, SkillSelection,

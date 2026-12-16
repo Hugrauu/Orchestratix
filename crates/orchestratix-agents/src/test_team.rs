@@ -188,11 +188,11 @@ pub async fn plan_verification<E: Engine>(
     );
     for r in &todo {
         prompt.push_str(&format!(
-            "- {} [{}] {} (critère : {})\n",
+            "- {} [{}] {} (scénarios : {})\n",
             r.id,
             r.version.as_deref().unwrap_or("?"),
             r.statement,
-            r.criterion
+            r.scenarios_text()
         ));
     }
     if let Some(architecture) = crate::architect::approved_text(store, objective)? {
@@ -656,8 +656,10 @@ async fn judge<E: Engine>(
     for r in &v.requirements {
         let r = store.requirement(*r)?;
         prompt.push_str(&format!(
-            "- {} {} (critère : {})\n",
-            r.id, r.statement, r.criterion
+            "- {} {} (scénarios : {})\n",
+            r.id,
+            r.statement,
+            r.scenarios_text()
         ));
     }
     prompt.push_str(&format!("\n# Dépôt (branche principale)\n\n{context}"));
@@ -750,7 +752,11 @@ mod tests {
                 .create_requirement(NewRequirement {
                     repository: "hugo/cb".into(),
                     statement: s.into(),
-                    criterion: c.into(),
+                    scenarios: vec![orchestratix_core::Scenario {
+                        name: "Cas nominal".into(),
+                        when: "on joue".into(),
+                        then: c.into(),
+                    }],
                     version: Some("v0.1".into()),
                     ..Default::default()
                 })

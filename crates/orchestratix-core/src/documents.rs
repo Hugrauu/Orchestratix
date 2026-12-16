@@ -1,4 +1,6 @@
-//! Documents du projet, écrits en Markdown dans `docs/` du dépôt.
+//! Documents de vérification du projet, écrits en Markdown dans `docs/` du
+//! dépôt. Les exigences elles-mêmes sont au format OpenSpec
+//! ([`crate::openspec`]).
 //!
 //! Ils sont régénérés depuis la base à chaque publication : l'historique git
 //! du dépôt sert de gestion de configuration.
@@ -6,12 +8,12 @@
 use std::collections::HashMap;
 
 use crate::requirement::{
-    Conformity, ConformityRow, Requirement, RequirementId, RequirementStatus, Verification,
-    VerificationId, VerificationResult,
+    Conformity, ConformityRow, RequirementId, Verification, VerificationId, VerificationResult,
 };
 
-/// Chemin du cahier des charges.
-pub const REQUIREMENTS_PATH: &str = "docs/cahier-des-charges.md";
+/// Ancien cahier des charges en tableau, remplacé par `openspec/` : il est
+/// supprimé du dépôt à la prochaine publication.
+pub const LEGACY_REQUIREMENTS_PATH: &str = "docs/cahier-des-charges.md";
 /// Chemin du plan de vérification.
 pub const VERIFICATION_PLAN_PATH: &str = "docs/plan-de-verification.md";
 /// Chemin de la matrice de conformité.
@@ -38,81 +40,6 @@ fn list<T: std::fmt::Display>(ids: &[T]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Cahier des charges : exigences actives par version, puis exigences retirées.
-pub fn requirements_document(repository: &str, requirements: &[Requirement]) -> String {
-    let mut out = format!("# Cahier des charges – {repository}\n\n{GENERATED}\n\n");
-    let active: Vec<_> = requirements
-        .iter()
-        .filter(|r| r.status != RequirementStatus::Withdrawn)
-        .collect();
-    let baselined = active
-        .iter()
-        .filter(|r| r.status == RequirementStatus::Baselined)
-        .count();
-    out.push_str(&format!(
-        "{} exigence(s), dont {baselined} validée(s) par le chef d'orchestre (référence).\n",
-        active.len()
-    ));
-    if active.is_empty() {
-        out.push_str("\nAucune exigence pour l'instant.\n");
-    }
-
-    let mut versions: Vec<Option<&str>> = active.iter().map(|r| r.version.as_deref()).collect();
-    versions.sort_by(|a, b| match (a, b) {
-        (None, None) => std::cmp::Ordering::Equal,
-        (None, _) => std::cmp::Ordering::Greater,
-        (_, None) => std::cmp::Ordering::Less,
-        (Some(a), Some(b)) => a.cmp(b),
-    });
-    versions.dedup();
-    for version in versions {
-        out.push_str(&format!(
-            "\n## {}\n\n| Exigence | Énoncé | Critère mesurable | Priorité | État |\n|---|---|---|---|---|\n",
-            version.unwrap_or("Version à définir")
-        ));
-        for r in active.iter().filter(|r| r.version.as_deref() == version) {
-            out.push_str(&format!(
-                "| {} | {} | {} | {} | {} |\n",
-                r.id,
-                cell(&r.statement),
-                cell(&r.criterion),
-                r.priority,
-                r.status
-            ));
-        }
-    }
-
-    let notes: Vec<_> = active
-        .iter()
-        .filter(|r| !r.origin.trim().is_empty() || r.review_note.is_some())
-        .collect();
-    if !notes.is_empty() {
-        out.push_str("\n## Origine et remarques\n\n");
-        for r in notes {
-            out.push_str(&format!("- **{}**", r.id));
-            if !r.origin.trim().is_empty() {
-                out.push_str(&format!(" — origine : {}", cell(&r.origin)));
-            }
-            if let Some(note) = &r.review_note {
-                out.push_str(&format!(" — qualité : {}", cell(note)));
-            }
-            out.push('\n');
-        }
-    }
-
-    let withdrawn: Vec<_> = requirements
-        .iter()
-        .filter(|r| r.status == RequirementStatus::Withdrawn)
-        .collect();
-    if !withdrawn.is_empty() {
-        out.push_str("\n## Exigences retirées\n\n");
-        for r in withdrawn {
-            out.push_str(&format!("- ~~{}~~ {}\n", r.id, cell(&r.statement)));
-        }
-    }
-    out
 }
 
 /// Plan de vérification : une ligne par vérification.
@@ -213,14 +140,17 @@ pub fn requirement_refs(text: &str) -> Vec<RequirementId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::requirement::{Moscow, VerificationMethod, conformity_matrix};
+    use crate::requirement::{
+        Moscow, Requirement, RequirementStatus, VerificationMethod, conformity_matrix,
+    };
 
     fn req(id: u64, version: Option<&str>, status: RequirementStatus) -> Requirement {
         Requirement {
             id: RequirementId(id),
             repository: "hugo/cb".into(),
             statement: format!("Le jeu doit | faire\n{id}"),
-            criterion: "en moins de 2 s".into(),
+            capability: "jeu".into(),
+            scenarios: Vec::new(),
             priority: Moscow::Must,
             version: version.map(Into::into),
             origin: if id == 1 {
@@ -231,28 +161,6 @@ mod tests {
             status,
             review_note: None,
         }
-    }
-
-    #[test]
-    fn requirements_grouped_by_version() {
-        let doc = requirements_document(
-            "hugo/cb",
-            &[
-                req(1, Some("v0.2"), RequirementStatus::Baselined),
-                req(2, None, RequirementStatus::Draft),
-                req(3, Some("v0.1"), RequirementStatus::Reviewed),
-                req(4, Some("v0.1"), RequirementStatus::Withdrawn),
-            ],
-        );
-        let v01 = doc.find("## v0.1").unwrap();
-        let v02 = doc.find("## v0.2").unwrap();
-        let none = doc.find("## Version à définir").unwrap();
-        assert!(v01 < v02 && v02 < none);
-        assert!(doc.contains("3 exigence(s), dont 1 validée(s)"));
-        assert!(doc.contains("| EXG-001 | Le jeu doit \\| faire 1 | en moins de 2 s |"));
-        assert!(doc.contains("**EXG-001** — origine : Réponse du chef d'orchestre"));
-        assert!(doc.contains("~~EXG-004~~"));
-        assert!(!doc[..doc.find("## Exigences retirées").unwrap()].contains("EXG-004"));
     }
 
     #[test]

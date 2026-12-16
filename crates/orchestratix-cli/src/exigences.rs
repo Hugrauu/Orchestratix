@@ -3,7 +3,7 @@
 
 use clap::{Subcommand, ValueEnum};
 use orchestratix_core::{
-    Conformity, Moscow, Requirement, RequirementId, RequirementStatus, VerificationId,
+    Conformity, Moscow, Requirement, RequirementId, RequirementStatus, Scenario, VerificationId,
     VerificationMethod,
 };
 use orchestratix_forgejo::RepoRef;
@@ -20,9 +20,14 @@ pub enum RequirementCommand {
         /// Dépôt du projet (proprietaire/nom).
         #[arg(long, env = "ORCHESTRATIX_DEPOT")]
         depot: String,
-        /// Critère mesurable qui dit si l'exigence est respectée.
-        #[arg(short, long, default_value = "")]
-        critere: String,
+        /// Capacité (partie du logiciel : balle, score, menu…) qui range
+        /// l'exigence dans openspec/specs/.
+        #[arg(long, default_value = "")]
+        capacite: String,
+        /// Scénario « nom : QUAND … ALORS … » qui dit comment vérifier
+        /// l'exigence (option à répéter pour plusieurs scénarios).
+        #[arg(short, long = "scenario")]
+        scenarios: Vec<Scenario>,
         /// Priorité MoSCoW.
         #[arg(short, long, value_enum, default_value_t = Importance::Indispensable)]
         priorite: Importance,
@@ -51,9 +56,13 @@ pub enum RequirementCommand {
         /// Nouvel énoncé.
         #[arg(short, long)]
         enonce: Option<String>,
-        /// Nouveau critère mesurable.
-        #[arg(short, long)]
-        critere: Option<String>,
+        /// Nouvelle capacité.
+        #[arg(long)]
+        capacite: Option<String>,
+        /// Nouveaux scénarios « nom : QUAND … ALORS … » : ils remplacent tous
+        /// les anciens (option à répéter).
+        #[arg(short, long = "scenario")]
+        scenarios: Vec<Scenario>,
         /// Nouvelle priorité.
         #[arg(short, long, value_enum)]
         priorite: Option<Importance>,
@@ -195,7 +204,8 @@ pub fn requirement(store: &mut Store, cmd: RequirementCommand) -> Result {
         RequirementCommand::Ajouter {
             enonce,
             depot,
-            critere,
+            capacite,
+            scenarios,
             priorite,
             version,
             origine,
@@ -204,21 +214,28 @@ pub fn requirement(store: &mut Store, cmd: RequirementCommand) -> Result {
             let r = store.create_requirement(NewRequirement {
                 repository: depot,
                 statement: enonce,
-                criterion: critere,
+                capability: capacite,
+                scenarios,
                 priority: priorite.into(),
                 version,
                 origin: origine,
             })?;
-            println!("Exigence {} ajoutée (brouillon) : {}", r.id, r.statement);
-            if r.criterion.is_empty() {
-                println!("Attention : sans critère mesurable, elle ne sera pas jugée SMART.");
+            println!(
+                "Exigence {} ajoutée (brouillon, capacité {}) : {}",
+                r.id, r.capability, r.statement
+            );
+            if r.scenarios.is_empty() {
+                println!(
+                    "Attention : sans scénario QUAND/ALORS, elle ne sera pas jugée SMART \
+(--scenario \"nom : QUAND … ALORS …\")."
+                );
             }
         }
         RequirementCommand::Liste { depot } => {
             let reqs = store.requirements(depot.as_deref())?;
             if reqs.is_empty() {
                 println!(
-                    "Aucune exigence. Exemple : orchestratix exigence ajouter \"Le jeu doit afficher le score\" --critere \"visible en permanence\" --depot hugo/casse-briques"
+                    "Aucune exigence. Exemple : orchestratix exigence ajouter \"Le jeu doit afficher le score\" --capacite score --scenario \"Score visible : QUAND une brique est cassée ALORS le score augmente de 10 en haut de l'écran\" --depot hugo/casse-briques"
                 );
             }
             for r in &reqs {
@@ -228,14 +245,15 @@ pub fn requirement(store: &mut Store, cmd: RequirementCommand) -> Result {
         RequirementCommand::Voir { exigence } => {
             let r = store.requirement(exigence)?;
             println!("{} : {}", r.id, r.statement);
-            println!(
-                "Critère : {}",
-                if r.criterion.is_empty() {
-                    "—"
-                } else {
-                    &r.criterion
+            println!("Capacité : {}", r.capability);
+            if r.scenarios.is_empty() {
+                println!("Scénarios : —");
+            } else {
+                println!("Scénarios :");
+                for sc in &r.scenarios {
+                    println!("  {sc}");
                 }
-            );
+            }
             println!(
                 "Priorité : {}   Version : {}   État : {}",
                 r.priority,
@@ -285,7 +303,8 @@ pub fn requirement(store: &mut Store, cmd: RequirementCommand) -> Result {
         RequirementCommand::Modifier {
             exigence,
             enonce,
-            critere,
+            capacite,
+            scenarios,
             priorite,
             version,
         } => {
@@ -293,8 +312,11 @@ pub fn requirement(store: &mut Store, cmd: RequirementCommand) -> Result {
             if let Some(e) = enonce {
                 r.statement = e;
             }
-            if let Some(c) = critere {
-                r.criterion = c;
+            if let Some(c) = capacite {
+                r.capability = c;
+            }
+            if !scenarios.is_empty() {
+                r.scenarios = scenarios;
             }
             if let Some(p) = priorite {
                 r.priority = p.into();

@@ -195,8 +195,13 @@ pub struct Requirement {
     pub repository: String,
     /// Énoncé, de la forme « Le jeu doit… ».
     pub statement: String,
-    /// Critère mesurable qui permet de dire si l'exigence est respectée.
-    pub criterion: String,
+    /// Capacité (domaine fonctionnel) qui range l'exigence dans
+    /// `openspec/specs/<capacité>/spec.md`, en minuscules et tirets
+    /// (`balle`, `score`…).
+    pub capability: String,
+    /// Scénarios QUAND/ALORS qui disent comment vérifier l'exigence (au
+    /// moins un pour une exigence bien écrite).
+    pub scenarios: Vec<Scenario>,
     /// Priorité MoSCoW.
     pub priority: Moscow,
     /// Version du logiciel qui doit la satisfaire (par exemple `v0.1`).
@@ -207,6 +212,136 @@ pub struct Requirement {
     pub status: RequirementStatus,
     /// Dernier motif de refus du responsable qualité, ou remarque de validation.
     pub review_note: Option<String>,
+}
+
+impl Requirement {
+    /// Scénarios sur une ligne, pour les prompts et les listes :
+    /// `« Rebond » QUAND … ALORS … ; « Mur » QUAND … ALORS …`.
+    pub fn scenarios_text(&self) -> String {
+        if self.scenarios.is_empty() {
+            return "aucun scénario".into();
+        }
+        self.scenarios
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ; ")
+    }
+}
+
+/// Scénario d'une exigence, au format OpenSpec : une situation (QUAND) et
+/// le résultat observable attendu (ALORS).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Scenario {
+    /// Nom court du scénario.
+    pub name: String,
+    /// Situation ou action de départ.
+    pub when: String,
+    /// Résultat observable, mesurable.
+    pub then: String,
+}
+
+impl fmt::Display for Scenario {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "« {} » QUAND {} ALORS {}",
+            self.name, self.when, self.then
+        )
+    }
+}
+
+impl FromStr for Scenario {
+    type Err = String;
+
+    /// Accepte `nom : QUAND … ALORS …` (le nom est facultatif).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        let (Some(w), Some(t)) = (find_word(s, "QUAND"), find_word(s, "ALORS")) else {
+            return Err(format!(
+                "scénario « {s} » : attendu « nom : QUAND … ALORS … »"
+            ));
+        };
+        if t < w {
+            return Err(format!("scénario « {s} » : QUAND doit précéder ALORS"));
+        }
+        let name = s[..w].trim().trim_end_matches(':').trim();
+        let when = s[w + "QUAND".len()..t].trim();
+        let then = s[t + "ALORS".len()..].trim();
+        if when.is_empty() || then.is_empty() {
+            return Err(format!(
+                "scénario « {s} » : QUAND et ALORS doivent être remplis"
+            ));
+        }
+        Ok(Scenario {
+            name: if name.is_empty() {
+                when.to_string()
+            } else {
+                name.to_string()
+            },
+            when: when.to_string(),
+            then: then.to_string(),
+        })
+    }
+}
+
+/// Position du premier mot `word` (ASCII, casse ignorée) dans `s`.
+fn find_word(s: &str, word: &str) -> Option<usize> {
+    s.char_indices().map(|(i, _)| i).find(|&i| {
+        s.get(i..i + word.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+            && !s[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+            && !s[i + word.len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// Capacité par défaut d'une exigence qui n'en donne pas.
+pub const DEFAULT_CAPABILITY: &str = "general";
+
+/// Nom de capacité utilisable comme dossier : minuscules ASCII, chiffres et
+/// tirets, 40 caractères au plus (`Balle & raquette` → `balle-raquette`).
+pub fn capability_slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().to_lowercase().chars() {
+        let c = match c {
+            'à' | 'â' | 'ä' | 'á' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' | 'í' => 'i',
+            'ô' | 'ö' | 'ó' => 'o',
+            'ù' | 'û' | 'ü' | 'ú' => 'u',
+            'ç' => 'c',
+            'ÿ' => 'y',
+            'œ' => {
+                out.push_str("oe");
+                continue;
+            }
+            'æ' => {
+                out.push_str("ae");
+                continue;
+            }
+            c if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        };
+        if c == '-' && (out.is_empty() || out.ends_with('-')) {
+            continue;
+        }
+        out.push(c);
+    }
+    let mut out: String = out.chars().take(40).collect();
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        DEFAULT_CAPABILITY.into()
+    } else {
+        out
+    }
 }
 
 /// Méthode de vérification d'une exigence.
@@ -409,7 +544,12 @@ mod tests {
             id: RequirementId(id),
             repository: "hugo/casse-briques".into(),
             statement: format!("Le jeu doit faire la chose {id}"),
-            criterion: "mesurable".into(),
+            capability: "jeu".into(),
+            scenarios: vec![Scenario {
+                name: "Mesure".into(),
+                when: "on lance le jeu".into(),
+                then: "c'est mesurable".into(),
+            }],
             priority: Moscow::Must,
             version: Some("v0.1".into()),
             origin: String::new(),
@@ -519,5 +659,33 @@ mod tests {
                 (VerificationId(2), Demonstration, None)
             ]
         );
+    }
+
+    #[test]
+    fn scenarios_parse_and_display() {
+        let s: Scenario = "Rebond : quand la balle touche la raquette alors elle remonte"
+            .parse()
+            .unwrap();
+        assert_eq!(s.name, "Rebond");
+        assert_eq!(s.when, "la balle touche la raquette");
+        assert_eq!(s.then, "elle remonte");
+        assert_eq!(
+            s.to_string(),
+            "« Rebond » QUAND la balle touche la raquette ALORS elle remonte"
+        );
+        let unnamed: Scenario = "QUAND on perd ALORS une vie en moins".parse().unwrap();
+        assert_eq!(unnamed.name, "on perd");
+        assert!("la balle remonte".parse::<Scenario>().is_err());
+        assert!("ALORS x QUAND y".parse::<Scenario>().is_err());
+        assert!("QUAND ALORS x".parse::<Scenario>().is_err());
+    }
+
+    #[test]
+    fn capability_names() {
+        assert_eq!(capability_slug("Balle & raquette"), "balle-raquette");
+        assert_eq!(capability_slug("  Écran de fin  "), "ecran-de-fin");
+        assert_eq!(capability_slug("cœur"), "coeur");
+        assert_eq!(capability_slug("!!!"), DEFAULT_CAPABILITY);
+        assert_eq!(capability_slug(&"a".repeat(60)).len(), 40);
     }
 }

@@ -7,7 +7,8 @@
 //!    [`crate::sync`]) ; le chef d'orchestre y répond en commentaire. L'équipe continue
 //!    les autres tickets en attendant.
 //! 2. **Exigences** : quand les réponses suffisent, il écrit les exigences du
-//!    cahier des charges (énoncé, critère mesurable, priorité, version).
+//!    cahier des charges (énoncé, capacité, scénarios QUAND/ALORS, priorité,
+//!    version), publiées au format OpenSpec (voir [`crate::documents`]).
 //! 3. **Contrôle de forme**, sans modèle : une exigence incomplète ou vague
 //!    est renvoyée au chef de projet, qui la réécrit avec le motif.
 //! 4. **Référence** : le chef d'orchestre valide les exigences (`exigence valider`).
@@ -20,8 +21,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 use orchestratix_core::{
-    ChatMessage, Engine, Moscow, Requirement, RequirementId, RequirementStatus, Role, Ticket,
-    TicketId, TicketStatus,
+    ChatMessage, Engine, Moscow, Requirement, RequirementId, RequirementStatus, Role, Scenario,
+    Ticket, TicketId, TicketStatus, capability_slug,
 };
 use orchestratix_forgejo::{ForgejoClient, ForgejoError, RepoRef};
 use orchestratix_scheduler::GpuQueue;
@@ -284,11 +285,12 @@ fn requirement_lines(reqs: &[Requirement]) -> String {
     reqs.iter()
         .map(|r| {
             format!(
-                "- {} [{}] {} (critère : {})\n",
+                "- {} [{}, {}] {} (scénarios : {})\n",
                 r.id,
                 r.version.as_deref().unwrap_or("?"),
+                r.capability,
                 r.statement,
-                r.criterion
+                r.scenarios_text()
             )
         })
         .collect()
@@ -469,7 +471,8 @@ devient une exigence dont le critère dit que le chef d'orchestre le constate en
         let created = store.create_requirement(NewRequirement {
             repository: repository.clone(),
             statement: r.statement,
-            criterion: r.criterion,
+            capability: r.capability,
+            scenarios: r.scenarios,
             priority: r.priority,
             version: Some(r.version),
             origin: origin.clone(),
@@ -560,18 +563,26 @@ pub fn formal_check(r: &Requirement) -> Result<(), String> {
     if !statement.to_lowercase().contains("doit") {
         return Err("l'énoncé doit être de la forme « Le jeu doit… »".into());
     }
-    let criterion = r.criterion.trim();
-    if criterion.is_empty() {
-        return Err("aucun critère mesurable".into());
+    if r.scenarios.is_empty() {
+        return Err("aucun scénario QUAND/ALORS".into());
     }
-    let low = criterion.to_lowercase();
-    if let Some(w) = VAGUE_WORDS.iter().find(|w| {
-        low.split(|c: char| !c.is_alphanumeric())
-            .any(|word| word == **w)
-    }) {
-        return Err(format!(
-            "critère vague (« {w} ») : donner une valeur ou un comportement observable"
-        ));
+    for (i, s) in r.scenarios.iter().enumerate() {
+        let n = i + 1;
+        if s.when.trim().is_empty() || s.then.trim().is_empty() {
+            return Err(format!(
+                "scénario {n} : QUAND et ALORS doivent être remplis"
+            ));
+        }
+        let low = s.then.to_lowercase();
+        if let Some(w) = VAGUE_WORDS.iter().find(|w| {
+            low.split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == **w)
+        }) {
+            return Err(format!(
+                "scénario {n} : résultat vague (« {w} ») : donner une valeur ou un \
+comportement observable"
+            ));
+        }
     }
     match r.version.as_deref() {
         Some(v) if is_version(v) => Ok(()),
@@ -655,13 +666,14 @@ async fn rewrite<E: Engine>(
             .collect();
         let prompt = format!(
             "# Objectif {}\n\n{}\n\n# Réponses du chef d'orchestre\n\n{}\n# Exigence à réécrire : {}\n\n\
-Énoncé : {}\nCritère : {}\nPriorité : {}\nVersion : {}\n\nMotif du refus : {}\n",
+Énoncé : {}\nCapacité : {}\nScénarios : {}\nPriorité : {}\nVersion : {}\n\nMotif du refus : {}\n",
             goal.reference(),
             goal.description,
             transcript(&questions),
             req.id,
             req.statement,
-            req.criterion,
+            req.capability,
+            req.scenarios_text(),
             req.priority.code(),
             req.version.as_deref().unwrap_or("?"),
             req.review_note.as_deref().unwrap_or("non précisé"),
@@ -680,7 +692,8 @@ async fn rewrite<E: Engine>(
         .await?;
         let new = answer.value;
         req.statement = new.statement;
-        req.criterion = new.criterion;
+        req.capability = new.capability;
+        req.scenarios = new.scenarios;
         req.priority = new.priority;
         req.version = Some(new.version);
         store.rewrite_requirement(&mut req)?;
@@ -737,7 +750,14 @@ async fn plan_versions<E: Engine>(
             description: g.description,
             acceptance_criteria: covered
                 .iter()
-                .map(|r| format!("{} : {} (critère : {})", r.id, r.statement, r.criterion))
+                .map(|r| {
+                    format!(
+                        "{} : {} (scénarios : {})",
+                        r.id,
+                        r.statement,
+                        r.scenarios_text()
+                    )
+                })
                 .collect(),
             priority: goal.priority,
             repository: goal.repository.clone(),
@@ -804,13 +824,16 @@ fn baseline_comment(store: &Store, goal: &Ticket) -> Result<String, StoreError> 
         .filter(|r| r.status == RequirementStatus::Reviewed)
     {
         s.push_str(&format!(
-            "- **{}** [{}, {}] {} — critère : {}\n",
+            "- **{}** [{}, {}, {}] {}\n",
             r.id,
             r.version.as_deref().unwrap_or("?"),
+            r.capability,
             r.priority,
             r.statement,
-            r.criterion
         ));
+        for sc in &r.scenarios {
+            s.push_str(&format!("  - {sc}\n"));
+        }
     }
     s.push_str(&format!(
         "\nPour valider : `orchestratix exigence valider --depot {}`. Pour demander une \
@@ -940,11 +963,23 @@ const REQUIREMENTS_SCHEMA: &str = r#"{
         "type": "object",
         "properties": {
           "statement": {"type": "string"},
-          "criterion": {"type": "string"},
+          "capability": {"type": "string"},
+          "scenarios": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {"type": "string"},
+                "when": {"type": "string"},
+                "then": {"type": "string"}
+              },
+              "required": ["name", "when", "then"]
+            }
+          },
           "priority": {"type": "string", "enum": ["must", "should", "could", "wont"]},
           "version": {"type": "string"}
         },
-        "required": ["statement", "criterion", "priority", "version"]
+        "required": ["statement", "capability", "scenarios", "priority", "version"]
       }
     }
   },
@@ -954,9 +989,13 @@ const REQUIREMENTS_SCHEMA: &str = r#"{
 const REQUIREMENT_RULES: &str = "\
 - statement : une seule exigence, de la forme « Le jeu doit… » (ou « Le logiciel doit… »), \
 un seul comportement observable par exigence.
-- criterion : comment on vérifie qu'elle est respectée, avec une valeur chiffrée ou un \
-comportement observable précis (« la balle repart avec le même angle », « 3 vies au départ », \
-« 60 images par seconde »). Jamais de mot vague : rapide, facile, intuitif, fluide, joli, etc.
+- capability : la partie du logiciel concernée, en un ou deux mots en minuscules (« balle », \
+« score », « menu »). Garde le même nom pour les exigences d'une même partie.
+- scenarios : 1 à 3 scénarios qui disent comment vérifier l'exigence. name : nom court ; when : \
+la situation ou l'action de départ (« la balle touche la raquette ») ; then : le résultat \
+observable, avec une valeur chiffrée ou un comportement précis (« la balle repart vers le haut \
+avec le même angle », « 3 vies au départ », « 60 images par seconde »). Chaque scénario doit \
+pouvoir devenir un test. Jamais de mot vague : rapide, facile, intuitif, fluide, joli, etc.
 - priority : must (indispensable), should (importante), could (souhaitable), wont (pas dans \
 cette version).
 - version : v0.1 pour le minimum qui fonctionne, puis v0.2, v0.3… pour les ajouts.
@@ -970,8 +1009,8 @@ fn requirements_system_prompt(max: usize) -> String {
 réponses, tu écris les exigences du cahier des charges.
 
 Réponds uniquement avec un objet JSON de la forme \
-{{\"requirements\": [{{\"statement\": \"…\", \"criterion\": \"…\", \"priority\": \"must\", \
-\"version\": \"v0.1\"}}]}}.
+{{\"requirements\": [{{\"statement\": \"…\", \"capability\": \"balle\", \"scenarios\": \
+[{{\"name\": \"…\", \"when\": \"…\", \"then\": \"…\"}}], \"priority\": \"must\", \"version\": \"v0.1\"}}]}}.
 
 - 1 à {max} exigences, sans recopier celles déjà au cahier des charges.
 {REQUIREMENT_RULES}"
@@ -984,8 +1023,8 @@ fn rewrite_system_prompt() -> String {
 été refusée ; tu la réécris en corrigeant le motif du refus, sans changer son sens.
 
 Réponds uniquement avec un objet JSON de la forme \
-{{\"requirements\": [{{\"statement\": \"…\", \"criterion\": \"…\", \"priority\": \"must\", \
-\"version\": \"v0.1\"}}]}} contenant exactement une exigence.
+{{\"requirements\": [{{\"statement\": \"…\", \"capability\": \"balle\", \"scenarios\": \
+[{{\"name\": \"…\", \"when\": \"…\", \"then\": \"…\"}}], \"priority\": \"must\", \"version\": \"v0.1\"}}]}} contenant exactement une exigence.
 {REQUIREMENT_RULES}"
     )
 }
@@ -994,10 +1033,14 @@ Réponds uniquement avec un objet JSON de la forme \
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Proposed {
     statement: String,
-    criterion: String,
+    capability: String,
+    scenarios: Vec<Scenario>,
     priority: Moscow,
     version: String,
 }
+
+/// Scénarios au plus par exigence.
+const MAX_SCENARIOS: usize = 3;
 
 fn parse_requirements(
     raw: &str,
@@ -1011,9 +1054,21 @@ fn parse_requirements(
     #[derive(Deserialize)]
     struct Item {
         statement: String,
-        criterion: String,
+        #[serde(default)]
+        capability: String,
+        #[serde(default)]
+        scenarios: Vec<RawScenario>,
         priority: String,
         version: String,
+    }
+    #[derive(Deserialize)]
+    struct RawScenario {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        when: String,
+        #[serde(default)]
+        then: String,
     }
     let r: Raw = serde_json::from_str(raw.trim()).map_err(|e| format!("JSON illisible ({e})"))?;
     if r.requirements.is_empty() || r.requirements.len() > max {
@@ -1028,9 +1083,30 @@ fn parse_requirements(
         let n = i + 1;
         let priority = Moscow::from_code(item.priority.trim())
             .ok_or_else(|| format!("exigence {n} : priorité « {} » inconnue", item.priority))?;
+        if item.scenarios.len() > MAX_SCENARIOS {
+            return Err(format!(
+                "exigence {n} : {} scénarios, {MAX_SCENARIOS} au plus",
+                item.scenarios.len()
+            ));
+        }
         let p = Proposed {
             statement: item.statement.trim().to_string(),
-            criterion: item.criterion.trim().to_string(),
+            capability: capability_slug(&item.capability),
+            scenarios: item
+                .scenarios
+                .into_iter()
+                .map(|s| {
+                    let when = s.when.trim().to_string();
+                    Scenario {
+                        name: match s.name.trim() {
+                            "" => when.clone(),
+                            name => name.to_string(),
+                        },
+                        when,
+                        then: s.then.trim().to_string(),
+                    }
+                })
+                .collect(),
             priority,
             version: item.version.trim().to_string(),
         };
@@ -1038,7 +1114,8 @@ fn parse_requirements(
             id: RequirementId(1),
             repository: String::new(),
             statement: p.statement.clone(),
-            criterion: p.criterion.clone(),
+            capability: p.capability.clone(),
+            scenarios: p.scenarios.clone(),
             priority,
             version: Some(p.version.clone()),
             origin: String::new(),
@@ -1268,8 +1345,14 @@ mod tests {
         server
     }
 
-    fn req(statement: &str, criterion: &str, version: &str) -> serde_json::Value {
-        json!({"statement": statement, "criterion": criterion, "priority": "must", "version": version})
+    fn req(statement: &str, then: &str, version: &str) -> serde_json::Value {
+        json!({
+            "statement": statement,
+            "capability": "Jeu",
+            "scenarios": [{"name": "Cas nominal", "when": "on lance le jeu", "then": then}],
+            "priority": "must",
+            "version": version
+        })
     }
 
     #[tokio::test]
@@ -1604,7 +1687,12 @@ mod tests {
             id: RequirementId(1),
             repository: String::new(),
             statement: "Le jeu doit afficher le score".into(),
-            criterion: "visible en haut de l'écran".into(),
+            capability: "score".into(),
+            scenarios: vec![Scenario {
+                name: "Score visible".into(),
+                when: "une brique est cassée".into(),
+                then: "visible en haut de l'écran".into(),
+            }],
             priority: Moscow::Must,
             version: Some("v0.1".into()),
             origin: String::new(),
@@ -1616,9 +1704,18 @@ mod tests {
         assert!(formal_check(&r).is_err());
         r.version = Some("v1.12".into());
         assert!(formal_check(&r).is_ok());
-        r.criterion = "affichage rapide".into();
+        r.scenarios[0].then = "affichage rapide".into();
         assert!(formal_check(&r).unwrap_err().contains("rapide"));
-        r.criterion = "en moins de 2 s".into();
+        r.scenarios[0].then = "en moins de 2 s".into();
+        r.scenarios[0].when = " ".into();
+        assert!(formal_check(&r).unwrap_err().contains("QUAND"));
+        r.scenarios.clear();
+        assert!(formal_check(&r).unwrap_err().contains("aucun scénario"));
+        r.scenarios.push(Scenario {
+            name: "n".into(),
+            when: "w".into(),
+            then: "t".into(),
+        });
         r.statement = "Afficher le score en haut".into();
         assert!(formal_check(&r).is_err());
     }

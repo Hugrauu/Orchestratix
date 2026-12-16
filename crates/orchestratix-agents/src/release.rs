@@ -4,18 +4,20 @@
 //! du responsable qualité ne trouve plus rien à redire. Le chef d'orchestre y joue les
 //! démonstrations (`verification resultat TST-… ok`), puis valide la recette
 //! en demandant la livraison : le journal des versions est mis à jour dans
-//! `docs/`, et la forge reçoit l'étiquette git et la release.
+//! `docs/`, le changement OpenSpec de la version est archivé (ses deltas
+//! rejoignent `openspec/specs/`), et la forge reçoit l'étiquette git et la
+//! release.
 
 use std::collections::BTreeSet;
 
 use orchestratix_core::{
-    Moscow, Requirement, RequirementId, RequirementStatus, Ticket, TicketStatus, Verification,
+    Moscow, Requirement, RequirementId, RequirementStatus, TicketStatus, Verification,
     VerificationId, VerificationMethod,
 };
 use orchestratix_forgejo::{Commit, FileChange, ForgejoClient, ForgejoError, RepoRef};
 use orchestratix_store::{Release, Store, StoreError};
 
-use crate::documents::{PublishError, publish};
+use crate::documents::{PublishError, archive, globals_of, publish};
 use crate::quality::{Audit, audit};
 
 /// Journal des versions, sur la branche principale.
@@ -183,21 +185,6 @@ pub fn ready_versions(store: &Store, repository: &str) -> Result<Vec<Acceptance>
     Ok(out)
 }
 
-/// Tickets globaux d'une version (« [v0.1] … »).
-fn globals_of(store: &Store, repository: &str, version: &str) -> Result<Vec<Ticket>, StoreError> {
-    let prefix = format!("[{version}]");
-    Ok(store
-        .tickets()?
-        .into_iter()
-        .filter(|t| {
-            t.goal
-                && t.repository.as_deref() == Some(repository)
-                && t.title.starts_with(&prefix)
-                && t.status() != TicketStatus::Abandoned
-        })
-        .collect())
-}
-
 /// Notes de version (section du journal et texte de la release).
 pub fn notes(
     store: &Store,
@@ -209,7 +196,7 @@ pub fn notes(
     let ids: Vec<RequirementId> = reqs.iter().map(|r| r.id).collect();
     let mut out = format!("## {version} – {date}\n\n### Exigences livrées\n\n");
     for r in &reqs {
-        out.push_str(&format!("- {} {} ({})\n", r.id, r.statement, r.criterion));
+        out.push_str(&format!("- {} {}\n", r.id, r.statement));
     }
     let tickets = store.tickets()?;
     let globals = globals_of(store, repository, version)?;
@@ -335,41 +322,41 @@ pub async fn release(
         .await?
         .into_iter()
         .find(|f| f.path == CHANGELOG_PATH);
-    let change = match existing {
-        None => Some(FileChange::Create {
+    let mut changes = archive(forge, store, &repo, &branch, version, &date).await?;
+    match existing {
+        None => changes.push(FileChange::Create {
             path: CHANGELOG_PATH.into(),
             content: journal,
         }),
         Some(f) => {
-            if forge.read_file(&repo, CHANGELOG_PATH, &branch).await? == journal {
-                None
-            } else {
-                Some(FileChange::Update {
+            if forge.read_file(&repo, CHANGELOG_PATH, &branch).await? != journal {
+                changes.push(FileChange::Update {
                     path: CHANGELOG_PATH.into(),
                     content: journal,
                     sha: f.sha,
-                })
+                });
             }
         }
-    };
-    let commit = match change {
-        Some(change) => {
-            forge
-                .commit(
-                    &repo,
-                    &Commit {
-                        branch: branch.clone(),
-                        new_branch: None,
-                        message: format!("Version {version} : journal des versions"),
-                        changes: vec![change],
-                    },
-                )
-                .await?
-        }
-        None => forge
+    }
+    let commit = if changes.is_empty() {
+        forge
             .branch_head(&repo, &branch)
             .await?
-            .unwrap_or_else(|| branch.clone()),
+            .unwrap_or_else(|| branch.clone())
+    } else {
+        forge
+            .commit(
+                &repo,
+                &Commit {
+                    branch: branch.clone(),
+                    new_branch: None,
+                    message: format!(
+                        "Version {version} : journal des versions et archivage OpenSpec"
+                    ),
+                    changes,
+                },
+            )
+            .await?
     };
     let body = notes(store, repository, version, &date)?;
     let url = forge
@@ -406,7 +393,11 @@ mod tests {
                 .create_requirement(NewRequirement {
                     repository: "hugo/cb".into(),
                     statement: s.into(),
-                    criterion: "visible".into(),
+                    scenarios: vec![orchestratix_core::Scenario {
+                        name: "Visible".into(),
+                        when: "on lance le jeu".into(),
+                        then: "visible".into(),
+                    }],
                     version: Some(v.into()),
                     ..Default::default()
                 })
@@ -576,5 +567,35 @@ mod tests {
         ));
         let journal = changelog(&store, "hugo/cb", None).unwrap();
         assert!(journal.contains("## v0.1 – "));
+
+        // Le commit de livraison archive le changement OpenSpec de la v0.1.
+        let posts: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path() == "/api/v1/repos/hugo/cb/contents")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        let paths = |i: usize| -> Vec<String> {
+            posts[i]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert!(paths(0).contains(&"openspec/changes/v0.1/proposal.md".to_string()));
+        let last = paths(1);
+        let date = store.today().unwrap();
+        assert!(
+            last.contains(&format!("openspec/changes/archive/{date}-v0.1/proposal.md")),
+            "{last:?}"
+        );
+        assert!(last.contains(&format!(
+            "openspec/changes/archive/{date}-v0.1/specs/general/spec.md"
+        )));
+        assert!(last.contains(&"openspec/specs/general/spec.md".to_string()));
+        assert!(last.contains(&CHANGELOG_PATH.to_string()));
     }
 }

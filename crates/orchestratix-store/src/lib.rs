@@ -103,7 +103,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -496,6 +496,22 @@ impl Store {
                 COMMIT;",
             )?;
         }
+        if version < 22 {
+            // Exigences au format OpenSpec : une capacité et des scénarios
+            // QUAND/ALORS remplacent le critère mesurable, qui devient le
+            // premier scénario.
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE requirements ADD COLUMN capability TEXT NOT NULL DEFAULT 'general';
+                ALTER TABLE requirements ADD COLUMN scenarios TEXT NOT NULL DEFAULT '[]';
+                UPDATE requirements SET scenarios = json_array(json_object(
+                    'name', 'Critère', 'when', 'on vérifie l''exigence', 'then', criterion))
+                    WHERE trim(criterion) <> '';
+                ALTER TABLE requirements DROP COLUMN criterion;
+                PRAGMA user_version = 22;
+                COMMIT;",
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -822,6 +838,29 @@ fn parse_status(code: &str) -> Result<TicketStatus> {
 }
 
 #[cfg(test)]
+/// Remet la table des exigences comme avant le schéma 22 (critère
+/// mesurable au lieu des scénarios), pour tester les montées de schéma.
+pub(crate) fn requirements_before_openspec(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TABLE requirements;
+         CREATE TABLE requirements (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            repository  TEXT NOT NULL,
+            statement   TEXT NOT NULL,
+            criterion   TEXT NOT NULL DEFAULT '',
+            priority    TEXT NOT NULL,
+            version     TEXT,
+            origin      TEXT NOT NULL DEFAULT '',
+            status      TEXT NOT NULL,
+            review_note TEXT,
+            created_at  TEXT NOT NULL DEFAULT '',
+            updated_at  TEXT NOT NULL DEFAULT ''
+         );",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use TicketStatus::*;
@@ -1050,6 +1089,28 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_turns_criteria_into_scenarios() {
+        let store = Store::open_in_memory().unwrap();
+        crate::requirements_before_openspec(&store.conn);
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO requirements (repository, statement, criterion, priority, status)
+                    VALUES ('moi/jeu', 'Le jeu doit donner 3 vies', '3 vies au départ', 'must', 'draft'),
+                           ('moi/jeu', 'Le jeu doit avoir un titre', '', 'must', 'draft');
+                 PRAGMA user_version = 21;",
+            )
+            .unwrap();
+        let store = Store::init(store.conn).unwrap();
+        let reqs = store.requirements(Some("moi/jeu")).unwrap();
+        assert_eq!(reqs[0].capability, "general");
+        assert_eq!(reqs[0].scenarios.len(), 1);
+        assert_eq!(reqs[0].scenarios[0].then, "3 vies au départ");
+        assert_eq!(reqs[0].scenarios[0].when, "on vérifie l'exigence");
+        assert!(reqs[1].scenarios.is_empty());
+    }
+
+    #[test]
     fn upgrading_renames_the_director_to_the_conductor() {
         let mut store = Store::open_in_memory().unwrap();
         let goal = store
@@ -1071,6 +1132,7 @@ mod tests {
                 id = goal.id.0
             ))
             .unwrap();
+        crate::requirements_before_openspec(&store.conn);
         let store = Store::init(store.conn).unwrap();
         let status: String = store
             .conn
