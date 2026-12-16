@@ -332,6 +332,7 @@ mod tests {
                     goal.0
                 ))
                 .unwrap();
+            crate::requirements_before_openspec(&store.conn);
             goal
         };
         let store = Store::open(&path).unwrap();

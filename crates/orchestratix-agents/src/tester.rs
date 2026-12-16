@@ -462,14 +462,15 @@ fn tester_prompt(
         // Traçabilité : l'équipe de test retrouve les tests de chaque
         // exigence par ce commentaire.
         s.push_str(
-            "Exigences servies : au-dessus de chaque fonction de test, mets un commentaire qui \
-cite l'exigence vérifiée, par exemple « # EXG-001 ».\n",
+            "Exigences servies : écris au moins un test par scénario QUAND/ALORS (la situation \
+QUAND, puis la vérification du résultat ALORS). Au-dessus de chaque fonction de test, mets un \
+commentaire qui cite l'exigence vérifiée et le scénario, par exemple « # EXG-001 : Rebond ».\n",
         );
         for r in requirements {
-            s.push_str(&format!(
-                "- {} {} (critère : {})\n",
-                r.id, r.statement, r.criterion
-            ));
+            s.push_str(&format!("- {} {}\n", r.id, r.statement));
+            for sc in &r.scenarios {
+                s.push_str(&format!("  - {sc}\n"));
+            }
         }
         s.push('\n');
     }

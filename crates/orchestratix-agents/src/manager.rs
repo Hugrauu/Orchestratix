@@ -65,6 +65,8 @@ pub struct ManagerConfig {
     pub max_restarts: usize,
     /// Nombre maximal d'exigences écrites d'un coup.
     pub max_requirements: usize,
+    /// Questions de cadrage au plus pour un objectif ; `None` : sans limite.
+    pub max_framing_questions: Option<usize>,
     /// Compétences de l'équipe : chaque appel ajoute celles du poste qui
     /// travaille (chef de projet, responsable dev…).
     pub skills: SkillSet,
@@ -86,6 +88,7 @@ impl Default for ManagerConfig {
             max_tickets: 8,
             max_restarts: 2,
             max_requirements: 12,
+            max_framing_questions: Some(20),
             skills: SkillSet::default(),
             web: crate::web::WebAccess::default(),
         }

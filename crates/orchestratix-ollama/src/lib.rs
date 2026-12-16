@@ -348,8 +348,15 @@ impl OllamaClient {
             }
         };
         let stop = if done.done_reason.as_deref() == Some("length") {
-            tracing::warn!("{model} : réponse coupée à la longueur maximale ({parts} tokens)");
-            StopReason::Length
+            if content.trim().is_empty() && tool_calls.is_empty() && thinking_parts > 0 {
+                tracing::warn!(
+                    "{model} : coupé à la longueur maximale pendant la réflexion ({parts} tokens), aucune réponse écrite"
+                );
+                StopReason::Thinking
+            } else {
+                tracing::warn!("{model} : réponse coupée à la longueur maximale ({parts} tokens)");
+                StopReason::Length
+            }
         } else {
             StopReason::Done
         };
@@ -374,8 +381,18 @@ impl OllamaClient {
         think: bool,
     ) -> Result<ChatResponse, OllamaError> {
         // La réflexion compte dans num_predict et occupe le contexte : on
-        // lui ajoute son budget pour garder intact celui de la réponse.
-        let extra = if think { self.thinking_budget } else { 0 };
+        // lui ajoute son budget pour garder intact celui de la réponse. Un
+        // nouvel essai après une réponse coupée multiplie les deux (`room`),
+        // et la fenêtre de contexte grandit d'autant.
+        let room = request.room.max(1);
+        let thinking = if think {
+            self.thinking_budget.saturating_mul(room)
+        } else {
+            0
+        };
+        let answer = request.max_tokens.map(|n| n.saturating_mul(room));
+        let extra =
+            thinking.saturating_add(answer.zip(request.max_tokens).map_or(0, |(a, n)| a - n));
         let has_options = request.temperature.is_some()
             || request.context_tokens.is_some()
             || request.max_tokens.is_some();
@@ -391,7 +408,7 @@ impl OllamaClient {
             options: has_options.then_some(wire::Options {
                 temperature: request.temperature,
                 num_ctx: request.context_tokens.map(|n| n + extra),
-                num_predict: request.max_tokens.map(|n| n + extra),
+                num_predict: answer.map(|n| n.saturating_add(thinking)),
             }),
             format: request
                 .json_schema
@@ -870,6 +887,36 @@ mod tests {
         req.max_tokens = Some(100);
         let resp = client.chat(&req).await.unwrap();
         assert_eq!(resp.message, ChatMessage::assistant("4"));
+    }
+
+    #[tokio::test]
+    async fn more_room_after_a_thinking_overflow() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(body_partial_json(json!({
+                "think": true,
+                // Réponse 100 × 2 et réflexion 1000 × 2 ; la fenêtre grandit
+                // d'autant.
+                "options": {"num_ctx": 10196, "num_predict": 2200}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_string(ndjson(&[
+                json!({"message": {"role": "assistant", "content": "", "thinking": "Voyons…"}, "done": false}),
+                json!({"message": {"role": "assistant", "content": "", "thinking": " encore"}, "done": false}),
+                json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "length"}),
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = OllamaClient::new(server.uri()).with_thinking(1000);
+        let mut req = ChatRequest::new("qwen3.6:35b-a3b", vec![ChatMessage::user("Exigences ?")]);
+        req.context_tokens = Some(8096);
+        req.max_tokens = Some(100);
+        req.room = 2;
+        let resp = client.chat(&req).await.unwrap();
+        assert_eq!(resp.stop, StopReason::Thinking);
+        assert!(resp.message.content.is_empty());
     }
 
     #[tokio::test]

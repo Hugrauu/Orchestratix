@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use orchestratix_core::{
-    ConformityRow, Moscow, Requirement, RequirementId, RequirementStatus, TicketId, Verification,
-    VerificationId, VerificationMethod, VerificationResult, conformity_matrix,
+    ConformityRow, Moscow, Requirement, RequirementId, RequirementStatus, Scenario, TicketId,
+    Verification, VerificationId, VerificationMethod, VerificationResult, capability_slug,
+    conformity_matrix,
 };
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -18,8 +19,10 @@ pub struct NewRequirement {
     pub repository: String,
     /// Énoncé.
     pub statement: String,
-    /// Critère mesurable.
-    pub criterion: String,
+    /// Capacité (rangement dans `openspec/specs/`), normalisée à l'écriture.
+    pub capability: String,
+    /// Scénarios QUAND/ALORS.
+    pub scenarios: Vec<Scenario>,
     /// Priorité MoSCoW.
     pub priority: Moscow,
     /// Version cible.
@@ -49,6 +52,46 @@ fn method_code(m: VerificationMethod) -> String {
     m.letter().to_string()
 }
 
+fn scenarios_json(scenarios: &[Scenario]) -> String {
+    serde_json::Value::Array(
+        scenarios
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "name": s.name.trim(),
+                    "when": s.when.trim(),
+                    "then": s.then.trim(),
+                })
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
+fn parse_scenarios(text: &str) -> Result<Vec<Scenario>> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| StoreError::Corrupt(format!("scénarios illisibles ({e})")))?;
+    let field = |v: &serde_json::Value, key: &str| {
+        v.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|v| Scenario {
+                    name: field(v, "name"),
+                    when: field(v, "when"),
+                    then: field(v, "then"),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 fn read_requirement(r: &Row<'_>) -> rusqlite::Result<Result<Requirement>> {
     let id: i64 = r.get("id")?;
     let priority: String = r.get("priority")?;
@@ -56,18 +99,20 @@ fn read_requirement(r: &Row<'_>) -> rusqlite::Result<Result<Requirement>> {
     let base = (
         r.get::<_, String>("repository")?,
         r.get::<_, String>("statement")?,
-        r.get::<_, String>("criterion")?,
+        r.get::<_, String>("capability")?,
+        r.get::<_, String>("scenarios")?,
         r.get::<_, Option<String>>("version")?,
         r.get::<_, String>("origin")?,
         r.get::<_, Option<String>>("review_note")?,
     );
     Ok((|| {
-        let (repository, statement, criterion, version, origin, review_note) = base;
+        let (repository, statement, capability, scenarios, version, origin, review_note) = base;
         Ok(Requirement {
             id: RequirementId(id as u64),
             repository,
             statement,
-            criterion,
+            capability,
+            scenarios: parse_scenarios(&scenarios)?,
             priority: Moscow::from_code(&priority)
                 .ok_or_else(|| StoreError::Corrupt(format!("priorité « {priority} »")))?,
             version,
@@ -88,12 +133,14 @@ impl Store {
             ));
         }
         self.conn.execute(
-            "INSERT INTO requirements (repository, statement, criterion, priority, version, origin, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO requirements
+                (repository, statement, capability, scenarios, priority, version, origin, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 new.repository,
                 new.statement.trim(),
-                new.criterion.trim(),
+                capability_slug(&new.capability),
+                scenarios_json(&new.scenarios),
                 new.priority.code(),
                 new.version,
                 new.origin,
@@ -128,7 +175,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Réécrit une exigence (énoncé, critère, priorité, version, origine).
+    /// Réécrit une exigence (énoncé, capacité, scénarios, priorité, version,
+    /// origine).
     ///
     /// Une exigence relue ou validée repasse en « brouillon » : elle devra
     /// être relue et validée de nouveau.
@@ -143,14 +191,15 @@ impl Store {
         let status = RequirementStatus::Draft;
         self.conn.execute(
             &format!(
-                "UPDATE requirements SET statement = ?2, criterion = ?3, priority = ?4, version = ?5,
-                    origin = ?6, status = ?7, updated_at = {NOW}
+                "UPDATE requirements SET statement = ?2, capability = ?3, scenarios = ?4,
+                    priority = ?5, version = ?6, origin = ?7, status = ?8, updated_at = {NOW}
                  WHERE id = ?1"
             ),
             params![
                 requirement.id.0 as i64,
                 requirement.statement.trim(),
-                requirement.criterion.trim(),
+                capability_slug(&requirement.capability),
+                scenarios_json(&requirement.scenarios),
                 requirement.priority.code(),
                 requirement.version,
                 requirement.origin,
@@ -435,7 +484,11 @@ mod tests {
         NewRequirement {
             repository: "hugo/cb".into(),
             statement: statement.into(),
-            criterion: "mesurable".into(),
+            scenarios: vec![Scenario {
+                name: "Mesure".into(),
+                when: "on lance le jeu".into(),
+                then: "c'est mesurable".into(),
+            }],
             version: Some("v0.1".into()),
             ..Default::default()
         }
@@ -465,10 +518,14 @@ mod tests {
         assert_eq!(r.review_note.as_deref(), Some("SMART"));
 
         // Réécrire une exigence validée la remet en brouillon.
-        r.criterion = "en moins de 2 s".into();
+        assert_eq!(r.capability, "general");
+        assert_eq!(r.scenarios[0].then, "c'est mesurable");
+        r.scenarios[0].then = "en moins de 2 s".into();
+        r.capability = "Écran titre".into();
         store.rewrite_requirement(&mut r).unwrap();
         assert_eq!(r.status, Draft);
-        assert_eq!(r.criterion, "en moins de 2 s");
+        assert_eq!(r.scenarios[0].then, "en moins de 2 s");
+        assert_eq!(r.capability, "ecran-titre");
 
         store.set_requirement_status(r.id, Withdrawn, None).unwrap();
         assert!(store.rewrite_requirement(&mut r).is_err());

@@ -74,6 +74,10 @@ duree_max_minutes = 15
 # Actions au plus sur un même ticket pendant une séance, avant de le mettre
 # de côté (pour ne jamais tourner en rond).
 actions_par_ticket = 16
+# Questions de cadrage au plus du chef de projet au chef d'orchestre, pour
+# un objectif (0 : sans limite). Au-delà, il écrit les exigences avec les
+# réponses reçues et choisit lui-même des valeurs raisonnables.
+questions_cadrage = 20
 # Échecs de suite avant d'arrêter l'équipe (panne d'Ollama ou de Forgejo
 # plus probable qu'un ticket difficile).
 echecs_de_suite = 3

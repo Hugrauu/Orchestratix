@@ -87,6 +87,11 @@ pub async fn split_global<E: Engine>(
                     store.references(&tickets)
                 ),
             )?;
+            // tasks.md de la version suit le découpage ; un échec (branche
+            // protégée…) n'arrête pas l'équipe.
+            if let Err(e) = crate::documents::publish(forge, store, &repo.to_string()).await {
+                warn!(global = id.0, error = %e, "documents non publiés");
+            }
             Ok(GoalPlan {
                 goal: id,
                 summary,
@@ -150,8 +155,10 @@ async fn split<E: Engine>(
     prompt.push_str("# Exigences à servir\n\n");
     for r in &reqs {
         prompt.push_str(&format!(
-            "- {} {} (critère : {})\n",
-            r.id, r.statement, r.criterion
+            "- {} {} (scénarios : {})\n",
+            r.id,
+            r.statement,
+            r.scenarios_text()
         ));
     }
     if let Some(a) = &architecture {
@@ -336,7 +343,11 @@ mod tests {
                 .create_requirement(NewRequirement {
                     repository: "hugo/cb".into(),
                     statement: s.into(),
-                    criterion: c.into(),
+                    scenarios: vec![orchestratix_core::Scenario {
+                        name: "Cas nominal".into(),
+                        when: "on joue".into(),
+                        then: c.into(),
+                    }],
                     version: Some("v0.1".into()),
                     ..Default::default()
                 })
