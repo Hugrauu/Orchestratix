@@ -226,7 +226,8 @@ valable)\n\n{}\n",
     Ok(prompt)
 }
 
-fn capitalize(text: &str) -> String {
+/// Met la première lettre en majuscule.
+pub(crate) fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(c) => c.to_uppercase().chain(chars).collect(),

@@ -139,7 +139,7 @@ Les exigences sont écrites dans le dépôt du projet au format OpenSpec, sans a
 
 N'importe quel agent peut aussi vous poser des questions pendant le travail, sans limite : le ticket attend votre réponse pendant que l'équipe continue le reste.
 
-Chaque question devient un ticket Forgejo du projet, avec l'étiquette `question`, qui vous est assigné. Vous y répondez en commentaire : la réponse est transmise à l'agent à la synchronisation suivante, puis le ticket est fermé. Tout reste donc tracé dans Forgejo. Fermer une question sans répondre laisse l'agent faire au mieux. En dev et en test, une question signale une spécification à améliorer : votre réponse est ajoutée au ticket et comptée dans les métriques.
+Chaque question devient un ticket Forgejo du projet, avec l'étiquette `question`, qui vous est assigné. Son titre commence par le poste de l'agent qui demande (par exemple « [Développeur] Quelle vitesse pour la balle ? ») et il donne les liens directs vers les fichiers concernés : modifications de la PR du ticket (ou sa branche), dossiers de game design et d'architecture de l'objectif, exigences. Vous y répondez en commentaire : la réponse est transmise à l'agent à la synchronisation suivante, puis le ticket est fermé. Tout reste donc tracé dans Forgejo. Fermer une question sans répondre laisse l'agent faire au mieux. En dev et en test, une question signale une spécification à améliorer : votre réponse est ajoutée au ticket et comptée dans les métriques.
 
 Tout est visible aussi dans Forgejo : chaque agent y a son compte, les tickets y sont recopiés avec leur état, et vous pouvez y écrire vos propres tickets.
 

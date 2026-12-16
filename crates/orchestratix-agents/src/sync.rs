@@ -18,7 +18,8 @@
 //!   tâche par son ticket « [Tests] … », la rédaction des tests par le
 //!   testeur, qui se ferme quand les tests sont écrits (TDD) ;
 //! - chaque question d'un agent devient un ticket Forgejo à l'étiquette
-//!   `question`, assigné au chef d'orchestre (le propriétaire du dépôt) : sa réponse en
+//!   `question`, assigné au chef d'orchestre (le propriétaire du dépôt), titré par le
+//!   poste de l'agent et avec les liens des fichiers concernés : sa réponse en
 //!   commentaire est transmise à l'agent, puis le ticket est fermé. Fermer
 //!   la question sans répondre laisse l'agent faire au mieux : rien ne
 //!   bloque l'équipe ;
@@ -656,6 +657,9 @@ async fn sync_questions(
         .filter(|(name, _)| name == QUESTION_LABEL)
         .map(|(_, id)| *id)
         .collect();
+    // Adresse web du dépôt, lue une fois et seulement s'il y a une question à
+    // publier : sans elle, les liens restent relatifs au site Forgejo.
+    let mut site: Option<(String, String)> = None;
     for q in store.questions(None)? {
         if q.answer.is_some() {
             continue;
@@ -665,7 +669,22 @@ async fn sync_questions(
             continue;
         }
         let Some(number) = q.issue else {
-            let (title, body) = question_issue(&q, &ticket);
+            if site.is_none() {
+                site = Some(match forge.repository(repo).await {
+                    Ok(info) if !info.html_url.is_empty() => (
+                        info.html_url.trim_end_matches('/').to_string(),
+                        info.default_branch,
+                    ),
+                    Ok(info) => (format!("/{}", info.full_name), info.default_branch),
+                    Err(e) => {
+                        warn!(error = %e, "liens des fichiers de la question impossibles");
+                        (format!("/{repository}"), "main".to_string())
+                    }
+                });
+            }
+            let (web, branch) = site.as_ref().expect("adresse lue juste avant");
+            let links = question_links(store, &ticket, web, branch)?;
+            let (title, body) = question_issue(&q, &ticket, &links);
             let n = forge.create_issue(repo, &title, &body, &label).await?;
             // Le chef d'orchestre est le propriétaire du dépôt : la question lui revient.
             if let Err(e) = forge.set_assignees(repo, n, &[repo.owner.as_str()]).await {
@@ -725,10 +744,60 @@ async fn sync_questions(
     Ok(())
 }
 
-/// Titre et texte du ticket Forgejo d'une question.
-fn question_issue(q: &orchestratix_store::Question, ticket: &Ticket) -> (String, String) {
+/// Liens Markdown vers les fichiers concernés par une question : les
+/// modifications de la PR du ticket (ou sa branche de travail), les dossiers
+/// de game design et d'architecture de son objectif, et les exigences.
+/// `web` est l'adresse web du dépôt, `default_branch` sa branche principale.
+fn question_links(
+    store: &Store,
+    ticket: &Ticket,
+    web: &str,
+    default_branch: &str,
+) -> Result<String, StoreError> {
+    let mut out = String::new();
+    match (ticket.pull_request, ticket.branch.as_deref()) {
+        (Some(n), _) => out.push_str(&format!(
+            "- [Modifications de la PR #{n}]({web}/pulls/{n}/files)\n"
+        )),
+        (None, Some(b)) => out.push_str(&format!(
+            "- [Branche de travail `{b}`]({web}/src/branch/{b})\n"
+        )),
+        (None, None) => {}
+    }
+    let objective = crate::dossier::objective_of(store, ticket.id)?;
+    for kind in orchestratix_store::DossierKind::ALL {
+        let Some(d) = store.dossier(kind, objective.id)? else {
+            continue;
+        };
+        let spec = crate::dossier::spec(kind);
+        let branch = match d.pull_request {
+            Some(_) => crate::dossier::branch_of(spec, objective.id),
+            None => default_branch.to_string(),
+        };
+        out.push_str(&format!(
+            "- [{} (`{}`)]({web}/src/branch/{branch}/{})\n",
+            crate::dossier::capitalize(spec.document),
+            spec.path,
+            spec.path
+        ));
+    }
+    out.push_str(&format!(
+        "- [Exigences (`{root}/`)]({web}/src/branch/{default_branch}/{root})\n",
+        root = orchestratix_core::openspec::ROOT
+    ));
+    Ok(format!("**Fichiers concernés**\n\n{out}\n"))
+}
+
+/// Titre et texte du ticket Forgejo d'une question. Le titre commence par le
+/// poste de l'agent, pour voir qui demande dès la liste des tickets ;
+/// `links` ([`question_links`]) mène aux fichiers concernés.
+fn question_issue(
+    q: &orchestratix_store::Question,
+    ticket: &Ticket,
+    links: &str,
+) -> (String, String) {
     const MAX: usize = 120;
-    let text = one_line(&q.text);
+    let text = format!("[{}] {}", q.asked_by.title(), one_line(&q.text));
     let title = if text.chars().count() <= MAX {
         text.clone()
     } else {
@@ -743,7 +812,7 @@ fn question_issue(q: &orchestratix_store::Question, ticket: &Ticket) -> (String,
     };
     let role = q.asked_by.title().to_lowercase();
     let body = format!(
-        "{}\n\nQuestion de l'agent {role} sur {about}.\n\n\
+        "{}\n\nQuestion de l'agent {role} sur {about}.\n\n{links}\
 Répondez en commentaire : la réponse est transmise à l'agent, puis ce ticket est fermé. \
 L'équipe continue le reste en attendant. Fermer le ticket sans répondre laisse l'agent faire \
 au mieux.\n\n---\n{}\n{QUESTION_MARKER}{} -->",
@@ -948,9 +1017,9 @@ mod tests {
 
         // Le chef d'orchestre répond en commentaire : la réponse passe à l'agent, le
         // ticket Forgejo est fermé.
-        let (title, body) = question_issue(&store.question(q[0].id).unwrap(), &t);
+        let (title, body) = question_issue(&store.question(q[0].id).unwrap(), &t, "");
         assert!(body.contains(QUESTION_MARKER));
-        assert_eq!(title, "Quelle vitesse ?");
+        assert_eq!(title, "[Développeur] Quelle vitesse ?");
         let issue = Issue {
             number: 9,
             title,
@@ -1003,6 +1072,76 @@ mod tests {
         );
         // Les métriques gardent la question de dev (spécification à revoir).
         assert_eq!(crate::questions::work_questions(&store).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_question_names_its_agent_and_links_the_files_concerned() {
+        use orchestratix_core::Role;
+        use orchestratix_store::DossierKind;
+        let mut store = Store::open_in_memory().unwrap();
+        let goal = store
+            .create_ticket(NewTicket {
+                title: "Casse-briques".into(),
+                goal: true,
+                repository: Some("hugo/cb".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .propose_dossier(
+                DossierKind::Architecture,
+                goal.id,
+                "hugo/cb",
+                "# Archi",
+                Some(4),
+            )
+            .unwrap();
+        let mut t = store
+            .create_ticket(NewTicket {
+                title: "Balle".into(),
+                parent: Some(goal.id),
+                repository: Some("hugo/cb".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        t.branch = Some("dev-balle".into());
+        t.pull_request = Some(12);
+        store.update(&t).unwrap();
+        let q = crate::questions::record(
+            &mut store,
+            Role::Developer,
+            t.id,
+            &["Quelle vitesse ?".into()],
+        )
+        .unwrap();
+        let web = "http://f/hugo/cb";
+        let links = question_links(&store, &t, web, "main").unwrap();
+        let (title, body) = question_issue(&q[0], &t, &links);
+        // Le poste de l'agent se voit dès la liste des tickets Forgejo.
+        assert_eq!(title, "[Développeur] Quelle vitesse ?");
+        // Liens directs : modifications de la PR, dossier d'architecture de
+        // l'objectif (encore dans sa PR), exigences.
+        assert!(body.contains("**Fichiers concernés**"));
+        assert!(body.contains(&format!("{web}/pulls/12/files")));
+        let archi = crate::dossier::spec(DossierKind::Architecture);
+        assert!(body.contains(&format!(
+            "{web}/src/branch/{}/{}",
+            crate::dossier::branch_of(archi, goal.id),
+            archi.path
+        )));
+        assert!(body.contains(&format!(
+            "{web}/src/branch/main/{}",
+            orchestratix_core::openspec::ROOT
+        )));
+
+        // Sans PR, la branche de travail ; sans dossier, pas de lien vers lui.
+        t.pull_request = None;
+        t.parent = None;
+        store.update(&t).unwrap();
+        let links = question_links(&store, &t, web, "main").unwrap();
+        assert!(links.contains(&format!("{web}/src/branch/dev-balle")));
+        assert!(!links.contains("/pulls/"));
+        assert!(!links.contains(archi.path));
     }
 
     #[tokio::test]
