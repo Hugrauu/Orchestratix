@@ -79,6 +79,9 @@ pub struct Repository {
     /// Vrai tant que le dépôt n'a aucun commit.
     #[serde(default)]
     pub empty: bool,
+    /// Adresse web du dépôt, telle que Forgejo la montre (vide si inconnue).
+    #[serde(default)]
+    pub html_url: String,
 }
 
 /// Dépôt vu comme un projet de l'équipe.
