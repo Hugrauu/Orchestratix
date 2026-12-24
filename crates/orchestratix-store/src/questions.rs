@@ -40,9 +40,29 @@ pub struct Question {
     pub answer: Option<String>,
     /// Numéro du ticket Forgejo de la question, une fois publiée.
     pub issue: Option<u64>,
+    /// Vrai si la question revient au chef d'orchestre. Celle d'un agent
+    /// passe d'abord par le chef de projet, qui y répond ou la transmet
+    /// ([`Store::escalate_question`]).
+    pub for_conductor: bool,
+    /// Vrai si c'est le chef de projet qui a répondu.
+    pub answered_by_manager: bool,
 }
 
 impl Question {
+    /// Vrai si la question attend la réponse du chef d'orchestre.
+    pub fn waits_for_conductor(&self) -> bool {
+        self.answer.is_none() && self.for_conductor
+    }
+
+    /// Qui a répondu, en début de phrase.
+    pub fn answered_by(&self) -> &'static str {
+        if self.answered_by_manager {
+            "chef de projet"
+        } else {
+            "chef d'orchestre"
+        }
+    }
+
     /// Comment le chef d'orchestre désigne la question : le numéro Forgejo (`#12`), ou
     /// « question à publier » avant la synchronisation.
     pub fn reference(&self) -> String {
@@ -151,7 +171,9 @@ impl Store {
         self.ask_questions_as(Role::ProjectManager, ticket, round, texts)
     }
 
-    /// Enregistre des questions posées par un agent d'un poste donné.
+    /// Enregistre des questions posées par un agent d'un poste donné. Celles
+    /// du chef de projet vont droit au chef d'orchestre, les autres passent
+    /// d'abord par le chef de projet.
     pub fn ask_questions_as(
         &mut self,
         asked_by: Role,
@@ -164,8 +186,15 @@ impl Store {
         let mut ids = Vec::new();
         for text in texts {
             tx.execute(
-                "INSERT INTO questions (ticket_id, round, text, asked_by) VALUES (?1, ?2, ?3, ?4)",
-                params![ticket.0 as i64, round, text.trim(), role_code(asked_by)],
+                "INSERT INTO questions (ticket_id, round, text, asked_by, for_conductor)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    ticket.0 as i64,
+                    round,
+                    text.trim(),
+                    role_code(asked_by),
+                    asked_by == Role::ProjectManager
+                ],
             )?;
             ids.push(QuestionId(tx.last_insert_rowid() as u64));
         }
@@ -177,7 +206,7 @@ impl Store {
     pub fn question(&self, id: QuestionId) -> Result<Question> {
         self.conn
             .query_row(
-                "SELECT id, ticket_id, round, text, answer, asked_by, issue FROM questions WHERE id = ?1",
+                "SELECT id, ticket_id, round, text, answer, asked_by, issue, for_conductor, answered_by_manager FROM questions WHERE id = ?1",
                 [id.0 as i64],
                 read,
             )
@@ -190,22 +219,46 @@ impl Store {
         Ok(self
             .conn
             .prepare(
-                "SELECT id, ticket_id, round, text, answer, asked_by, issue FROM questions
+                "SELECT id, ticket_id, round, text, answer, asked_by, issue, for_conductor, answered_by_manager FROM questions
                  WHERE ?1 IS NULL OR ticket_id = ?1 ORDER BY id",
             )?
             .query_map([ticket.map(|t| t.0 as i64)], read)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Le chef de projet transmet une question au chef d'orchestre.
+    pub fn escalate_question(&mut self, id: QuestionId) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE questions SET for_conductor = 1 WHERE id = ?1",
+            [id.0 as i64],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::QuestionNotFound(id));
+        }
+        Ok(())
+    }
+
     /// Enregistre (ou remplace) la réponse du chef d'orchestre.
     pub fn answer_question(&mut self, id: QuestionId, answer: &str) -> Result<Question> {
+        self.save_answer(id, answer, false)
+    }
+
+    /// Enregistre (ou remplace) la réponse du chef de projet.
+    pub fn answer_question_as_manager(&mut self, id: QuestionId, answer: &str) -> Result<Question> {
+        self.save_answer(id, answer, true)
+    }
+
+    fn save_answer(&mut self, id: QuestionId, answer: &str, by_manager: bool) -> Result<Question> {
         let answer = answer.trim();
         if answer.is_empty() {
             return Err(StoreError::Invalid("la réponse est vide".into()));
         }
         let changed = self.conn.execute(
-            &format!("UPDATE questions SET answer = ?2, answered_at = {NOW} WHERE id = ?1"),
-            params![id.0 as i64, answer],
+            &format!(
+                "UPDATE questions SET answer = ?2, answered_by_manager = ?3, answered_at = {NOW}
+                 WHERE id = ?1"
+            ),
+            params![id.0 as i64, answer, by_manager],
         )?;
         if changed == 0 {
             return Err(StoreError::QuestionNotFound(id));
@@ -237,6 +290,8 @@ fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
         text: r.get(3)?,
         answer: r.get(4)?,
         issue: r.get::<_, Option<i64>>(6)?.map(|n| n as u64),
+        for_conductor: r.get(7)?,
+        answered_by_manager: r.get(8)?,
     })
 }
 

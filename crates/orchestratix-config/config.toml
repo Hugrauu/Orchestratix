@@ -71,6 +71,10 @@ attente_minutes = 30
 duree_max_minutes = 15
 
 [equipe]
+# Roue libre (true ou false) : le chef de projet prend toutes les décisions à
+# votre place (questions, dossiers, cahier des charges, recette et livraison).
+# Pris en compte par une équipe déjà lancée, à son action suivante.
+roue_libre = false
 # Actions au plus sur un même ticket pendant une séance, avant de le mettre
 # de côté (pour ne jamais tourner en rond).
 actions_par_ticket = 16

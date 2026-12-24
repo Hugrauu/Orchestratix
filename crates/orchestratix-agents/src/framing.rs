@@ -251,7 +251,11 @@ pub async fn frame<E: Engine>(
     result
 }
 
-/// Dialogue du cadrage : questions posées et réponses du chef d'orchestre.
+/// Ajout aux demandes en roue libre.
+pub(crate) const FREE_WHEEL_BRIEF: &str = "# Décisions\n\nLe chef d'orchestre te confie toutes \
+les décisions et ne répondra pas à des questions : pour tout ce que l'objectif ne dit pas, choisis \
+toi-même des valeurs simples et raisonnables.\n\n";
+
 /// Questions et réponses déjà échangées, pour le modèle.
 pub(crate) fn transcript(questions: &[Question]) -> String {
     let mut s = String::new();
@@ -262,9 +266,10 @@ pub(crate) fn transcript(questions: &[Question]) -> String {
             format!(" ({})", q.asked_by.title().to_lowercase())
         };
         s.push_str(&format!(
-            "- {}{by} {}\n  Réponse du chef d'orchestre : {}\n",
+            "- {}{by} {}\n  Réponse du {} : {}\n",
             q.id,
             q.text,
+            q.answered_by(),
             q.answer.as_deref().unwrap_or("(pas de réponse)")
         ));
     }
@@ -304,7 +309,7 @@ fn interview_context(goal: &Ticket, questions: &[Question], known: &[Requirement
     );
     if !questions.is_empty() {
         context.push_str(&format!(
-            "# Questions déjà posées et réponses du chef d'orchestre\n\n{}\n",
+            "# Questions déjà posées et réponses reçues\n\n{}\n",
             transcript(questions)
         ));
     }
@@ -333,9 +338,14 @@ async fn interview<E: Engine>(
     // Au moins un tour de questions : le chef de projet arrête quand les
     // réponses suffisent, ou quand il a posé toutes les questions permises
     // (réglage equipe.questions_cadrage).
-    let left = config
-        .max_framing_questions
-        .map(|max| max.saturating_sub(questions.len()));
+    // En roue libre, il n'en pose aucune : il décide.
+    let left = if store.free_wheel() {
+        Some(0)
+    } else {
+        config
+            .max_framing_questions
+            .map(|max| max.saturating_sub(questions.len()))
+    };
     if left != Some(0) {
         let allowed: &[&str] = if rounds == 0 {
             &["ask"]
@@ -376,6 +386,11 @@ async fn interview<E: Engine>(
             )?;
             return Ok(FramingOutcome::Asked(asked));
         }
+    } else if store.free_wheel() {
+        store.add_note(
+            goal.id,
+            "Chef de projet : roue libre, je décide moi-même de ce que l'objectif ne précise pas",
+        )?;
     } else {
         store.add_note(
             goal.id,
@@ -447,6 +462,9 @@ async fn write_requirements<E: Engine>(
     let repository = repo.to_string();
     let known = known_requirements(store, &repository)?;
     let mut context = interview_context(goal, &questions, &known);
+    if store.free_wheel() {
+        context.push_str(FREE_WHEEL_BRIEF);
+    }
     if let Some(design) = crate::game_designer::approved_text(store, goal.id)? {
         context.push_str(&format!(
             "# Document de game design validé par le chef d'orchestre\n\n{design}\n\n\
@@ -877,8 +895,9 @@ obtenir des exigences mesurables.
 Réponds uniquement avec un objet JSON de la forme \
 {\"decision\": \"ask\", \"reason\": \"…\", \"questions\": [\"…\"]}.
 
-- decision \"ask\" : autant de questions courtes qu'il en faut (au moins une), une seule idée par question, auxquelles le chef d'orchestre \
-peut répondre en une phrase : valeurs chiffrées (nombre, taille, vitesse, durée), choix entre \
+- decision \"ask\" : le moins de questions possible (au moins une, rarement plus de cinq), \
+seulement celles dont la réponse change vraiment le produit ; décide toi-même des détails. Elles \
+sont courtes, avec une seule idée chacune, et le chef d'orchestre peut y répondre en une phrase : valeurs chiffrées (nombre, taille, vitesse, durée), choix entre \
 deux ou trois options que tu proposes, priorités, ce qui est hors du périmètre, plateforme et \
 commandes. Termine chaque question par « ? ».
 - Ne repose jamais une question déjà posée, et ne demande pas ce que la réponse du chef d'orchestre dit déjà.
@@ -1519,6 +1538,26 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(&out, FramingOutcome::Asked(q) if q[0].round == 5));
+    }
+
+    #[tokio::test]
+    async fn in_free_wheel_the_requirements_come_without_any_question() {
+        let server = forge().await;
+        let client = ForgejoClient::new(&server.uri(), "t");
+        let mut store = Store::open_in_memory().unwrap();
+        store.set_free_wheel(true);
+        let goal = framed_goal(&mut store);
+        let reqs = json!({"requirements": [
+            req("Le jeu doit avoir 3 niveaux", "3 niveaux disponibles", "v0.1")
+        ]})
+        .to_string();
+        let out = with_queue(&[&reqs], async |q| {
+            frame(q, &client, &mut store, goal, &cfg()).await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(&out, FramingOutcome::Written(_)), "{out:?}");
+        assert!(store.questions(Some(goal)).unwrap().is_empty());
     }
 
     #[tokio::test]

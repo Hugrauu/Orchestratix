@@ -86,7 +86,7 @@ Les deltas sont calculés sans modèle, en comparant la base d'Orchestratix aux 
 
 ### 2. Architecture (architecte, chef de projet, chef d'orchestre)
 
-L'architecte peut d'abord poser ses questions techniques, puis propose `docs/architecture.md` en pull request. Le chef de projet la relit ; après deux refus, la proposition suivante passe directement au chef d'orchestre. Le chef d'orchestre décide dans le ticket de validation qui lui est assigné : « OK » en commentaire (Orchestratix fusionne la PR), ou ses remarques (l'architecte réécrit sur la même PR, puis un nouveau ticket arrive). Rien n'est découpé avant cette validation. Le dossier peut être révisé plus tard, quand un ticket reste bloqué ou qu'une vérification échoue trois fois.
+L'architecte peut d'abord poser ses questions techniques (trois tours au plus, le chef de projet y répond ou les transmet), puis propose `docs/architecture.md` en pull request. Le chef de projet la relit ; après deux refus, la proposition suivante passe directement au chef d'orchestre. Le chef d'orchestre décide dans le ticket de validation qui lui est assigné : « OK » en commentaire (Orchestratix fusionne la PR), ou ses remarques (l'architecte réécrit sur la même PR, puis un nouveau ticket arrive). Rien n'est découpé avant cette validation. Le dossier peut être révisé plus tard, quand un ticket reste bloqué ou qu'une vérification échoue trois fois.
 
 ### 3. Plan de vérification (chef testeur, responsable qualité)
 
@@ -111,7 +111,7 @@ sequenceDiagram
     RR->>RR: fusion dans main
 ```
 
-Tout agent peut poser une question au chef d'orchestre pendant le travail : son ticket attend la réponse pendant que l'équipe continue le reste. Le ticket « question » porte le poste de l'agent en tête de titre (« [Testeur] … ») et les liens vers les fichiers concernés (PR ou branche du ticket, dossiers de l'objectif, exigences). En dev et en test, une question signale une spécification à améliorer et compte dans les métriques.
+Tout agent peut poser une question pendant le travail, en deux tours au plus par ticket : son ticket attend la réponse pendant que l'équipe continue le reste. Le chef de projet y répond, et ne transmet au chef d'orchestre que les vrais choix de produit, jamais une demande de fichier. Une question transmise devient un ticket « question », qui porte le poste de l'agent en tête de titre (« [Testeur] … ») et les liens vers les fichiers concernés (PR ou branche du ticket, dossiers de l'objectif, exigences). En dev et en test, une question signale une spécification à améliorer et compte dans les métriques.
 
 ### 5. Vérification (testeur)
 
@@ -120,6 +120,10 @@ Le testeur dev écrit au moins un test par scénario QUAND/ALORS. Quand toutes l
 ### 6. Recette et livraison (chef d'orchestre, responsable release)
 
 Quand une version est prête (audit qualité réussi), un ticket de validation « Recette de la version vX.Y » est assigné au chef d'orchestre avec les démonstrations à jouer. Une ligne `TST-… KO : …` par démonstration ratée ouvre une anomalie ; son « OK » fait livrer la version : le responsable release crée le tag, la release Forgejo, met à jour le journal des versions et archive le changement OpenSpec de la version : ses deltas rejoignent `openspec/specs/` et son dossier passe dans `openspec/changes/archive/`.
+
+### En roue libre (chef de projet)
+
+Quand `equipe.roue_libre` est activé (`orchestratix roue-libre oui`), aucune étape n'attend le chef d'orchestre : le chef de projet écrit les exigences sans poser de question, répond à toute l'équipe, valide les dossiers et le cahier des charges, et fait livrer les versions prêtes. Les démonstrations ne sont pas jouées, ce que dit le journal des versions. Chaque validation laisse un ticket « validation » déjà fermé. Les contrôles de l'équipe (relecture SMART, relecture du plan, CI, relecture de code, audit) restent tous en place.
 
 ### En continu (responsable qualité, chef de projet)
 

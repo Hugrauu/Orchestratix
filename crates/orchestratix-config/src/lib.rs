@@ -693,6 +693,11 @@ impl Config {
 
     // ------------------------------------------------------------ Équipe
 
+    /// Roue libre : le chef de projet prend toutes les décisions.
+    pub fn free_wheel(&self) -> bool {
+        self.flag("equipe.roue_libre")
+    }
+
     /// Actions au plus sur un ticket pendant une séance.
     pub fn actions_per_ticket(&self) -> usize {
         usize::try_from(self.number("equipe.actions_par_ticket"))
@@ -786,6 +791,7 @@ mod tests {
         assert_eq!(c.gut_version(), "9.7.1");
         assert_eq!(c.ci_timeout(), Duration::from_secs(30 * 60));
         assert_eq!(c.actions_per_ticket(), 16);
+        assert!(!c.free_wheel());
         assert_eq!(c.framing_questions(), Some(20));
         assert!(!c.model("developpeur").is_empty());
         // Chaque clé a son explication.

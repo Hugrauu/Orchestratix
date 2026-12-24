@@ -247,7 +247,7 @@ impl Snapshot {
             open_questions: store
                 .questions(None)?
                 .iter()
-                .filter(|q| q.answer.is_none())
+                .filter(|q| q.waits_for_conductor())
                 .count(),
             requirements,
             feed: store.recent_events(FEED_LENGTH)?,

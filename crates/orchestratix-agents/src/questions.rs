@@ -1,17 +1,21 @@
-//! Questions des agents au chef d'orchestre pendant le travail (choix retenu : tout agent
-//! peut lui poser des questions, sans limite).
+//! Questions des agents pendant le travail.
+//!
+//! Le chef de projet y répond lui-même quand il le peut, et ne transmet au
+//! chef d'orchestre que les vrais choix de produit (voir
+//! [`crate::arbitration`]). Un poste a droit à [`MAX_ROUNDS`] tours de
+//! questions par ticket, puis il fait au mieux.
 //!
 //! Chaque appel au modèle d'un agent ([`crate::llm::Ask::role`]) lui permet,
 //! s'il lui manque une information indispensable, de poser une question au
 //! lieu de répondre : une ligne `QUESTION POUR LE CHEF D'ORCHESTRE : …` en texte libre, ou
 //! le champ `question_pour_le_chef_d_orchestre` en JSON. La question est rangée sur le
 //! ticket, qui attend la réponse pendant que l'équipe continue le reste ;
-//! la synchronisation la publie comme ticket Forgejo assigné au chef d'orchestre
-//! (étiquette `question`, voir [`crate::sync`]), où il répond en
-//! commentaire.
+//! si le chef de projet la transmet, la synchronisation la publie comme ticket
+//! Forgejo assigné au chef d'orchestre (étiquette `question`, voir
+//! [`crate::sync`]), où il répond en commentaire.
 //!
 //! En développement et en test, une question signale une spécification à
-//! améliorer : la réponse du chef d'orchestre est ajoutée à la description du ticket et le
+//! améliorer : la réponse est ajoutée à la description du ticket et le
 //! chef de projet le note.
 
 use orchestratix_core::{Role, TicketId};
@@ -21,6 +25,29 @@ use orchestratix_store::{Question, QuestionId, Store, StoreError};
 pub(crate) const TEXT_MARKER: &str = "QUESTION POUR LE CHEF D'ORCHESTRE :";
 /// Champ JSON d'une question.
 pub(crate) const JSON_FIELD: &str = "question_pour_le_chef_d_orchestre";
+
+/// Tours de questions au plus d'un poste sur un même ticket.
+pub(crate) const MAX_ROUNDS: usize = 2;
+
+/// Vrai si ce poste peut encore poser une question sur ce ticket. En roue
+/// libre, le chef de projet décide au lieu de demander.
+pub(crate) fn may_ask(store: &Store, role: Role, ticket: TicketId) -> Result<bool, StoreError> {
+    if role == Role::ProjectManager && store.free_wheel() {
+        return Ok(false);
+    }
+    Ok(rounds(store, role, ticket)? < MAX_ROUNDS)
+}
+
+/// Tours de questions déjà faits par un poste sur un ticket.
+pub(crate) fn rounds(store: &Store, role: Role, ticket: TicketId) -> Result<usize, StoreError> {
+    Ok(store
+        .questions(Some(ticket))?
+        .iter()
+        .filter(|q| q.asked_by == role)
+        .map(|q| q.round)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len())
+}
 
 /// Consigne ajoutée au prompt système d'un agent.
 pub(crate) fn instruction(json: bool) -> String {
@@ -36,9 +63,12 @@ rien d'autre"
         )
     };
     format!(
-        "\n\nQuestions au chef d'orchestre : si une information indispensable manque et que ni la \
-demande, ni les exigences, ni l'architecture ne la donnent, {how}. Pose autant de questions qu'il \
-le faut, mais seulement pour ce qui t'empêche vraiment de bien faire le travail."
+        "\n\nQuestions : ton travail est d'avancer seul. Pour un détail qui manque, choisis la \
+solution la plus simple et signale ton choix dans ta réponse. Seulement si une information \
+indispensable manque, que ni la demande, ni les exigences, ni l'architecture ne la donnent et \
+qu'aucun choix raisonnable n'est possible, {how}. Ne demande jamais un fichier, du code source ou \
+le contenu du dépôt : ce qui existe t'est montré ou nommé, et ce qui n'y est pas n'existe pas \
+encore."
     )
 }
 
@@ -96,13 +126,17 @@ pub(crate) fn record(
         + 1;
     let asked = store.ask_questions_as(role, ticket, round, texts)?;
     let mut note = format!(
-        "Question(s) {} pour le chef d'orchestre, le ticket attend sa réponse :",
+        "Question(s) {}, le ticket attend la réponse :",
         role.title()
     );
     for q in &asked {
         note.push_str(&format!("\n- {}", q.text));
     }
-    note.push_str("\nChaque question devient un ticket Forgejo assigné au chef d'orchestre (étiquette question) : il y répond en commentaire.");
+    if role == Role::ProjectManager {
+        note.push_str("\nChaque question devient un ticket Forgejo assigné au chef d'orchestre (étiquette question) : il y répond en commentaire.");
+    } else {
+        note.push_str("\nLe chef de projet y répond, ou la transmet au chef d'orchestre si le choix lui revient.");
+    }
     store.add_note(ticket, &note)?;
     if is_work_role(role) {
         store.add_note(
@@ -125,7 +159,7 @@ pub fn is_work_role(role: Role) -> bool {
     )
 }
 
-/// Vrai si le ticket attend des réponses du chef d'orchestre.
+/// Vrai si le ticket attend des réponses à ses questions.
 pub fn waiting(store: &Store, ticket: TicketId) -> Result<bool, StoreError> {
     Ok(store
         .questions(Some(ticket))?
@@ -138,15 +172,31 @@ pub fn waiting(store: &Store, ticket: TicketId) -> Result<bool, StoreError> {
 /// corrigée pour la suite.
 pub fn answer(store: &mut Store, id: QuestionId, text: &str) -> Result<Question, StoreError> {
     let q = store.answer_question(id, text)?;
+    apply_answer(store, q)
+}
+
+/// Enregistre la réponse du chef de projet, avec les mêmes effets.
+pub fn answer_as_manager(
+    store: &mut Store,
+    id: QuestionId,
+    text: &str,
+) -> Result<Question, StoreError> {
+    let q = store.answer_question_as_manager(id, text)?;
+    apply_answer(store, q)
+}
+
+fn apply_answer(store: &mut Store, q: Question) -> Result<Question, StoreError> {
+    let text = q.answer.clone().unwrap_or_default();
     store.add_note(
         q.ticket,
-        &format!("Le chef d'orchestre a répondu à {} : {}", q.id, text.trim()),
+        &format!("Le {} a répondu à {} : {}", q.answered_by(), q.id, text),
     )?;
     let mut ticket = store.ticket(q.ticket)?;
     if is_work_role(q.asked_by) && !ticket.goal {
         ticket.description = format!(
-            "{}\n\nPrécision du chef d'orchestre ({}, question {}) : {}\n→ {}",
+            "{}\n\nPrécision du {} ({}, question {}) : {}\n→ {}",
             ticket.description.trim_end(),
+            q.answered_by(),
             q.id,
             q.asked_by.title().to_lowercase(),
             q.text,
@@ -155,6 +205,28 @@ pub fn answer(store: &mut Store, id: QuestionId, text: &str) -> Result<Question,
         store.update(&ticket)?;
     }
     Ok(q)
+}
+
+/// Réponses déjà données sur un ticket et absentes des messages : celles d'un
+/// objectif ou d'un ticket global ne sont pas dans sa description, l'agent
+/// les redemanderait.
+pub(crate) fn missing_answers(
+    store: &Store,
+    ticket: TicketId,
+    messages: &[orchestratix_core::ChatMessage],
+) -> Result<Option<String>, StoreError> {
+    let questions: Vec<Question> = store
+        .questions(Some(ticket))?
+        .into_iter()
+        .filter(|q| q.answer.is_some())
+        .filter(|q| !messages.iter().any(|m| m.content.contains(&q.text)))
+        .collect();
+    Ok((!questions.is_empty()).then(|| {
+        format!(
+            "\n\n# Questions déjà posées et réponses reçues\n\n{}",
+            crate::framing::transcript(&questions)
+        )
+    }))
 }
 
 /// Questions posées en cours de réalisation (dev et test), signe de
@@ -243,12 +315,19 @@ mod tests {
         let q = store.question(ids[0]).unwrap();
         assert_eq!(q.asked_by, Role::Reviewer);
         assert!(waiting(&store, t.id).unwrap());
-        // Le ticket attend le chef d'orchestre : le chef de projet ne le donne à personne.
+        // Le ticket attend une réponse : le chef de projet s'en occupe
+        // d'abord, et ne le donne à personne.
         let mut planned = store.ticket(t.id).unwrap();
         store
             .transition(&mut planned, orchestratix_core::TicketStatus::Planned, "")
             .unwrap();
         let none = Default::default();
+        assert_eq!(
+            crate::manager::next_step(&store, &none, &Default::default()).unwrap(),
+            Some(crate::manager::Step::Answer(t.id))
+        );
+        // Transmise au chef d'orchestre : l'équipe n'a plus rien à y faire.
+        store.escalate_question(ids[0]).unwrap();
         assert_eq!(
             crate::manager::next_step(&store, &none, &Default::default()).unwrap(),
             None
@@ -259,6 +338,35 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_role_stops_asking_after_a_few_rounds() {
+        let mut store = Store::open_in_memory().unwrap();
+        let t = store
+            .create_ticket(NewTicket {
+                title: "Balle".into(),
+                goal: true,
+                ..Default::default()
+            })
+            .unwrap();
+        for text in ["Vitesse ?", "Taille ?"] {
+            assert!(may_ask(&store, Role::DevLead, t.id).unwrap());
+            let q = record(&mut store, Role::DevLead, t.id, &[text.into()]).unwrap();
+            answer_as_manager(&mut store, q[0].id, "300").unwrap();
+        }
+        assert!(!may_ask(&store, Role::DevLead, t.id).unwrap());
+        assert!(may_ask(&store, Role::TestLead, t.id).unwrap());
+        // Sur un ticket global, les réponses sont rappelées à l'agent : elles
+        // ne sont pas dans la description.
+        let messages = [orchestratix_core::ChatMessage::user("Vitesse ? déjà citée")];
+        let known = missing_answers(&store, t.id, &messages).unwrap().unwrap();
+        assert!(known.contains("Taille ?") && known.contains("Réponse du chef de projet : 300"));
+        assert!(!known.contains("Vitesse ?"));
+        // En roue libre, le chef de projet décide au lieu de demander.
+        assert!(may_ask(&store, Role::ProjectManager, t.id).unwrap());
+        store.set_free_wheel(true);
+        assert!(!may_ask(&store, Role::ProjectManager, t.id).unwrap());
     }
 
     #[test]

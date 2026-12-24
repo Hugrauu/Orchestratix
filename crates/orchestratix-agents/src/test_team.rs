@@ -227,7 +227,16 @@ pub async fn plan_verification<E: Engine>(
             kinds: &[],
             text: &skills::ticket_text(&goal),
         },
-        plan_system_prompt(max),
+        {
+            let mut system = plan_system_prompt(max);
+            if store.free_wheel() {
+                system.push_str(
+                    "\n- Personne ne jouera de démonstration : n'utilise D que si ni T, ni A, ni I \
+ne peuvent convenir.",
+                );
+            }
+            system
+        },
     )?;
     let answer = llm::ask(
         queue,
@@ -489,6 +498,12 @@ pub async fn run_campaign<E: Engine>(
         }
     }
     let mut context = None;
+    // Les fichiers à lire sont nommés dans les procédures.
+    let mut focus = skills::ticket_text(&global);
+    for v in &todo {
+        focus.push('\n');
+        focus.push_str(&v.procedure);
+    }
 
     for v in todo {
         let verdict: Result<String, String> = match v.method {
@@ -521,8 +536,15 @@ pub async fn run_campaign<E: Engine>(
             VerificationMethod::Inspection | VerificationMethod::Analysis => {
                 if context.is_none() {
                     context = Some(
-                        repository_context(forge, &repo, &commit, &tree, config.max_context_chars)
-                            .await?,
+                        repository_context(
+                            forge,
+                            &repo,
+                            &commit,
+                            &tree,
+                            config.max_context_chars,
+                            &focus,
+                        )
+                        .await?,
                     );
                 }
                 let ctx = context.as_deref().unwrap_or_default();

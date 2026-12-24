@@ -276,6 +276,7 @@ async fn develop<E: Engine>(
         &tree_ref,
         &tree,
         config.max_context_chars.saturating_sub(tests.len()),
+        &skills::ticket_text(ticket),
     )
     .await?;
     let protect_tests = !tests.is_empty();
@@ -518,15 +519,55 @@ async fn tests_to_pass(
     Ok(out)
 }
 
-/// Liste des fichiers puis contenu des fichiers texte, dans la limite du budget.
+/// Place d'un fichier dans le contexte : les fichiers nommés dans le ticket
+/// d'abord, puis le code, les scènes, les tests, et en dernier les documents.
+/// Par ordre alphabétique, `docs/` et `openspec/` prenaient toute la place
+/// avant `scripts/`, et le développeur ne voyait plus le code.
+fn context_rank(path: &str, focus: &str) -> u8 {
+    if mentions(focus, path) {
+        return 0;
+    }
+    let in_dir = |dirs: &[&str]| dirs.iter().any(|d| path.starts_with(d));
+    let has_ext = |exts: &[&str]| exts.iter().any(|e| path.ends_with(e));
+    if in_dir(&["addons/", ".forgejo/", ".github/"]) {
+        5
+    } else if in_dir(&["docs/", "openspec/"]) || has_ext(&[".md", ".txt"]) {
+        4
+    } else if in_dir(&[TEST_DIR]) {
+        3
+    } else if has_ext(&[".tscn", ".tres"]) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Vrai si le texte nomme ce fichier, par son chemin ou par son nom.
+pub(crate) fn mentions(text: &str, path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(is_name)
+            && !text[at + name.len()..].chars().next().is_some_and(is_name)
+    })
+}
+
+/// Liste des fichiers puis contenu des fichiers texte, dans la limite du
+/// budget et par ordre d'utilité ([`context_rank`]). `focus` est le texte du
+/// ticket : un fichier qu'il nomme passe en premier, coupé s'il est trop long.
+/// Les fichiers qui ne tiennent pas sont nommés.
 pub(crate) async fn repository_context(
     forge: &ForgejoClient,
     repo: &RepoRef,
     branch: &str,
     tree: &[TreeFile],
     budget: usize,
+    focus: &str,
 ) -> Result<String, ForgejoError> {
     const MAX_LISTED: usize = 400;
+    const MAX_OMITTED: usize = 40;
+    // En dessous, un morceau de fichier n'apprend plus rien.
+    const MIN_EXCERPT: usize = 1_000;
     let mut out = String::from("## Fichiers\n");
     for f in tree.iter().take(MAX_LISTED) {
         out.push_str(&format!("- {} ({} octets)\n", f.path, f.size));
@@ -535,22 +576,44 @@ pub(crate) async fn repository_context(
         out.push_str(&format!("- … et {} autres\n", tree.len() - MAX_LISTED));
     }
     out.push_str("\n## Contenu des fichiers\n");
-    let mut omitted = 0;
-    for f in tree {
-        let fits = (f.size as usize) < budget.saturating_sub(out.len());
-        if !is_probably_text(&f.path) || !fits {
-            omitted += 1;
+    let mut files: Vec<(u8, &TreeFile)> = tree
+        .iter()
+        .filter(|f| is_probably_text(&f.path))
+        .map(|f| (context_rank(&f.path, focus), f))
+        .collect();
+    files.sort_by_key(|(rank, _)| *rank);
+    let mut omitted: Vec<&str> = Vec::new();
+    for (rank, f) in files {
+        let left = budget.saturating_sub(out.len());
+        let fits = (f.size as usize) < left;
+        if !fits && (rank > 0 || left < MIN_EXCERPT) {
+            omitted.push(&f.path);
             continue;
         }
         match forge.read_file(repo, &f.path, branch).await {
-            Ok(text) => out.push_str(&format!("\n### {}\n```\n{text}\n```\n", f.path)),
-            Err(ForgejoError::Decode(_)) => omitted += 1,
+            Ok(text) if fits => {
+                out.push_str(&format!("\n### {}\n```\n{text}\n```\n", f.path));
+            }
+            Ok(text) => out.push_str(&format!(
+                "\n### {} (début seulement, le fichier est trop long)\n```\n{}\n```\n",
+                f.path,
+                crate::manager::cut(&text, left)
+            )),
+            // Pas du texte, malgré son nom.
+            Err(ForgejoError::Decode(_)) => {}
             Err(e) => return Err(e),
         }
     }
-    if omitted > 0 {
+    if !omitted.is_empty() {
         out.push_str(&format!(
-            "\n({omitted} fichier(s) non montrés : binaires ou budget de contexte dépassé.)\n"
+            "\n{} fichier(s) texte du dépôt non montrés, faute de place : {}{}.\n",
+            omitted.len(),
+            omitted[..omitted.len().min(MAX_OMITTED)].join(", "),
+            if omitted.len() > MAX_OMITTED {
+                "…"
+            } else {
+                ""
+            }
         ));
     }
     Ok(out)
@@ -988,6 +1051,60 @@ FICHIER: score.gd\n\n```\nextends Label\n```\nSUPPRIMER : old.gd\n";
         };
         let (result, ()) = tokio::join!(work, worker.run());
         result
+    }
+
+    #[test]
+    fn code_comes_before_documents_in_the_context() {
+        let mut paths = [
+            "addons/gut/gut.gd",
+            "docs/architecture.md",
+            "openspec/specs/balle/spec.md",
+            "project.godot",
+            "scenes/main.tscn",
+            "scripts/ball.gd",
+            "scripts/score.gd",
+            "test/test_ball.gd",
+        ];
+        paths.sort_by_key(|p| context_rank(p, "Afficher le score (score.gd)"));
+        assert_eq!(
+            paths,
+            [
+                "scripts/score.gd",
+                "project.godot",
+                "scripts/ball.gd",
+                "scenes/main.tscn",
+                "test/test_ball.gd",
+                "docs/architecture.md",
+                "openspec/specs/balle/spec.md",
+                "addons/gut/gut.gd",
+            ]
+        );
+        // Un nom contenu dans un autre ne compte pas.
+        assert!(!mentions("voir high_score.gd", "scripts/score.gd"));
+        assert!(!mentions("voir score.gdshader", "scripts/score.gd"));
+        assert!(mentions("Voir `scripts/score.gd`.", "scripts/score.gd"));
+    }
+
+    #[tokio::test]
+    async fn long_documents_no_longer_hide_the_code() {
+        let server = forge_mock().await;
+        let file = |path: &str, size| TreeFile {
+            path: path.into(),
+            size,
+            sha: "s".into(),
+        };
+        let tree = [file("docs/architecture.md", 900), file("main.gd", 12)];
+        let client = ForgejoClient::new(&server.uri(), "jeton");
+        let repo = RepoRef::parse("hugo/jeu").unwrap();
+        let text = repository_context(&client, &repo, "main", &tree, 500, "")
+            .await
+            .unwrap();
+        assert!(text.contains("extends Node"), "{text}");
+        // Ce qui ne tient pas est nommé, pour que l'agent sache qu'il existe.
+        assert!(
+            text.contains("faute de place : docs/architecture.md."),
+            "{text}"
+        );
     }
 
     fn new_ticket(store: &mut Store) -> TicketId {

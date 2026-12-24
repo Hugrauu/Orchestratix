@@ -298,6 +298,7 @@ async fn plan<E: Engine>(
             &info.default_branch,
             &tree,
             config.max_context_chars,
+            &skills::ticket_text(goal),
         )
         .await?;
         (context, kinds)
@@ -765,6 +766,9 @@ pub enum Step {
     /// Ranger la forge d'un dépôt et y chercher des failles évidentes
     /// (responsable qualité, sans modèle).
     Tidy(String),
+    /// Répondre aux questions des agents sur un ticket, ou les transmettre au
+    /// chef d'orchestre (chef de projet, avec le modèle).
+    Answer(TicketId),
     /// Reprendre un ticket bloqué (chef de projet, avec le modèle).
     Unblock(TicketId),
     /// Cadrer un objectif : questions au chef d'orchestre, exigences, versions (chef de
@@ -811,9 +815,11 @@ impl Step {
     /// Poste de l'agent qui fait cette étape.
     pub fn role(&self) -> Role {
         match self {
-            Step::Unblock(_) | Step::Frame(_) | Step::Plan(_) | Step::ReviewDossier(..) => {
-                Role::ProjectManager
-            }
+            Step::Answer(_)
+            | Step::Unblock(_)
+            | Step::Frame(_)
+            | Step::Plan(_)
+            | Step::ReviewDossier(..) => Role::ProjectManager,
             Step::Design(kind, _) => crate::dossier::spec(*kind).author,
             Step::Split(_) => Role::DevLead,
             Step::Develop(_) => Role::Developer,
@@ -832,7 +838,8 @@ impl Step {
     pub fn ticket(&self) -> Option<TicketId> {
         match self {
             Step::Tidy(_) => None,
-            Step::Unblock(id)
+            Step::Answer(id)
+            | Step::Unblock(id)
             | Step::Frame(id)
             | Step::Qualify(id)
             | Step::Design(_, id)
@@ -872,6 +879,7 @@ impl Step {
             Step::Tidy(repo) => {
                 write!(f, "dépôt {repo} → responsable qualité (ménage et sécurité)")
             }
+            Step::Answer(_) => write!(f, "ticket {id} : je réponds aux questions de l'équipe"),
             Step::Unblock(_) => write!(f, "ticket {id} bloqué, je le reprends"),
             Step::Frame(_) => write!(f, "objectif {id} à cadrer"),
             Step::Qualify(_) => write!(
@@ -951,7 +959,7 @@ pub fn goals_to_plan(store: &Store) -> Result<Vec<TicketId>, StoreError> {
 }
 
 /// Décide de l'action suivante : ménage d'abord s'il reste des branches ou
-/// des PR à ranger, puis tickets bloqués, cadrage des objectifs (sauf ce qui
+/// des PR à ranger, puis questions des agents, tickets bloqués, cadrage des objectifs (sauf ce qui
 /// attend le chef d'orchestre), dossier d'architecture, objectifs à découper (une fois
 /// l'architecture validée), et enfin
 /// l'étape suivante du ticket le plus prioritaire (un ticket à la fois,
@@ -973,7 +981,14 @@ pub fn pending_steps(
     untidy: &BTreeSet<String>,
 ) -> Result<Vec<Step>, StoreError> {
     let mut steps: Vec<Step> = untidy.iter().cloned().map(Step::Tidy).collect();
-    // Un ticket dont un agent attend la réponse du chef d'orchestre à une question est
+    // Les questions des agents d'abord : leurs tickets attendent.
+    steps.extend(
+        crate::arbitration::tickets_to_answer(store)?
+            .into_iter()
+            .filter(|id| !skip.contains(id))
+            .map(Step::Answer),
+    );
+    // Un ticket dont un agent attend la réponse à une question est
     // laissé de côté ; l'équipe continue le reste.
     let waiting: HashSet<TicketId> = store
         .questions(None)?

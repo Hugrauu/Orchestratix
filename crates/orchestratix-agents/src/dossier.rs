@@ -17,6 +17,7 @@
 //! Ce qui change d'un dossier à l'autre (auteur, chemin, consignes) est
 //! décrit par un [`DossierSpec`].
 
+use crate::validation::Decider;
 use orchestratix_core::{ChatMessage, Engine, Role, Ticket, TicketId};
 use orchestratix_forgejo::{
     Commit, FileChange, ForgejoClient, ForgejoError, MergeRequest, MergeStyle, RepoRef, Repository,
@@ -31,6 +32,9 @@ use crate::{llm, skills};
 /// Refus du chef de projet après lesquels la proposition suivante passe
 /// directement chez le chef d'orchestre : rien ne tourne en rond.
 pub const MAX_REFUSALS: u32 = 2;
+
+/// Tours de questions au plus d'un auteur avant d'écrire son dossier.
+const MAX_INTERVIEW_ROUNDS: usize = 3;
 
 /// Ce qui distingue une sorte de dossier.
 #[derive(Debug)]
@@ -189,7 +193,7 @@ pub async fn author_context(
     let questions = store.questions(Some(objective.id))?;
     if !questions.is_empty() {
         prompt.push_str(&format!(
-            "\n# Questions déjà posées et réponses du chef d'orchestre\n\n{}",
+            "\n# Questions déjà posées et réponses reçues\n\n{}",
             crate::framing::transcript(&questions)
         ));
     }
@@ -235,9 +239,9 @@ pub(crate) fn capitalize(text: &str) -> String {
     }
 }
 
-/// Questions de l'auteur au chef d'orchestre avant d'écrire, sans limite de nombre ni de
-/// tours. `None` quand il en sait assez ; sinon les questions sont posées et
-/// publiées dans Forgejo.
+/// Questions de l'auteur avant d'écrire, en [`MAX_INTERVIEW_ROUNDS`] tours au
+/// plus. `None` quand il en sait assez ; sinon les questions sont posées au
+/// chef de projet, qui y répond ou les transmet au chef d'orchestre.
 #[allow(clippy::too_many_arguments)]
 pub async fn interview<E: Engine>(
     queue: &GpuQueue<E>,
@@ -249,6 +253,16 @@ pub async fn interview<E: Engine>(
     config: &ManagerConfig,
 ) -> Result<Option<Vec<Question>>, ManagerError> {
     let asked = store.questions(Some(objective.id))?;
+    // Assez de tours (un seul en roue libre, où le chef de projet répond) :
+    // l'auteur écrit avec ce qu'il sait.
+    let max_rounds = if store.free_wheel() {
+        1
+    } else {
+        MAX_INTERVIEW_ROUNDS
+    };
+    if crate::questions::rounds(store, spec.author, objective.id)? >= max_rounds {
+        return Ok(None);
+    }
     let allowed: &[&str] = &["ask", "ready"];
     let system = skills::system_with_skills(
         store,
@@ -292,7 +306,7 @@ pub async fn interview<E: Engine>(
     store.add_note(
         objective.id,
         &format!(
-            "{} ({}) : {} question(s) pour le chef d'orchestre, publiée(s) en tickets Forgejo (étiquette question)",
+            "{} ({}) : {} question(s) ; le chef de projet y répond, ou les transmet au chef d'orchestre",
             spec.author_label,
             config.model,
             questions.len(),
@@ -673,7 +687,7 @@ pub async fn review<E: Engine>(
     store.add_note(id, &note)?;
     if let Some(n) = proposal.pull_request {
         let mut body = format!("{}\n{note}", spec.marker);
-        if !matches!(outcome, ReviewOutcome::ChangesRequested(_)) {
+        if !matches!(outcome, ReviewOutcome::ChangesRequested(_)) && !store.free_wheel() {
             body.push_str(&format!(
                 "\n\nUn ticket de validation (étiquette « validation ») est assigné au chef \
 d'orchestre pour valider {}.",
@@ -687,7 +701,7 @@ d'orchestre pour valider {}.",
 
 // --- Décision du chef d'orchestre ------------------------------------------------------
 
-/// Le chef d'orchestre valide le dossier dans son ticket de validation : la
+/// Le chef d'orchestre (ou le chef de projet en roue libre) valide le dossier : la
 /// PR est fusionnée avec le compte `forge`. Renvoie ce qui a été fait, pour
 /// le ticket. Une PR fermée à la main sans fusion renvoie le dossier à son
 /// auteur, qui le propose de nouveau.
@@ -696,6 +710,7 @@ pub(crate) async fn approve(
     store: &mut Store,
     spec: &DossierSpec,
     id: TicketId,
+    by: Decider,
 ) -> Result<String, ManagerError> {
     let d = awaiting(store, spec, id)?;
     let mut done = format!("{} validé", capitalize(spec.document));
@@ -711,9 +726,10 @@ pub(crate) async fn approve(
                     &MergeRequest {
                         style: MergeStyle::Squash,
                         title: &format!(
-                            "{} de l'objectif {} validé par le chef d'orchestre",
+                            "{} de l'objectif {} validé par {}",
                             capitalize(spec.document),
-                            store.reference(id)
+                            store.reference(id),
+                            by.name()
                         ),
                         message: "",
                         head_sha: &pr.head_sha,
@@ -735,7 +751,7 @@ pub(crate) async fn approve(
     store.set_dossier_status(spec.kind, id, DossierStatus::Approved, None)?;
     store.add_note(
         id,
-        &format!("Le chef d'orchestre a validé {}", spec.subject),
+        &format!("{} a validé {}", capitalize(by.name()), spec.subject),
     )?;
     Ok(format!("{done} : {}.", spec.next))
 }

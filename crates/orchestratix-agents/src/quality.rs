@@ -546,7 +546,10 @@ pub fn audit(store: &Store, repository: &str, version: Option<&str>) -> Result<A
         }
     }
     for t in store.tickets()? {
-        if t.repository.as_deref() != Some(repository) || t.status().is_final() || t.goal {
+        // Un ticket global ouvert est du travail à faire, même pas encore
+        // découpé en tâches ; l'objectif, lui, couvre toutes les versions.
+        let objective = t.goal && t.parent.is_none();
+        if t.repository.as_deref() != Some(repository) || t.status().is_final() || objective {
             continue;
         }
         let serves = store.ticket_requirements(t.id)?;
@@ -584,6 +587,35 @@ mod tests {
     use orchestratix_core::Moscow;
     use orchestratix_store::{Framing, NewRequirement, NewVerification};
     use serde_json::json;
+
+    #[test]
+    fn a_version_is_not_ready_before_its_global_ticket_is_done() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (_, _) = crate::release::tests::setup(&mut store);
+        let ready = |s: &Store| audit(s, "hugo/cb", Some("v0.1")).unwrap();
+        assert!(ready(&store).ready_for_acceptance());
+        let r = store.requirements(Some("hugo/cb")).unwrap()[0].id;
+        let mut new = |parent| {
+            let t = store
+                .create_ticket(orchestratix_store::NewTicket {
+                    title: "[v0.1] Balle".into(),
+                    repository: Some("hugo/cb".into()),
+                    goal: true,
+                    parent,
+                    ..Default::default()
+                })
+                .unwrap();
+            store.link_ticket_requirements(t.id, &[r]).unwrap();
+            t.id
+        };
+        // L'objectif ne bloque pas la version ; son ticket global, si, même
+        // sans aucune tâche encore découpée.
+        let objective = new(None);
+        let global = new(Some(objective));
+        let a = ready(&store);
+        assert_eq!(a.open_tasks, [store.reference(global)]);
+        assert!(!a.ready_for_acceptance());
+    }
 
     #[test]
     fn security_patterns() {

@@ -109,6 +109,12 @@ enum Command {
     },
     /// Liste les modèles installés dans Ollama et ceux chargés en mémoire.
     Modeles,
+    /// Roue libre : le chef de projet prend toutes les décisions à votre place
+    /// (oui, non ; sans valeur : l'état actuel).
+    RoueLibre {
+        /// oui ou non.
+        etat: Option<String>,
+    },
     /// Réglages de ~/.config/orchestratix/config.toml (modèles, adresses,
     /// versions, limites). Sans sous-commande : les valeurs en vigueur.
     Config {
@@ -1070,6 +1076,7 @@ fn dispatch(cli: Cli) -> Result {
         },
         Command::Modeles => runtime().block_on(modeles(&ollama)),
         Command::Config { action } => config_command(action),
+        Command::RoueLibre { etat } => free_wheel(etat.as_deref()),
         Command::Demander {
             modele,
             systeme,
@@ -1700,7 +1707,9 @@ fn open_store(path: Option<PathBuf>) -> Result<Store> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    Ok(Store::open(&path)?)
+    let mut store = Store::open(&path)?;
+    store.set_free_wheel(settings().free_wheel());
+    Ok(store)
 }
 
 /// Emplacement de la base : `--base`, sinon ~/.local/share/orchestratix.
@@ -2530,6 +2539,21 @@ async fn team_session<E: orchestratix_core::Engine>(
             }
             project = now;
         }
+        // La roue libre se met et se coupe pendant que l'équipe travaille. Un
+        // fichier illisible (en cours d'écriture à la main) ne change rien.
+        if let Ok(s) = Settings::load()
+            && s.free_wheel() != store.free_wheel()
+        {
+            store.set_free_wheel(s.free_wheel());
+            println!(
+                "Chef de projet : roue libre {}.",
+                if s.free_wheel() {
+                    "activée, je prends toutes les décisions"
+                } else {
+                    "coupée, vos validations reviennent vers vous"
+                }
+            );
+        }
         // Forgejo d'abord : tickets ouverts ou fermés à la main par le chef d'orchestre,
         // dans le projet en cours aussi s'il vient d'être choisi.
         let mut synced = depots.to_vec();
@@ -2604,6 +2628,7 @@ async fn team_session<E: orchestratix_core::Engine>(
                     | Step::ReviewDossier(..)
                     | Step::ReviewVerifications(_)
                     | Step::Unblock(_)
+                    | Step::Answer(_)
                     | Step::PlanVerification(_)
                     | Step::Campaign(_)
             );
@@ -2613,7 +2638,14 @@ async fn team_session<E: orchestratix_core::Engine>(
             }
             let n = actions.entry(id).or_default();
             *n += 1;
-            if *n > max_actions_per_ticket {
+            // En roue libre, un objectif va du cadrage à l'architecture
+            // validée en une seule séance.
+            let max = if store.free_wheel() && store.ticket(id)?.goal {
+                max_actions_per_ticket.saturating_mul(4)
+            } else {
+                max_actions_per_ticket
+            };
+            if *n > max {
                 store.add_note(
                     id,
                     "Chef de projet : ticket mis de côté pour cette séance (trop d'actions)",
@@ -2647,6 +2679,7 @@ async fn team_session<E: orchestratix_core::Engine>(
                 untidy.remove(repo);
                 Ok(())
             }
+            Step::Answer(id) => answer_questions(crew, store, *id).await,
             Step::Unblock(id) => unblock(crew, store, *id).await.map(|_| ()),
             Step::Plan(id) | Step::Split(id) => plan(crew, store, *id).await,
             Step::Frame(id) => frame(crew, store, *id, false).await.map(|_| ()),
@@ -2719,9 +2752,12 @@ async fn team_session<E: orchestratix_core::Engine>(
                     skip.insert(id);
                 }
             }
-            // Un agent a posé une question au chef d'orchestre : le ticket attend sa
-            // réponse, ce n'est pas une panne.
-            Err(e) if orchestratix_agents::questions::waiting(store, id)? => {
+            // Un agent a posé une question : le ticket attend la réponse, ce
+            // n'est pas une panne (sauf si c'est la réponse qui échoue).
+            Err(e)
+                if !matches!(step, Step::Answer(_))
+                    && orchestratix_agents::questions::waiting(store, id)? =>
+            {
                 failures = 0;
                 println!("Ticket {id} : {e}.", id = store.reference(id));
             }
@@ -3262,6 +3298,33 @@ const CURRENT_REPOSITORY_NOTE: &str = "Pris en compte par la fenêtre, la page w
 déjà lancée (à son action suivante) et les nouveaux terminaux ; dans un terminal déjà ouvert : \
 source ~/.config/orchestratix/env.";
 
+/// `orchestratix roue-libre [oui|non]`.
+fn free_wheel(state: Option<&str>) -> Result {
+    let path =
+        orchestratix_config::default_path().ok_or("dossier de configuration introuvable (HOME)")?;
+    let mut config = Settings::load_from(&path)?;
+    if let Some(state) = state {
+        config.set("equipe.roue_libre", state)?;
+        config.save()?;
+    }
+    if config.free_wheel() {
+        println!(
+            "Roue libre activée : le chef de projet répond à toutes les questions, valide les \
+dossiers et le cahier des charges, et livre les versions sans vous attendre. Les démonstrations \
+ne sont pas jouées. Chaque validation laisse un ticket fermé dans Forgejo."
+        );
+    } else {
+        println!(
+            "Roue libre coupée : le chef de projet vous transmet les vrais choix de produit, et \
+les validations vous attendent dans Forgejo."
+        );
+    }
+    if state.is_some() {
+        println!("Une équipe déjà lancée en tient compte à son action suivante.");
+    }
+    Ok(())
+}
+
 /// `orchestratix config` et ses sous-commandes.
 fn config_command(action: Option<ConfigCommand>) -> Result {
     let path =
@@ -3600,15 +3663,13 @@ async fn design<E: orchestratix_core::Engine>(
     let d = match out {
         DesignOutcome::Asked(questions) => {
             println!(
-                "{} : {} question(s) pour vous.",
+                "{} : {} question(s). Le chef de projet y répond, ou vous les transmet.",
                 spec.author_label,
                 questions.len()
             );
             for q in &questions {
                 println!("  - {}", q.text);
             }
-            synchronize(&crew.forge.manager, store, &[], false).await;
-            println!("{ANSWER_HELP}");
             return Ok(());
         }
         DesignOutcome::Proposed(d) => d,
@@ -3654,6 +3715,12 @@ async fn review_dossier<E: orchestratix_core::Engine>(
             println!(
                 "Chef de projet : corrections demandées à {}.\n{text}",
                 spec.author_name
+            );
+        }
+        ReviewOutcome::Approved | ReviewOutcome::ForwardedToConductor if store.free_wheel() => {
+            println!(
+                "Chef de projet : {} accepté, je le valide moi-même (roue libre).",
+                spec.document
             );
         }
         ReviewOutcome::Approved | ReviewOutcome::ForwardedToConductor => {
@@ -3838,7 +3905,7 @@ fn questions(store: &Store, all: bool) -> Result {
     let qs: Vec<_> = store
         .questions(None)?
         .into_iter()
-        .filter(|q| all || q.answer.is_none())
+        .filter(|q| all || q.waits_for_conductor())
         .collect();
     if qs.is_empty() {
         println!("Aucune question en attente.");
@@ -3861,7 +3928,7 @@ fn questions(store: &Store, all: bool) -> Result {
             q.text
         );
         if let Some(a) = &q.answer {
-            println!("      → {a}");
+            println!("      → {a} ({})", q.answered_by());
         }
     }
     if !all {
@@ -3874,6 +3941,37 @@ fn questions(store: &Store, all: bool) -> Result {
 const ANSWER_HELP: &str = "Chaque question est un ticket Forgejo qui vous est assigné (étiquette « question ») : \
 répondez-y en commentaire, la réponse est transmise à l'agent à la prochaine synchronisation. \
 L'équipe continue le reste en attendant.";
+
+/// Le chef de projet répond aux questions des agents sur un ticket.
+async fn answer_questions<E: orchestratix_core::Engine>(
+    crew: &Crew<'_, E>,
+    store: &mut Store,
+    id: TicketId,
+) -> Result {
+    let out = orchestratix_agents::arbitration::answer_questions(
+        crew.queue,
+        &crew.forge.manager,
+        store,
+        id,
+        &crew.manager,
+    )
+    .await?;
+    for q in out.answered {
+        let q = store.question(q)?;
+        println!(
+            "Chef de projet, à la question « {} » : {}",
+            q.text,
+            q.answer.as_deref().unwrap_or_default()
+        );
+    }
+    for q in out.escalated {
+        println!(
+            "Chef de projet : question transmise au chef d'orchestre : {}",
+            store.question(q)?.text
+        );
+    }
+    Ok(())
+}
 
 /// Chef testeur : plan de vérification d'un objectif.
 async fn plan_verification<E: orchestratix_core::Engine>(

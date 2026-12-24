@@ -30,8 +30,8 @@ pub struct Ask<'a> {
     pub priority: Priority,
     /// Ticket dont le journal reçoit les refus.
     pub ticket: TicketId,
-    /// Poste de l'agent : il peut alors poser ses questions au chef d'orchestre au lieu
-    /// de répondre (voir [`crate::questions`]). `None` pour les appels qui
+    /// Poste de l'agent : il peut alors poser une question au lieu de
+    /// répondre (voir [`crate::questions`]). `None` pour les appels qui
     /// sont déjà des tours de questions.
     pub role: Option<Role>,
     /// Outils web du poste (recherche, lecture de page) ; `None` : aucun.
@@ -49,14 +49,14 @@ pub enum AskError {
     Store(StoreError),
     Model(String),
     Rejected(String),
-    /// L'agent a posé des questions au chef d'orchestre : le ticket attend ses réponses.
+    /// L'agent a posé des questions : le ticket attend les réponses.
     Question(Vec<QuestionId>),
 }
 
-/// Texte d'erreur commun quand un agent attend le chef d'orchestre.
+/// Texte d'erreur commun quand un agent attend une réponse.
 pub fn question_message(ids: &[QuestionId]) -> String {
     format!(
-        "{} question(s) posée(s) au chef d'orchestre en tickets Forgejo (étiquette question), le ticket attend sa réponse",
+        "{} question(s) posée(s), le ticket attend la réponse du chef de projet (ou la vôtre s'il vous la transmet)",
         ids.len()
     )
 }
@@ -104,11 +104,26 @@ pub async fn ask<E: Engine, T>(
     let (mut prompt_tokens, mut completion_tokens) = (0, 0);
     let mut last_error = String::new();
     let json = ask.schema.is_some();
-    let schema = match (ask.role, ask.schema) {
+    // Réponses déjà reçues, puis droit de poser d'autres questions.
+    let role = match ask.role {
+        Some(role) => {
+            if let Some(known) = crate::questions::missing_answers(store, ask.ticket, &messages)
+                .map_err(AskError::Store)?
+                && let Some(last) = messages.last_mut()
+            {
+                last.content.push_str(&known);
+            }
+            crate::questions::may_ask(store, role, ask.ticket)
+                .map_err(AskError::Store)?
+                .then_some(role)
+        }
+        None => None,
+    };
+    let schema = match (role, ask.schema) {
         (Some(_), Some(s)) => Some(crate::questions::extend_schema(s)),
         (_, s) => s.map(str::to_owned),
     };
-    if ask.role.is_some()
+    if role.is_some()
         && let Some(first) = messages.first_mut()
         && first.role == orchestratix_core::ChatRole::System
     {
@@ -182,7 +197,7 @@ pub async fn ask<E: Engine, T>(
             }
         };
 
-        if let Some(role) = ask.role {
+        if let Some(role) = role {
             let texts = crate::questions::find(&response.message.content, json);
             if !texts.is_empty() {
                 let asked = crate::questions::record(store, role, ask.ticket, &texts)

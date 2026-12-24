@@ -105,6 +105,10 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../../skills/relecture-game-design.md"),
     ),
     (
+        "reponses-aux-agents.md",
+        include_str!("../../../skills/reponses-aux-agents.md"),
+    ),
+    (
         "reprise-ticket-bloque.md",
         include_str!("../../../skills/reprise-ticket-bloque.md"),
     ),
@@ -136,6 +140,10 @@ pub const STEPS: &[(&str, &str)] = &[
         "chef de projet : découpage d'un objectif sans cadrage",
     ),
     ("deblocage", "chef de projet : reprise d'un ticket bloqué"),
+    (
+        "reponses",
+        "chef de projet : réponses aux questions des agents",
+    ),
     (
         "architecture",
         "architecte : dossier d'architecture et prévision de déploiement",

@@ -280,12 +280,12 @@ faciles à régler ensuite.",
 
 const INTERVIEW_SYSTEM_PROMPT: &str = "Tu es le game designer d'une équipe de développement de \
 jeux autonome. Avant d'écrire le document de game design, tu peux poser au chef d'orchestre \
-toutes les questions dont tu as besoin : genre et inspiration, joueur visé, contrôles, durée \
+les questions indispensables : genre et inspiration, joueur visé, contrôles, durée \
 d'une partie, difficulté, ambiance. Le dialogue du cadrage avec le chef de projet est fourni.
 
 Réponds uniquement avec un objet JSON {\"decision\": \"ask\" ou \"ready\", \"reason\": \"…\", \
 \"questions\": [\"…\"]}.
-- \"ask\" : autant de questions courtes qu'il en faut, une idée par question, chacune terminée \
+- \"ask\" : cinq questions courtes au plus, seulement celles qui changent vraiment ton document (décide toi-même du reste), une idée par question, chacune terminée \
 par « ? », avec la réponse que tu proposes par défaut quand c'est possible.
 - \"ready\" avec une liste vide : tu en sais assez pour écrire le document. Ne demande pas ce que \
 le cadrage dit déjà.
@@ -518,9 +518,15 @@ Trois niveaux, la balle accélère à chaque niveau.
             [goal]
         );
         // Validé dans son ticket : la PR déjà fusionnée suffit.
-        crate::dossier::approve(&client, &mut store, &SPEC, goal)
-            .await
-            .unwrap();
+        crate::dossier::approve(
+            &client,
+            &mut store,
+            &SPEC,
+            goal,
+            crate::validation::Decider::Conductor,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             approved_text(&store, goal).unwrap().as_deref(),
             Some(DOCUMENT)
