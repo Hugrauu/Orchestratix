@@ -164,6 +164,7 @@ fn router(state: AppState) -> Router {
             get(|State(s): State<AppState>| show(s, Tab::Models)),
         )
         .route("/modeles/choisir", post(choose_model))
+        .route("/roue-libre", post(free_wheel))
         .route(
             "/reglages",
             get(|State(s): State<AppState>| show(s, Tab::Settings)),
@@ -312,7 +313,7 @@ async fn portal(State(state): State<AppState>) -> Response {
             .questions(None)
             .ok()?
             .iter()
-            .filter(|q| q.answer.is_none())
+            .filter(|q| q.waits_for_conductor())
             .count();
         let validations = store.validations(None, true).ok()?.len();
         Some(questions + validations)
@@ -539,6 +540,8 @@ struct Board {
     metrics: Metrics,
     machine: MachineStats,
     repository: Option<String>,
+    /// Roue libre : le chef de projet prend toutes les décisions.
+    free_wheel: bool,
     runs: Vec<(u64, String, Option<bool>)>,
     update: Option<(Progress, String)>,
     /// Lu seulement pour l'onglet des modèles.
@@ -652,7 +655,7 @@ fn load_board(state: &Shared) -> Result<Board, String> {
         .map_err(|e| e.to_string())?;
     let mut questions = Vec::new();
     for q in store.questions(None).map_err(|e| e.to_string())? {
-        if q.answer.is_none() {
+        if q.waits_for_conductor() {
             let (goal, repo) = store
                 .ticket(q.ticket)
                 .map(|t| (format!("{} {}", t.reference(), t.title), t.repository))
@@ -700,6 +703,7 @@ fn load_board(state: &Shared) -> Result<Board, String> {
         metrics,
         machine,
         repository,
+        free_wheel: settings().free_wheel(),
         runs,
         update: state.updater.as_ref().map(|u| (u.progress(), u.log_text())),
         models: None,
@@ -1030,6 +1034,25 @@ async fn choose_model(State(state): State<AppState>, Form(f): Form<ModelForm>) -
         Ok(l) => l,
         Err(e) => return error_page(&e),
     };
+    match state.launch(&line, std::slice::from_ref(&line)) {
+        Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
+        Err(e) => error_page(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FreeWheelForm {
+    etat: String,
+}
+
+/// Active ou coupe la roue libre.
+async fn free_wheel(State(state): State<AppState>, Form(f): Form<FreeWheelForm>) -> Response {
+    let line = match f.etat.as_str() {
+        "oui" => "roue-libre oui",
+        "non" => "roue-libre non",
+        _ => return error_page("roue libre : oui ou non attendu."),
+    }
+    .to_string();
     match state.launch(&line, std::slice::from_ref(&line)) {
         Ok(id) => Redirect::to(&format!("/commande/{id}")).into_response(),
         Err(e) => error_page(&e),
@@ -1379,10 +1402,38 @@ fn team_banner(b: &mut String, board: &Board) {
     b.push_str("</div>");
 }
 
+/// État de la roue libre, et le bouton pour en changer.
+fn free_wheel_row(b: &mut String, on: bool) {
+    let (state, help, next, button) = if on {
+        (
+            "<span class=\"wait\">activée</span>",
+            "Le chef de projet prend toutes les décisions, jusqu'à la livraison des versions.",
+            "non",
+            "Reprendre la main",
+        )
+    } else {
+        (
+            "<span class=\"muted\">coupée</span>",
+            "Activée, le chef de projet prend toutes les décisions sans vous attendre, livraison \
+             comprise.",
+            "oui",
+            "Activer la roue libre",
+        )
+    };
+    let _ = write!(
+        b,
+        "<div class=\"row\"><span>Roue libre {state}</span>\
+         <form method=\"post\" action=\"/roue-libre\">\
+         <input type=\"hidden\" name=\"etat\" value=\"{next}\">\
+         <button>{button}</button></form></div><p class=\"muted\">{help}</p>"
+    );
+}
+
 fn home_tab(b: &mut String, board: &Board) {
     let s = &board.snapshot;
     b.push_str("<h1>Orchestratix</h1><section>");
     team_banner(b, board);
+    free_wheel_row(b, board.free_wheel);
     let _ = write!(
         b,
         "<p class=\"muted\">Tâches : {} à faire, {} en cours, {} bloquée(s), {} terminée(s). \
@@ -2319,6 +2370,7 @@ mod tests {
             metrics: Metrics::default(),
             machine: MachineStats::default(),
             repository: None,
+            free_wheel: false,
             runs: Vec::new(),
             update,
             models: None,
@@ -2588,6 +2640,18 @@ mod tests {
         assert!(html.contains("<option value=\"gemma4:26b\" selected>"));
         assert!(html.contains("non installé") && html.contains("Comme les autres"));
         assert!(html.contains("0.40.21"));
+    }
+
+    #[test]
+    fn home_tab_switches_the_free_wheel() {
+        let mut b = board(None);
+        let html = render_tab(Tab::Home, &b);
+        assert!(html.contains("Activer la roue libre"));
+        assert!(html.contains("name=\"etat\" value=\"oui\""));
+        b.free_wheel = true;
+        let html = render_tab(Tab::Home, &b);
+        assert!(html.contains("Reprendre la main"));
+        assert!(html.contains("name=\"etat\" value=\"non\""));
     }
 
     #[test]

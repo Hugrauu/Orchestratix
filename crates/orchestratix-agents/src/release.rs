@@ -23,6 +23,10 @@ use crate::quality::{Audit, audit};
 /// Journal des versions, sur la branche principale.
 pub const CHANGELOG_PATH: &str = "docs/journal-des-versions.md";
 
+/// Début du résultat d'une démonstration que personne n'a jouée, acceptée par
+/// le chef de projet en roue libre.
+pub(crate) const UNPLAYED: &str = "Démonstration non jouée";
+
 /// Échec de la livraison.
 #[derive(Debug, thiserror::Error)]
 pub enum ReleaseError {
@@ -242,9 +246,16 @@ pub fn notes(
         })
         .collect();
     if !demos.is_empty() {
-        out.push_str("\n### Recette (démonstrations jouées par le chef d'orchestre)\n\n");
+        let results = store.latest_results(Some(repository))?;
+        out.push_str("\n### Recette (démonstrations)\n\n");
         for v in demos {
-            out.push_str(&format!("- {} {}\n", v.id, v.title));
+            let how = match results.get(&v.id) {
+                Some(r) if r.note.starts_with(UNPLAYED) => {
+                    "non jouée, acceptée par le chef de projet en roue libre"
+                }
+                _ => "jouée par le chef d'orchestre",
+            };
+            out.push_str(&format!("- {} {} ({how})\n", v.id, v.title));
         }
     }
     Ok(out)
@@ -380,6 +391,21 @@ pub(crate) mod tests {
     use serde_json::json;
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn notes_say_when_a_demonstration_was_not_played() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (_, d) = setup(&mut store);
+        store.record_result(d, true, None, "Vue").unwrap();
+        let played = notes(&store, "hugo/cb", "v0.1", "2026-12-24").unwrap();
+        assert!(played.contains("jouée par le chef d'orchestre"));
+        store
+            .record_result(d, true, None, &format!("{UNPLAYED} : acceptée"))
+            .unwrap();
+        let unplayed = notes(&store, "hugo/cb", "v0.1", "2026-12-24").unwrap();
+        assert!(unplayed.contains("non jouée"), "{unplayed}");
+        assert!(!unplayed.contains("(jouée"), "{unplayed}");
+    }
 
     /// v0.1 : une exigence testée (T) et une démonstration ; v0.2 : une
     /// exigence pas encore vérifiée.

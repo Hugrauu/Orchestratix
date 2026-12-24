@@ -332,14 +332,14 @@ pub async fn design<E: Engine>(
 }
 
 const INTERVIEW_SYSTEM_PROMPT: &str = "Tu es l'architecte logiciel d'une équipe de développement \
-autonome. Avant d'écrire le dossier d'architecture, tu peux poser au chef d'orchestre toutes \
-les questions dont tu as besoin : contraintes techniques, plateforme et machine visées, \
+autonome. Avant d'écrire le dossier d'architecture, tu peux poser au chef d'orchestre les \
+questions indispensables : contraintes techniques, plateforme et machine visées, \
 performances attendues, choix à trancher entre deux solutions. Les exigences et les réponses \
 déjà données sont fournies.
 
 Réponds uniquement avec un objet JSON {\"decision\": \"ask\" ou \"ready\", \"reason\": \"…\", \
 \"questions\": [\"…\"]}.
-- \"ask\" : autant de questions courtes qu'il en faut, une idée par question, chacune terminée \
+- \"ask\" : cinq questions courtes au plus, seulement celles qui changent vraiment ton document (décide toi-même du reste), une idée par question, chacune terminée \
 par « ? », avec la réponse que tu proposes par défaut quand c'est possible.
 - \"ready\" avec une liste vide : tu en sais assez pour écrire le dossier. Ne demande pas ce que \
 les exigences ou les réponses disent déjà.
@@ -448,6 +448,7 @@ mod tests {
     use super::*;
     use crate::dossier::{MAX_REFUSALS, ReviewOutcome, approve, reject, review};
     use crate::testing::with_queue;
+    use crate::validation::Decider;
     use orchestratix_core::{Priority, TicketStatus};
     use orchestratix_store::{NewRequirement, NewTicket};
     use serde_json::json;
@@ -1055,7 +1056,9 @@ stateDiagram-v2
                 None,
             )
             .unwrap();
-        let said = approve(&client, &mut store, &SPEC, goal).await.unwrap();
+        let said = approve(&client, &mut store, &SPEC, goal, Decider::Conductor)
+            .await
+            .unwrap();
         assert!(said.contains("fermée sans être fusionnée"));
         assert_eq!(objectives_to_design(&store).unwrap(), [goal]);
     }
@@ -1119,8 +1122,14 @@ stateDiagram-v2
                 None,
             )
             .unwrap();
-        approve(&client, &mut store, &SPEC, goal).await.unwrap();
+        approve(&client, &mut store, &SPEC, goal, Decider::Conductor)
+            .await
+            .unwrap();
         assert!(cleared(&store, goal).unwrap());
-        assert!(approve(&client, &mut store, &SPEC, goal).await.is_err());
+        assert!(
+            approve(&client, &mut store, &SPEC, goal, Decider::Conductor)
+                .await
+                .is_err()
+        );
     }
 }

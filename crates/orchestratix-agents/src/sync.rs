@@ -661,7 +661,13 @@ async fn sync_questions(
     // publier : sans elle, les liens restent relatifs au site Forgejo.
     let mut site: Option<(String, String)> = None;
     for q in store.questions(None)? {
-        if q.answer.is_some() {
+        // Question publiée puis tranchée par le chef de projet (roue libre) :
+        // son ticket est à fermer.
+        let settled = q.answer.is_some();
+        if settled
+            && !(q.answered_by_manager
+                && q.issue.and_then(|n| issues.get(&n)).is_some_and(|i| i.open))
+        {
             continue;
         }
         let ticket = store.ticket(q.ticket)?;
@@ -669,6 +675,10 @@ async fn sync_questions(
             continue;
         }
         let Some(number) = q.issue else {
+            // Le chef de projet y répond d'abord, et à tout en roue libre.
+            if !q.for_conductor || store.free_wheel() {
+                continue;
+            }
             if site.is_none() {
                 site = Some(match forge.repository(repo).await {
                     Ok(info) if !info.html_url.is_empty() => (
@@ -736,6 +746,22 @@ async fn sync_questions(
                     .await?;
             }
             report.answers.push(q.id);
+        } else if settled {
+            forge
+                .comment(
+                    repo,
+                    number,
+                    &format!(
+                        "Le chef de projet a répondu, en mode roue libre : {}\n\nVous n'avez rien \
+à faire.\n\n---\n{}",
+                        q.answer.as_deref().unwrap_or_default(),
+                        crate::framing::signature(orchestratix_core::Role::ProjectManager)
+                    ),
+                )
+                .await?;
+            forge
+                .update_issue(repo, number, &issue.title, &issue.body, false)
+                .await?;
         } else if !issue.open {
             crate::questions::answer(store, q.id, NO_ANSWER)?;
             report.answers.push(q.id);
@@ -999,6 +1025,20 @@ mod tests {
         .unwrap();
         let mut report = SyncReport::default();
         let none = HashMap::new();
+        // Pas encore transmise par le chef de projet : rien n'est publié.
+        sync_questions(
+            &forge,
+            &mut store,
+            &repo,
+            "hugo/cb",
+            &none,
+            &labels,
+            &mut report,
+        )
+        .await
+        .unwrap();
+        assert!(report.questions.is_empty());
+        store.escalate_question(q[0].id).unwrap();
         sync_questions(
             &forge,
             &mut store,
@@ -1142,6 +1182,81 @@ mod tests {
         assert!(links.contains(&format!("{web}/src/branch/dev-balle")));
         assert!(!links.contains("/pulls/"));
         assert!(!links.contains(archi.path));
+    }
+
+    #[tokio::test]
+    async fn a_published_question_settled_by_the_manager_is_closed() {
+        use orchestratix_core::Role;
+        use serde_json::json;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let comments = "/api/v1/repos/hugo/cb/issues/5/comments";
+        Mock::given(method("GET"))
+            .and(path(comments))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(comments))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/api/v1/repos/hugo/cb/issues/5"))
+            .and(body_partial_json(json!({"state": "closed"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let forge = ForgejoClient::new(&server.uri(), "t");
+        let repo = RepoRef::parse("hugo/cb").unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.set_free_wheel(true);
+        let t = store
+            .create_ticket(NewTicket {
+                title: "Score".into(),
+                repository: Some("hugo/cb".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let texts = ["Police ?".to_string(), "Couleur ?".to_string()];
+        let q = crate::questions::record(&mut store, Role::Tester, t.id, &texts).unwrap();
+        store.set_question_issue(q[0].id, Some(5)).unwrap();
+        crate::questions::answer_as_manager(&mut store, q[0].id, "Celle de Godot").unwrap();
+        // L'autre, même transmise, n'est pas publiée en roue libre.
+        store.escalate_question(q[1].id).unwrap();
+        let issue = |open| {
+            HashMap::from([(
+                5,
+                Issue {
+                    number: 5,
+                    title: "Police ?".into(),
+                    body: String::new(),
+                    open,
+                    labels: vec![QUESTION_LABEL.into()],
+                    author: "chef-de-projet".into(),
+                },
+            )])
+        };
+        // Fermée au premier passage, plus touchée ensuite.
+        for open in [true, false] {
+            let mut report = SyncReport::default();
+            sync_questions(
+                &forge,
+                &mut store,
+                &repo,
+                "hugo/cb",
+                &issue(open),
+                &[],
+                &mut report,
+            )
+            .await
+            .unwrap();
+            assert!(report.questions.is_empty());
+        }
     }
 
     #[tokio::test]

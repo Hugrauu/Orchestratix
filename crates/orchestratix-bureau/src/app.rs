@@ -249,6 +249,21 @@ impl App {
             self.repository_picker(ui);
             ui.separator();
             self.model_picker(ui);
+            ui.separator();
+            let mut free = self.settings.free_wheel();
+            if ui
+                .checkbox(&mut free, "Roue libre")
+                .on_hover_text(
+                    "Le chef de projet prend toutes les décisions sans vous attendre : questions, \
+dossiers, cahier des charges, recette et livraison. Une équipe déjà lancée en tient compte à son \
+action suivante.",
+                )
+                .changed()
+            {
+                let ctx = ui.ctx().clone();
+                let state = if free { "oui" } else { "non" };
+                self.launch_settings_command(&ctx, format!("roue-libre {state}"));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.snap.team.running {
                     if ui.button("Arrêter l'équipe").clicked() {
@@ -442,7 +457,7 @@ Une équipe déjà lancée le prend en compte à son redémarrage.",
                 let forgejo = forgejo.trim_end_matches('/').to_string();
                 self.questions = Some(
                     qs.into_iter()
-                        .filter(|q| q.answer.is_none())
+                        .filter(|q| q.waits_for_conductor())
                         .map(|q| {
                             let repo = self.store.ticket(q.ticket).ok().and_then(|t| t.repository);
                             let url = repo

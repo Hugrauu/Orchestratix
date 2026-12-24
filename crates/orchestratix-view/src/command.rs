@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Commandes proposées à côté du champ, avec ce qu'elles font.
-pub const COMMANDS: [(&str, &str); 22] = [
+pub const COMMANDS: [(&str, &str); 23] = [
     ("travailler ", "Développeur sur un ticket"),
     ("relire ", "Relecteur sur la PR d'un ticket"),
     ("tester ", "Testeur dev : tests d'abord ou verdict de la CI"),
@@ -36,6 +36,10 @@ pub const COMMANDS: [(&str, &str); 22] = [
     (
         "modele choisir ",
         "Modèle des agents (--role pour un seul rôle)",
+    ),
+    (
+        "roue-libre oui",
+        "Le chef de projet prend toutes les décisions (non : vous reprenez la main)",
     ),
     ("config", "Réglages : modèles, adresses, versions, limites"),
 ];

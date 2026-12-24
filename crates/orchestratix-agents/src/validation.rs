@@ -26,13 +26,18 @@
 //! nouvelle demande part dans un nouveau ticket, qui renvoie au précédent. Rien d'autre ne bloque l'équipe pendant l'attente : seule la
 //! suite de l'objectif concerné attend.
 
+//!
+//! En roue libre ([`Store::free_wheel`]), le chef de projet valide lui-même.
+//! Chaque décision laisse un ticket déjà fermé, sans personne d'assigné, pour
+//! en garder la trace.
+
 use std::collections::HashMap;
 
 use orchestratix_core::{
     Priority, RequirementId, RequirementStatus, Role, TicketId, TicketStatus, VerificationId,
 };
 use orchestratix_forgejo::{ForgejoClient, Issue, RepoRef};
-use orchestratix_store::{DossierKind, NewTicket, Store, ValidationKind};
+use orchestratix_store::{DossierKind, NewTicket, Store, Validation, ValidationKind};
 use tracing::{info, warn};
 
 use crate::framing::{signature, signed_by_an_agent};
@@ -50,6 +55,25 @@ pub enum Decision {
     Approve,
     /// Refusé, avec les remarques.
     Refuse(String),
+}
+
+/// Qui a pris une décision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decider {
+    /// Le chef d'orchestre, dans son ticket.
+    Conductor,
+    /// Le chef de projet, en roue libre.
+    Manager,
+}
+
+impl Decider {
+    /// Nom, à l'intérieur d'une phrase.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Decider::Conductor => "le chef d'orchestre",
+            Decider::Manager => "le chef de projet (roue libre)",
+        }
+    }
 }
 
 /// Mots qui valident quand le commentaire commence par eux.
@@ -467,7 +491,14 @@ pub(crate) async fn sync_validations(
     }
 
     for p in pending {
-        let Some(v) = store.open_validation(repository, p.kind, &p.subject)? else {
+        let open = store.open_validation(repository, p.kind, &p.subject)?;
+        if store.free_wheel() && !answered(forge, repo, issues, open.as_ref()).await? {
+            events.push(
+                decide_alone(forge, store, (repo, repository), p, open, issues, &label).await?,
+            );
+            continue;
+        }
+        let Some(v) = open else {
             let links = file_links(forge, store, repo, repository, &p.files).await;
             let body = format!(
                 "{}{}\n\n{REMINDER}\n\n---\n{}\n{VALIDATION_MARKER}{} -->",
@@ -507,7 +538,16 @@ pub(crate) async fn sync_validations(
         } else {
             continue;
         };
-        match apply(forge, store, repository, &p, &decision, &text).await {
+        match apply(
+            forge,
+            store,
+            repository,
+            &p,
+            (Decider::Conductor, &decision),
+            &text,
+        )
+        .await
+        {
             Ok(Applied::Closed(message)) => {
                 forge.comment(repo, v.issue, &signed(&message)).await?;
                 if issue.open {
@@ -535,6 +575,91 @@ pub(crate) async fn sync_validations(
     Ok(events)
 }
 
+/// Vrai si le chef d'orchestre a déjà décidé dans le ticket de validation :
+/// sa décision passe avant celle du chef de projet.
+async fn answered(
+    forge: &ForgejoClient,
+    repo: &RepoRef,
+    issues: &HashMap<u64, Issue>,
+    open: Option<&Validation>,
+) -> Result<bool, SyncError> {
+    let Some(issue) = open.and_then(|v| issues.get(&v.issue)) else {
+        return Ok(false);
+    };
+    Ok(
+        !issue.open
+            || !latest_human_comments(&forge.comments(repo, issue.number).await?).is_empty(),
+    )
+}
+
+/// Roue libre : le chef de projet valide sans attendre. La trace est un
+/// ticket fermé : celui qui attendait déjà, sinon un nouveau. Renvoie ce qui
+/// s'est passé.
+async fn decide_alone(
+    forge: &ForgejoClient,
+    store: &mut Store,
+    (repo, repository): (&RepoRef, &str),
+    mut p: Pending,
+    open: Option<Validation>,
+    issues: &HashMap<u64, Issue>,
+    label: &[u64],
+) -> Result<String, SyncError> {
+    let decided = (Decider::Manager, &Decision::Approve);
+    let message = match apply(forge, store, repository, &p, decided, "").await {
+        Ok(Applied::Closed(m)) => m,
+        Err(e) => {
+            warn!(subject = %p.subject, error = %e, "décision en roue libre pas encore appliquée");
+            return Ok(format!(
+                "{} : décision du chef de projet pas encore appliquée ({e}), nouvel essai au \
+prochain passage",
+                p.title
+            ));
+        }
+    };
+    let notice = format!(
+        "**Validé par le chef de projet, en mode roue libre.** {message}\n\nVous n'avez rien à \
+faire. Si ce choix ne vous convient pas, ouvrez un ticket qui dit quoi changer."
+    );
+    // La décision est prise : une trace impossible à écrire ne l'annule pas.
+    let traced: Result<u64, SyncError> = async {
+        if let Some(v) = &open {
+            store.close_validation(v.id, "validé")?;
+            if let Some(issue) = issues.get(&v.issue) {
+                forge.comment(repo, v.issue, &signed(&notice)).await?;
+                forge
+                    .update_issue(repo, v.issue, &issue.title, &issue.body, false)
+                    .await?;
+            }
+            return Ok(v.issue);
+        }
+        if let Files::Dossier { branch, .. } = &mut p.files {
+            // La PR vient d'être fusionnée, sa branche n'existe plus.
+            *branch = None;
+        }
+        let links = file_links(forge, store, repo, repository, &p.files).await;
+        let request = p.body.split(HOW_TO).next().unwrap_or_default();
+        let body = format!(
+            "{notice}\n\n## La demande, telle qu'elle vous aurait été présentée\n\n{}\n\n---\n{}\n{VALIDATION_MARKER}{} -->",
+            request.replace(FILES_SLOT, &links).trim_end(),
+            signature(Role::ProjectManager),
+            p.subject
+        );
+        let n = forge.create_issue(repo, &p.title, &body, label).await?;
+        let v = store.record_validation(repository, p.kind, &p.subject, n)?;
+        store.close_validation(v.id, "validé")?;
+        forge.update_issue(repo, n, &p.title, &body, false).await?;
+        Ok(n)
+    }
+    .await;
+    Ok(match traced {
+        Ok(n) => format!("{} (#{n}) : validé en roue libre. {message}", p.title),
+        Err(e) => {
+            warn!(subject = %p.subject, error = %e, "trace de la décision impossible");
+            format!("{} : validé en roue libre. {message}", p.title)
+        }
+    })
+}
+
 /// Commentaires du chef d'orchestre écrits depuis la dernière réponse d'un
 /// agent.
 fn latest_human_comments(comments: &[String]) -> String {
@@ -559,7 +684,7 @@ async fn apply(
     store: &mut Store,
     repository: &str,
     p: &Pending,
-    decision: &Decision,
+    (by, decision): (Decider, &Decision),
     text: &str,
 ) -> Result<Applied, Box<dyn std::error::Error + Send + Sync>> {
     if let Some(dk) = dossier_kind(p.kind) {
@@ -567,7 +692,7 @@ async fn apply(
         let spec = crate::dossier::spec(dk);
         let message = match decision {
             Decision::Approve => {
-                let done = crate::dossier::approve(forge, store, spec, id).await?;
+                let done = crate::dossier::approve(forge, store, spec, id, by).await?;
                 if !text.is_empty() {
                     store.add_note(id, &format!("Remarque du chef d'orchestre : {text}"))?;
                 }
@@ -580,10 +705,12 @@ async fn apply(
     match p.kind {
         ValidationKind::Requirements => {
             let id = objective_of(&p.subject).ok_or("objectif inconnu")?;
-            Ok(Applied::Closed(decide_requirements(store, id, decision)?))
+            Ok(Applied::Closed(decide_requirements(
+                store, id, by, decision,
+            )?))
         }
         ValidationKind::Acceptance => {
-            decide_acceptance(forge, store, repository, &p.subject, decision, text).await
+            decide_acceptance(forge, store, repository, &p.subject, (by, decision), text).await
         }
         _ => unreachable!("dossiers traités plus haut"),
     }
@@ -592,6 +719,7 @@ async fn apply(
 fn decide_requirements(
     store: &mut Store,
     goal: TicketId,
+    by: Decider,
     decision: &Decision,
 ) -> Result<String, orchestratix_store::StoreError> {
     let reviewed: Vec<RequirementId> = crate::framing::requirements_of(store, goal)?
@@ -607,7 +735,8 @@ fn decide_requirements(
             store.add_note(
                 goal,
                 &format!(
-                    "Le chef d'orchestre a validé le cahier des charges ({} exigence(s))",
+                    "{} a validé le cahier des charges ({} exigence(s))",
+                    crate::dossier::capitalize(by.name()),
                     reviewed.len()
                 ),
             )?;
@@ -651,7 +780,7 @@ async fn decide_acceptance(
     store: &mut Store,
     repository: &str,
     version: &str,
-    decision: &Decision,
+    (by, decision): (Decider, &Decision),
     text: &str,
 ) -> Result<Applied, Box<dyn std::error::Error + Send + Sync>> {
     let state = crate::release::acceptance(store, repository, version)?;
@@ -697,20 +826,31 @@ Constat du chef d'orchestre : {found}\n\nProcédure : {}\nRéussie si : {}",
         && (matches!(decision, Decision::Approve)
             || remaining.iter().all(|id| noted.contains(id)) && !noted.is_empty());
     if approve {
+        let note = match by {
+            Decider::Conductor => "Démonstration validée par le chef d'orchestre".to_string(),
+            Decider::Manager => format!(
+                "{} : acceptée par le chef de projet en roue libre",
+                crate::release::UNPLAYED
+            ),
+        };
+        let mut unplayed = Vec::new();
         for id in remaining.iter().filter(|id| !noted.contains(id)) {
-            store.record_result(
-                *id,
-                true,
-                None,
-                "Démonstration validée par le chef d'orchestre",
-            )?;
+            store.record_result(*id, true, None, &note)?;
+            unplayed.push(id.to_string());
         }
         let r = crate::release::release(forge, store, repository, version).await?;
-        return Ok(Applied::Closed(format!(
+        let mut message = format!(
             "Recette validée : version {version} livrée ({}). Journal des versions : {}.",
             r.url,
             crate::release::CHANGELOG_PATH
-        )));
+        );
+        if by == Decider::Manager && !unplayed.is_empty() {
+            message.push_str(&format!(
+                " Démonstrations que personne n'a jouées : {}.",
+                unplayed.join(", ")
+            ));
+        }
+        return Ok(Applied::Closed(message));
     }
     if !anomalies.is_empty() {
         return Ok(Applied::Closed(format!(
@@ -978,6 +1118,87 @@ mod tests {
         let sent = server.received_requests().await.unwrap();
         assert!(sent.iter().any(|r| r.method.as_str() == "PATCH"
             && String::from_utf8_lossy(&r.body).contains("\"closed\"")));
+    }
+
+    #[tokio::test]
+    async fn in_free_wheel_the_manager_validates_and_leaves_a_closed_ticket() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, ids) = awaiting_baseline(&mut store);
+        store.set_free_wheel(true);
+        let server = forge(json!([])).await;
+        let events = run(&server, &mut store, &HashMap::new()).await;
+        assert!(events[0].contains("validé en roue libre"), "{events:?}");
+        assert_eq!(
+            store.requirement(ids[0]).unwrap().status,
+            RequirementStatus::Baselined
+        );
+        // Une trace, fermée et assignée à personne.
+        let body = &sent(&server, "POST", "/api/v1/repos/hugo/cb/issues").await[0];
+        let text = body["body"].as_str().unwrap();
+        assert!(text.contains("mode roue libre"), "{text}");
+        assert!(text.contains("EXG-001"));
+        assert!(!text.contains(REMINDER) && !text.contains(HOW_TO));
+        let patches = sent(&server, "PATCH", "/api/v1/repos/hugo/cb/issues/12").await;
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0]["state"], "closed");
+        assert!(store.validations(None, true).unwrap().is_empty());
+        let notes: Vec<String> = store
+            .events(goal)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.note)
+            .collect();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("Le chef de projet (roue libre) a validé")),
+            "{notes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_free_wheel_a_remark_already_written_still_counts() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (goal, ids) = awaiting_baseline(&mut store);
+        store
+            .record_validation(
+                "hugo/cb",
+                ValidationKind::Requirements,
+                &goal.0.to_string(),
+                12,
+            )
+            .unwrap();
+        store.set_free_wheel(true);
+        let server = forge(json!([{"body": "EXG-002 : dire où s'affiche le score"}])).await;
+        run(&server, &mut store, &issue(12, true)).await;
+        assert_eq!(
+            store.requirement(ids[1]).unwrap().status,
+            RequirementStatus::Rejected
+        );
+        // Sans remarque, le ticket qui attendait est validé et fermé.
+        for status in [RequirementStatus::Draft, RequirementStatus::Reviewed] {
+            store.set_requirement_status(ids[1], status, None).unwrap();
+        }
+        store
+            .record_validation(
+                "hugo/cb",
+                ValidationKind::Requirements,
+                &goal.0.to_string(),
+                12,
+            )
+            .unwrap();
+        let server = forge(json!([])).await;
+        run(&server, &mut store, &issue(12, true)).await;
+        assert_eq!(
+            store.requirement(ids[1]).unwrap().status,
+            RequirementStatus::Baselined
+        );
+        assert!(
+            sent(&server, "POST", "/api/v1/repos/hugo/cb/issues")
+                .await
+                .is_empty()
+        );
+        assert!(store.validations(None, true).unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -127,9 +127,9 @@ orchestratix equipe
 ```
 
 1. **Cadrage** : le chef de projet vous pose ses questions (20 au plus par objectif, réglable avec `orchestratix config modifier equipe.questions_cadrage N`, 0 : sans limite), puis écrit le cahier des charges : des exigences mesurables, chacune avec ses scénarios QUAND/ALORS, relues par le responsable qualité. Le cahier des charges est publié dans le dépôt du projet au format [OpenSpec](https://github.com/Fission-AI/OpenSpec) (voir plus bas).
-   Pour un jeu (dépôt Godot, ou objectif lancé avec `--jeu`), le chef de projet passe d'abord la main au **game designer**, qui peut vous poser ses propres questions, puis écrit `docs/game-design.md` : concept, boucle de jeu, contrôles, mécaniques, progression, un tableau d'équilibrage chiffré et le ressenti à vérifier. Le chef de projet le relit, puis vous le validez dans son ticket de validation (voir plus bas). Le chef de projet écrit ensuite les exigences à partir du document : chaque valeur d'équilibrage devient un scénario chiffré, chaque point de ressenti une démonstration que vous jouez à la recette.
+   Pour un jeu (dépôt Godot, ou objectif lancé avec `--jeu`), le chef de projet passe d'abord la main au **game designer**, qui peut poser ses propres questions, puis écrit `docs/game-design.md` : concept, boucle de jeu, contrôles, mécaniques, progression, un tableau d'équilibrage chiffré et le ressenti à vérifier. Le chef de projet le relit, puis vous le validez dans son ticket de validation (voir plus bas). Le chef de projet écrit ensuite les exigences à partir du document : chaque valeur d'équilibrage devient un scénario chiffré, chaque point de ressenti une démonstration que vous jouez à la recette.
 2. **Validation** : vous validez le cahier des charges dans son ticket de validation.
-3. **Architecture** : une fois les exigences rangées en versions, l'architecte peut d'abord vous poser ses questions, puis écrit `docs/architecture.md` (diagrammes de classes, de séquence et d'état en Mermaid, prévision de déploiement mémoire/CPU/GPU/disque) et le propose en pull request. Le chef de projet le relit, puis vous le validez dans son ticket de validation : Orchestratix fusionne alors la PR. Rien n'est découpé avant votre validation. Le dossier évolue ensuite avec le projet : quand un ticket reste bloqué malgré les relances, ou qu'une vérification échoue trois fois, le chef de projet en demande une révision, qui repasse par lui et par vous.
+3. **Architecture** : une fois les exigences rangées en versions, l'architecte peut d'abord poser ses questions, puis écrit `docs/architecture.md` (diagrammes de classes, de séquence et d'état en Mermaid, prévision de déploiement mémoire/CPU/GPU/disque) et le propose en pull request. Le chef de projet le relit, puis vous le validez dans son ticket de validation : Orchestratix fusionne alors la PR. Rien n'est découpé avant votre validation. Le dossier évolue ensuite avec le projet : quand un ticket reste bloqué malgré les relances, ou qu'une vérification échoue trois fois, le chef de projet en demande une révision, qui repasse par lui et par vous.
 4. **Réalisation**, sans vous : découpage en tâches à partir de l'architecture, tests écrits d'abord, code, CI, relecture, fusion, campagnes de vérification. Un ticket bloqué est toujours repris automatiquement, quitte à tout remettre à plat.
 5. **Recette** : quand une version est prête, un ticket « Recette de la version vX.Y » vous liste les démonstrations à jouer. Votre « OK » livre la version : étiquette et release dans Forgejo, journal des versions, archive de son changement OpenSpec. Une ligne `TST-004 KO : ce qui ne va pas` par démonstration ratée ouvre une anomalie pour l'équipe.
 
@@ -137,9 +137,27 @@ Toutes vos décisions passent par des **tickets de validation** : chacun est un 
 
 Les exigences sont écrites dans le dépôt du projet au format OpenSpec, sans avoir besoin d'installer l'outil : `openspec/specs/<capacité>/spec.md` décrit ce qui est livré, et chaque version à venir a son dossier `openspec/changes/vX.Y/` avec `proposal.md` (tickets globaux et périmètre), `tasks.md` (découpage, cases cochées à la fusion) et les deltas `ADDED`/`MODIFIED`/`REMOVED` par rapport à ce qui est livré. Les exigences pas encore rangées dans une version sont dans `openspec/changes/a-planifier/`. À la livraison, les deltas rejoignent `openspec/specs/` et le dossier passe dans `openspec/changes/archive/`. Le plan de vérification et la matrice de conformité restent dans `docs/`. Pour ajouter une exigence à la main : `orchestratix exigence ajouter "Le jeu doit afficher le score" --capacite score --scenario "Score : QUAND une brique est cassée ALORS le score augmente de 10"`.
 
-N'importe quel agent peut aussi vous poser des questions pendant le travail, sans limite : le ticket attend votre réponse pendant que l'équipe continue le reste.
+Les agents peuvent aussi avoir des questions pendant le travail. Le **chef de projet y répond d'abord lui-même**, avec l'objectif, les exigences, les dossiers et le code sous les yeux. Il ne vous transmet que les vrais choix de produit ; une demande de fichier ne vous arrive jamais. Un poste a droit à deux tours de questions par ticket (trois pour l'architecte et le game designer avant d'écrire leur dossier), puis il fait au mieux.
 
-Chaque question devient un ticket Forgejo du projet, avec l'étiquette `question`, qui vous est assigné. Son titre commence par le poste de l'agent qui demande (par exemple « [Développeur] Quelle vitesse pour la balle ? ») et il donne les liens directs vers les fichiers concernés : modifications de la PR du ticket (ou sa branche), dossiers de game design et d'architecture de l'objectif, exigences. Vous y répondez en commentaire : la réponse est transmise à l'agent à la synchronisation suivante, puis le ticket est fermé. Tout reste donc tracé dans Forgejo. Fermer une question sans répondre laisse l'agent faire au mieux. En dev et en test, une question signale une spécification à améliorer : votre réponse est ajoutée au ticket et comptée dans les métriques.
+#### Roue libre
+
+En roue libre, le chef de projet prend **toutes** les décisions à votre place :
+
+```sh
+orchestratix roue-libre oui    # ou la case de la fenêtre, ou le bouton de l'accueil de la page web
+orchestratix roue-libre non    # vous reprenez la main
+```
+
+- Le chef de projet ne vous pose plus de question et répond à celles de l'équipe, y compris celles qui vous attendaient déjà.
+- Les dossiers, le cahier des charges et la recette sont validés sans vous, et les versions sont livrées. Une remarque que vous avez déjà écrite dans un ticket de validation est quand même suivie.
+- **Personne ne joue les démonstrations** : le chef testeur les évite autant que possible, et celles qui restent sont notées « non jouée » dans le journal des versions.
+- Chaque validation laisse un ticket Forgejo déjà fermé, avec les liens des fichiers. Pour revenir sur un choix, ouvrez un ticket qui dit quoi changer.
+
+Une équipe déjà lancée en tient compte à son action suivante. Le réglage est `equipe.roue_libre` dans `config.toml`, coupé par défaut.
+
+#### Les questions qui vous arrivent
+
+Chaque question transmise devient un ticket Forgejo du projet, avec l'étiquette `question`, qui vous est assigné. Son titre commence par le poste de l'agent qui demande (par exemple « [Développeur] Quelle vitesse pour la balle ? ») et il donne les liens directs vers les fichiers concernés : modifications de la PR du ticket (ou sa branche), dossiers de game design et d'architecture de l'objectif, exigences. Vous y répondez en commentaire : la réponse est transmise à l'agent à la synchronisation suivante, puis le ticket est fermé. Tout reste donc tracé dans Forgejo. Fermer une question sans répondre laisse l'agent faire au mieux. En dev et en test, une question signale une spécification à améliorer : votre réponse est ajoutée au ticket et comptée dans les métriques.
 
 Tout est visible aussi dans Forgejo : chaque agent y a son compte, les tickets y sont recopiés avec leur état, et vous pouvez y écrire vos propres tickets.
 

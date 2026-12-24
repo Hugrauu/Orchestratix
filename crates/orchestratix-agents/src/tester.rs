@@ -246,6 +246,7 @@ async fn write<E: Engine>(
         &info.default_branch,
         &tree,
         config.max_context_chars,
+        &skills::ticket_text(ticket),
     )
     .await?;
     let requirements: Vec<orchestratix_core::Requirement> = store

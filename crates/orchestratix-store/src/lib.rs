@@ -105,7 +105,7 @@ pub struct TicketEvent {
 }
 
 /// Version du schéma écrite dans `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 24;
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -124,6 +124,7 @@ pub fn default_path() -> Option<std::path::PathBuf> {
 /// Accès à la base.
 pub struct Store {
     conn: Connection,
+    free_wheel: bool,
 }
 
 impl Store {
@@ -535,7 +536,34 @@ impl Store {
                 COMMIT;",
             )?;
         }
-        Ok(Self { conn })
+        if version < 24 {
+            // Les questions des agents passent d'abord par le chef de projet ;
+            // celles d'avant étaient toutes pour le chef d'orchestre.
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE questions ADD COLUMN for_conductor INTEGER NOT NULL DEFAULT 1;
+                ALTER TABLE questions ADD COLUMN answered_by_manager INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 24;
+                COMMIT;",
+            )?;
+        }
+        Ok(Self {
+            conn,
+            free_wheel: false,
+        })
+    }
+
+    /// Vrai en mode « roue libre » : le chef de projet prend toutes les
+    /// décisions à la place du chef d'orchestre.
+    pub fn free_wheel(&self) -> bool {
+        self.free_wheel
+    }
+
+    /// Passe en mode « roue libre », ou en sort. Rien n'est écrit en base :
+    /// le réglage est dans `config.toml` (`equipe.roue_libre`), relu par la
+    /// séance d'équipe avant chaque action.
+    pub fn set_free_wheel(&mut self, on: bool) {
+        self.free_wheel = on;
     }
 
     /// Crée un ticket à l'état « Nouveau ».
@@ -865,7 +893,9 @@ fn parse_status(code: &str) -> Result<TicketStatus> {
 /// mesurable au lieu des scénarios), pour tester les montées de schéma.
 pub(crate) fn requirements_before_openspec(conn: &Connection) {
     conn.execute_batch(
-        "DROP TABLE requirements;
+        "ALTER TABLE questions DROP COLUMN for_conductor;
+         ALTER TABLE questions DROP COLUMN answered_by_manager;
+         DROP TABLE requirements;
          CREATE TABLE requirements (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             repository  TEXT NOT NULL,
@@ -1131,6 +1161,26 @@ mod tests {
         assert_eq!(reqs[0].scenarios[0].then, "3 vies au départ");
         assert_eq!(reqs[0].scenarios[0].when, "on vérifie l'exigence");
         assert!(reqs[1].scenarios.is_empty());
+    }
+
+    #[test]
+    fn questions_asked_before_the_upgrade_still_wait_for_the_conductor() {
+        let mut store = Store::open_in_memory().unwrap();
+        let t = store.create_ticket(NewTicket::default()).unwrap();
+        store
+            .conn
+            .execute_batch(&format!(
+                "ALTER TABLE questions DROP COLUMN for_conductor;
+                 ALTER TABLE questions DROP COLUMN answered_by_manager;
+                 INSERT INTO questions (ticket_id, round, text, asked_by)
+                    VALUES ({}, 1, 'Vitesse ?', 'developer');
+                 PRAGMA user_version = 23;",
+                t.id.0
+            ))
+            .unwrap();
+        let store = Store::init(store.conn).unwrap();
+        let q = &store.questions(None).unwrap()[0];
+        assert!(q.waits_for_conductor() && !q.answered_by_manager);
     }
 
     #[test]

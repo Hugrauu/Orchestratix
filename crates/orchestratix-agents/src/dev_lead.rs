@@ -141,6 +141,7 @@ async fn split<E: Engine>(
             &info.default_branch,
             &tree,
             config.max_context_chars,
+            &skills::ticket_text(global),
         )
         .await?;
         (context, kinds)
